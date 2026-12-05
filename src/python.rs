@@ -718,8 +718,13 @@ pub fn lib_rs(hs: &Hotspot, port: &Port) -> String {
     } else {
         String::new()
     };
-    let ret =
-        hs.returns.as_deref().and_then(|a| rust_type_at(a, true, true, &known)).unwrap_or_else(|| "Py<PyAny>".into());
+    // Generated record structs derive only FromPyObject (for parameters); a returned
+    // dataclass/NamedTuple must construct the original Python class as Py<PyAny>.
+    let ret = hs
+        .returns
+        .as_deref()
+        .and_then(|a| rust_type_at(a, true, true, &|_| None))
+        .unwrap_or_else(|| "Py<PyAny>".into());
     if ret.contains("PyTuple") {
         params.insert(0, "py: Python<'_>".into());
     }
@@ -1966,6 +1971,44 @@ sys.exit(1 if fails else 0)
 
         let v: Value = serde_json::from_str(r#"{"$obj": ["geo", "Point", [["x", 1.5], ["type", "a"]]]}"#).unwrap();
         assert_eq!(py_value(&v), r#"Point(x=1.5, type="a")"#);
+    }
+
+    #[test]
+    fn returned_parameter_dataclass_falls_back_to_pyany() {
+        use crate::hotspot::Param;
+        let field = |name: &str, annotation: &str| Param {
+            name: name.into(),
+            annotation: Some(annotation.into()),
+            ..Param::default()
+        };
+        let make_hs = |name: &str, param_ty: &str, ret_ty: &str| {
+            let mut hs = Hotspot {
+                name: name.into(),
+                params: vec![Param { name: "p".into(), annotation: Some(param_ty.into()), ..Param::default() }],
+                returns: Some(ret_ty.into()),
+                ..Hotspot::default()
+            };
+            hs.records.insert("Point".into(), vec![field("x", "float"), field("y", "float")]);
+            hs
+        };
+
+        for (name, param_ty, ret_ty, want_param) in [
+            ("shift", "Point", "Point", "p: Point"),
+            ("shift_all", "list[Point]", "list[Point]", "p: Vec<Point>"),
+            ("maybe_shift", "Point", "Point | None", "p: Point"),
+            ("with_idx", "Point", "tuple[Point, int]", "p: Point"),
+            ("by_key", "Point", "dict[str, Point]", "p: Point"),
+        ] {
+            let lib = lib_rs(&make_hs(name, param_ty, ret_ty), &port());
+            assert!(
+                lib.contains(&format!("fn {name}({want_param}) -> PyResult<Py<PyAny>>")),
+                "{name} ({ret_ty}) must return Py<PyAny>, not a FromPyObject-only struct:\n{lib}"
+            );
+        }
+
+        // Control: primitive return type still maps to a concrete Rust type when parameter is a dataclass.
+        let lib = lib_rs(&make_hs("norm", "Point", "float"), &port());
+        assert!(lib.contains("fn norm(p: Point) -> PyResult<f64>"), "{lib}");
     }
 
     #[test]
