@@ -322,6 +322,7 @@ struct CFunc {
     class: Option<String>,
     is_static: bool,
     template: bool,
+    decl_start: usize,
     body_open: usize,
     body_close: usize,
     params: Vec<Param>,
@@ -433,7 +434,10 @@ fn parse(src: &str) -> Vec<CFunc> {
                     stack.push(Scope::Other);
                     continue;
                 }
-                let head = text[stmt..i].trim();
+                let raw_head = &text[stmt..i];
+                let head = raw_head.trim_start();
+                let decl_start = stmt + (raw_head.len() - head.len());
+                let head = head.trim_end();
                 let w: Vec<&str> = words(head).collect();
                 let scope = if w.first() == Some(&"namespace") {
                     Scope::Namespace(w.get(1).map(|s| s.to_string()).unwrap_or_default())
@@ -449,7 +453,7 @@ fn parse(src: &str) -> Vec<CFunc> {
                     } else {
                         Scope::Class(w.get(k + 1).map(|s| s.to_string()).unwrap_or_default())
                     }
-                } else if let Some(f) = function_head(head, i, &stack) {
+                } else if let Some(f) = function_head(head, decl_start, i, &stack) {
                     found.push(f);
                     Scope::Body(found.len() - 1)
                 } else {
@@ -480,7 +484,7 @@ fn parse(src: &str) -> Vec<CFunc> {
     found
 }
 
-fn function_head(head: &str, brace: usize, stack: &[Scope]) -> Option<CFunc> {
+fn function_head(head: &str, decl_start: usize, brace: usize, stack: &[Scope]) -> Option<CFunc> {
     let hb = head.as_bytes();
     let close = head.rfind(')')?;
     let after = &head[close + 1..];
@@ -520,6 +524,7 @@ fn function_head(head: &str, brace: usize, stack: &[Scope]) -> Option<CFunc> {
         class,
         is_static,
         template,
+        decl_start,
         body_open: brace,
         body_close: 0,
         params: parse_params(&head[open + 1..close]),
@@ -829,11 +834,7 @@ fn describe(ctx: &Ctx, b: &Build, lang: Lang) -> Result<Vec<Described>> {
         for f in &funcs {
             let body = &text[f.body_open + 1..f.body_close];
             let (blockers, warnings, calls) = blockers(f, body, cpp, &funcs);
-            // the declaration starts at the line of its return type
-            let decl_start = src[..f.body_open]
-                .rfind(&f.ret.split_whitespace().next().unwrap_or(&f.name).to_string())
-                .unwrap_or(f.body_open);
-            let line = line_of(&src, decl_start.min(f.body_open));
+            let line = line_of(&src, f.decl_start);
             let mut qual: Vec<String> = f.namespaces.iter().filter(|n| !n.is_empty()).cloned().collect();
             qual.extend(f.class.clone());
             qual.push(f.name.clone());
@@ -850,9 +851,7 @@ fn describe(ctx: &Ctx, b: &Build, lang: Lang) -> Result<Vec<Described>> {
                 warnings,
                 params: f.params.clone(),
                 returns: Some(f.ret.clone()),
-                source: src[src[..f.body_open].rfind(['\n', ';', '}']).map(|i| i + 1).unwrap_or(0)..=f.body_close]
-                    .trim()
-                    .replace('\r', ""),
+                source: src[f.decl_start..=f.body_close].trim().replace('\r', ""),
                 calls,
                 owner: f.class.clone(),
                 ..Hotspot::default()
@@ -2502,6 +2501,77 @@ mod tests {
         assert!(original.ends_with("empty ranges 400\n"), "{original}");
         assert_eq!(enabled, original);
         forced.unwrap();
+    }
+
+    #[test]
+    fn describe_preserves_multiline_and_allman_signatures() {
+        let dir = std::env::temp_dir().join(format!("fa-cfamily-desc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let c_src = concat!(
+            "#include <stddef.h>\n",
+            "// leading comment\n",
+            "long count(const int *xs, size_t n, int max)\n",
+            "{\n",
+            "    return (long) n + max;\n",
+            "}\n\n",
+            "int weighted_sum(\n",
+            "    const int *xs,\n",
+            "    size_t n,\n",
+            "    int weight\n",
+            ") {\n",
+            "    return weight;\n",
+            "}\n\n",
+            "int *first_ptr(int *xs)\n",
+            "{\n",
+            "    return xs;\n",
+            "}\n\n",
+            "int inline_ok(int a) { return a + 1; }\n",
+        );
+        let cpp_src = concat!(
+            "#include <utility>\n",
+            "std::pair<int, int> make_pair_fn(\n",
+            "    int a,\n",
+            "    int b\n",
+            ")\n",
+            "{\n",
+            "    return {a, b};\n",
+            "}\n",
+        );
+        fs::write(dir.join("demo.c"), c_src).unwrap();
+        fs::write(dir.join("demo.cpp"), cpp_src).unwrap();
+
+        let ctx = Ctx::open(&dir).unwrap();
+        let c_desc = describe(&ctx, &Build::parse(&["cc".into(), "demo.c".into()]).unwrap(), Lang::C).unwrap();
+        fn by<'a>(items: &'a [Described], name: &str) -> &'a Hotspot {
+            &items.iter().find(|d| d.hs.name == name).unwrap().hs
+        }
+
+        let count = by(&c_desc, "count");
+        assert_eq!(count.line, 3);
+        assert_eq!(count.source, "long count(const int *xs, size_t n, int max)\n{\n    return (long) n + max;\n}");
+
+        let wsum = by(&c_desc, "weighted_sum");
+        assert_eq!(wsum.line, 8);
+        assert_eq!(
+            wsum.source,
+            "int weighted_sum(\n    const int *xs,\n    size_t n,\n    int weight\n) {\n    return weight;\n}"
+        );
+
+        let fptr = by(&c_desc, "first_ptr");
+        assert_eq!(fptr.line, 16);
+        assert_eq!(fptr.source, "int *first_ptr(int *xs)\n{\n    return xs;\n}");
+
+        let inline_ok = by(&c_desc, "inline_ok");
+        assert_eq!(inline_ok.line, 21);
+        assert_eq!(inline_ok.source, "int inline_ok(int a) { return a + 1; }");
+
+        let cpp_desc = describe(&ctx, &Build::parse(&["c++".into(), "demo.cpp".into()]).unwrap(), Lang::Cpp).unwrap();
+        let mp = by(&cpp_desc, "make_pair_fn");
+        assert_eq!(mp.line, 2);
+        assert_eq!(mp.source, "std::pair<int, int> make_pair_fn(\n    int a,\n    int b\n)\n{\n    return {a, b};\n}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The typed glue generated into every C port, compiled here as it is there: next to the
