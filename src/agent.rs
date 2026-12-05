@@ -17,7 +17,8 @@ pub fn argv(spec: &str) -> Vec<String> {
             "--allowedTools",
             "Read Edit Write Glob Grep Bash(cargo check:*) Bash(cargo build:*) Bash(cargo test:*) Bash(cargo fmt:*)",
         ],
-        "codex" => &["codex", "exec", "--full-auto", "-"],
+        // `codex exec` dropped `--full-auto` in 0.147; `--sandbox workspace-write` is what it meant.
+        "codex" => &["codex", "exec", "--sandbox", "workspace-write", "-"],
         _ => &[],
     };
     if preset.is_empty() {
@@ -71,7 +72,7 @@ mod tests {
     #[test]
     fn presets_and_custom() {
         assert_eq!(super::argv("claude")[0], "claude");
-        assert_eq!(super::argv("codex"), ["codex", "exec", "--full-auto", "-"]);
+        assert_eq!(super::argv("codex"), ["codex", "exec", "--sandbox", "workspace-write", "-"]);
         assert_eq!(super::argv("aider --yes"), ["aider", "--yes"]);
     }
 }
