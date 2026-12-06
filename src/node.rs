@@ -5,7 +5,7 @@ use crate::backend::{self, Profile, Recording};
 use crate::hotspot::Hotspot;
 use crate::python::DISABLE_ENV;
 use crate::state::{Ctx, Port, Verify};
-use crate::util::{combined, forward_slashes, output, relative, slug, tail};
+use crate::util::{combined, forward_slashes, output, relative, rust_ident, slug, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::fs;
@@ -379,14 +379,7 @@ fn snake(name: &str) -> String {
             s.push(c);
         }
     }
-    match s.as_str() {
-        "type" | "match" | "fn" | "ref" | "move" | "loop" | "mod" | "use" | "impl" | "trait" | "struct" | "enum"
-        | "where" | "mut" | "self" | "super" | "crate" | "box" | "gen" | "dyn" | "unsafe" | "extern" | "pub" | "as"
-        | "in" => {
-            format!("r#{s}")
-        }
-        _ => s,
-    }
+    rust_ident(&s)
 }
 
 pub fn lib_rs(hs: &Hotspot, port: &Port) -> String {
@@ -2506,6 +2499,11 @@ assert.ok(!same([Number.MAX_VALUE, Infinity], [Number.MAX_VALUE, Number.MAX_VALU
         assert!(is_node("node") && is_node("/usr/bin/node") && is_node("C:\\nodejs\\node.exe") && !is_node("python"));
         assert_eq!(snake("editDistance"), "edit_distance");
         assert_eq!(snake("type"), "r#type");
+        assert_eq!(snake("self"), "self_");
+        assert_eq!(snake("super"), "super_");
+        assert_eq!(snake("crate"), "crate_");
+        assert_eq!(snake("final"), "r#final");
+        assert_eq!(snake("$"), "__");
     }
 
     #[test]

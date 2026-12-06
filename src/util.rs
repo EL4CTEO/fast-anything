@@ -40,6 +40,32 @@ pub fn slug(id: &str) -> String {
     id.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
 }
 
+/// Strict and reserved Rust 2024 keywords that are valid after `r#`.
+const RAWABLE_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn", "else", "enum",
+    "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "macro", "match", "mod", "move",
+    "mut", "override", "priv", "pub", "ref", "return", "static", "struct", "trait", "true", "try", "type", "typeof",
+    "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
+];
+
+/// Escape a sanitized ASCII identifier so it is a valid Rust 2024 identifier.
+/// `crate`, `self`, `super`, and `Self` cannot be raw identifiers (`r#...`), so they take a trailing `_`.
+pub fn rust_ident(s: &str) -> String {
+    if s.is_empty() {
+        "_arg".into()
+    } else if s == "_" {
+        "__".into()
+    } else if s.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("_{s}")
+    } else if matches!(s, "crate" | "self" | "super" | "Self") {
+        format!("{s}_")
+    } else if RAWABLE_KEYWORDS.contains(&s) {
+        format!("r#{s}")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Non-blank lines in a file, 0 if it can't be read.
 pub fn count_lines(path: &Path) -> usize {
     std::fs::read_to_string(path).map(|t| t.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0)
@@ -238,5 +264,49 @@ mod tests {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc(20_783 * 86_400 + 18 * 3600 + 40 * 60 + 5), "2026-11-26T18:40:05Z");
         assert!(now_utc().unwrap().starts_with(&today));
+    }
+
+    #[test]
+    fn rust_ident_compiles_for_all_rust_2024_keywords() {
+        assert_eq!(rust_ident("crate"), "crate_");
+        assert_eq!(rust_ident("self"), "self_");
+        assert_eq!(rust_ident("super"), "super_");
+        assert_eq!(rust_ident("Self"), "Self_");
+        assert_eq!(rust_ident("_"), "__");
+        assert_eq!(rust_ident("1st"), "_1st");
+        assert_eq!(rust_ident(""), "_arg");
+        assert_eq!(rust_ident("normal"), "normal");
+        assert_eq!(rust_ident("type"), "r#type");
+        assert_eq!(rust_ident("gen"), "r#gen");
+
+        // Compile every keyword (both rawable and non-rawable) as a fn name and param under Rust 2024.
+        let mut src = String::from("#![allow(non_snake_case, unused_variables, dead_code)]\n");
+        for (i, kw) in
+            RAWABLE_KEYWORDS.iter().copied().chain(["crate", "self", "super", "Self", "_", "1st", ""]).enumerate()
+        {
+            let id = rust_ident(kw);
+            src.push_str(&format!("pub fn f_{i}({id}: i64) -> i64 {{ {id} }}\n"));
+            if !kw.is_empty() && kw != "_" && kw != "1st" {
+                src.push_str(&format!("pub mod m_{i} {{ pub fn {id}() {{}} }}\n"));
+            }
+        }
+        let mut child = Command::new("rustc")
+            .args(["--edition=2024", "--crate-type=lib", "--emit=metadata", "-o"])
+            .arg(std::env::temp_dir().join(format!("fa-rust-ident-{}.rmeta", std::process::id())))
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("rustc must run");
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(src.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("fa-rust-ident-{}.rmeta", std::process::id())));
+        assert!(
+            out.status.success(),
+            "rustc rejected generated identifiers:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

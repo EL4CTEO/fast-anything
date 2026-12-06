@@ -38,13 +38,7 @@ pub struct Flavor {
 
 pub fn snake(name: &str) -> String {
     let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
-    match s.as_str() {
-        "type" | "match" | "fn" | "ref" | "move" | "loop" | "mod" | "use" | "impl" | "self" | "box" | "gen" | "in"
-        | "where" | "trait" | "struct" | "enum" | "crate" | "super" | "unsafe" | "async" | "await" | "dyn" => {
-            format!("r#{s}")
-        }
-        _ => s,
-    }
+    util::rust_ident(&s)
 }
 
 /// How NaN and infinity travel in the JSON: the tag, then the names for NaN, +inf and -inf.
@@ -814,5 +808,18 @@ mod tests {
             assert_eq!(write((7_i64, 2.5_f64, "s", true)), json!([7, 2.5, "s", true]));
             assert_eq!(serde_json::to_string(&write(-0.0_f64)).unwrap(), "-0.0");
         }
+    }
+
+    #[test]
+    fn snake_produces_valid_rust_2024_identifiers() {
+        for kw in ["self", "super", "crate", "Self"] {
+            let id = snake(kw);
+            assert_eq!(id, format!("{kw}_"), "{kw} cannot be a raw identifier in Rust");
+        }
+        for kw in ["type", "for", "const", "let", "mut", "return", "final", "override", "abstract", "become", "try"] {
+            assert_eq!(snake(kw), format!("r#{kw}"), "{kw} must be raw-escaped");
+        }
+        assert_eq!(snake("_"), "__");
+        assert_eq!(snake("1st"), "_1st");
     }
 }
