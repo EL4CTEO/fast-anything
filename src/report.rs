@@ -39,6 +39,10 @@ fn headline(speedup: f64) -> (String, &'static str) {
     if speedup >= 1.0 { (times(speedup), "faster") } else { (times(1.0 / speedup.max(1e-12)), "slower") }
 }
 
+fn table_cell(s: &str) -> String {
+    s.replace("\r\n", " ").replace(['\r', '\n'], " ").replace('|', "\\|")
+}
+
 pub fn svg(project: &str, b: &BenchResult, ports: &[&Port]) -> String {
     let (headline, word) = headline(b.speedup);
     let after_w = (300.0 * b.after.median / b.before.median.max(1e-12)).clamp(4.0, 300.0);
@@ -150,11 +154,11 @@ fn scan_section(s: &State, b: &BenchResult) -> String {
     );
     for (i, h) in s.hotspots.iter().take(TOP).enumerate() {
         let calls = if h.ncalls == 0 { "-".to_string() } else { thousands(h.ncalls) };
-        let outcome = outcome(h, s).replace('|', "\\|").replace('\n', " ");
+        let outcome = table_cell(&outcome(h, s));
         md.push_str(&format!(
             "| {} | `{}` | {:.1}% | {:.1}% | {calls} | {outcome} |\n",
             i + 1,
-            h.id,
+            table_cell(&h.id),
             h.share * 100.0,
             h.effective_self_share(s.wall) * 100.0
         ));
@@ -227,7 +231,7 @@ pub fn markdown(project: &str, b: &BenchResult, s: &State, on_device: &[Evidence
         let recorded = v.total - v.derived;
         md.push_str(&format!(
             "| `{}` | {per_call} | {}/{} replay cases, {recorded} recorded real call{} |\n",
-            p.id,
+            table_cell(&p.id),
             v.passed,
             v.total,
             if recorded == 1 { "" } else { "s" }
@@ -336,6 +340,43 @@ mod tests {
             "{md}"
         );
         assert!(!md.contains("FAST_ANYTHING_DISABLE") && !md.contains("| function | per call"), "{md}");
+    }
+
+    #[test]
+    fn report_escapes_pipes_in_function_ids() {
+        let id = "jobs|nightly/app.py:f";
+        let hotspot = Hotspot { id: id.into(), share: 0.5, self_share: 0.4, portability: 0.9, ..Hotspot::default() };
+        let port = Port {
+            id: id.into(),
+            file: "jobs|nightly/app.py".into(),
+            module: "__main__".into(),
+            func: "f".into(),
+            ext: "fa_app_f".into(),
+            crate_dir: ".fast/ports/app_f".into(),
+            recorded: 1,
+            calls_seen: 1,
+            verify: Some(Verify { built: true, total: 1, passed: 1, ..Verify::default() }),
+            enabled: true,
+            lang: Default::default(),
+            owner: None,
+            line: 1,
+            sources: vec![],
+        };
+        let state = State { hotspots: vec![hotspot], ports: [(id.to_string(), port)].into(), ..State::default() };
+        let md = markdown("app", &BenchResult { speedup: 2.0, ..BenchResult::default() }, &state, &[]);
+
+        assert!(md.contains("| `jobs\\|nightly/app.py:f` | n/a | 1/1 replay cases"), "{md}");
+        assert!(md.contains("| 1 | `jobs\\|nightly/app.py:f` | 50.0% | 40.0% | - | ported and enabled |"), "{md}");
+        for (input, escaped) in [
+            ("|lead", "\\|lead"),
+            ("trail|", "trail\\|"),
+            ("a||b", "a\\|\\|b"),
+            ("日本|語", "日本\\|語"),
+            ("line\rbreak", "line break"),
+            ("line\r\nbreak", "line break"),
+        ] {
+            assert_eq!(table_cell(input), escaped);
+        }
     }
 
     #[test]
