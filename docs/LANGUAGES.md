@@ -89,3 +89,18 @@ Most of that is shared. A language that can load a native library only has to wr
 - **Edge cases**: at the end of a recorded run the recorder asks the original function for answers to special numbers, non-ASCII text, empty and bigger inputs, and writes them as `"derived"` cases. Copy the lists from an existing recorder so every language is tested the same way.
 
 `src/powershell.rs` with `src/powershell/` is the newest and smallest example of the whole path; `src/php.rs` shows the variant for languages where a function can't be swapped at run time (a line goes inside its body instead). Add an example app under `examples/` with a `reference/port.rs`, an end-to-end step in `.github/workflows/ci.yml`, a row in `src/languages.rs` and a check in `src/doctor.rs`.
+
+## Following one port: Python
+
+What `fast-anything port` and `fast-anything verify` run for a Python app, and the function where each step starts.
+
+| step | where | what it does |
+|---|---|---|
+| CLI | the `Cmd::Port` and `Cmd::Verify` arms of `run` in `src/main.rs` | the match arms call `pipeline::port` and `pipeline::verify` |
+| pipeline | `pipeline::port` and `pipeline::verify` in `src/pipeline.rs` | picks the function, makes the crate folder, then reaches `record`, `scaffold` and `verify` through `Lang::record`, `Lang::scaffold` and `Lang::verify` in `src/backend.rs` |
+| record | `pipeline::port`, `python::record` in `src/python.rs`, `cmd_record` in `src/python/runner.py` | runs the app again with `Recorder.wrap` (`src/python/runner.py`) around the function and writes `recordings.jsonl` |
+| hold-out | `pipeline::port`, `backend::hold_out` in `src/backend.rs` | moves every 5th recorded call out of the crate, so the port never sees it |
+| scaffold | `pipeline::port`, `python::scaffold` in `src/python.rs` | writes `Cargo.toml` and `TASK.md` |
+| verify | `pipeline::verify`, `python::verify` in `src/python.rs`, `cmd_verify` in `src/python/runner.py` | builds with `backend::build` (`src/backend.rs`); `python::verify` replays the cases; `cmd_verify` compares each result with `same` |
+
+The CI step "end to end on the demo" (in `examples/fuzzy-dedupe`) runs `scan`, `port`, `verify`, `enable`, `check` and `disable` with a reference port instead of an agent, so it covers this whole path.
