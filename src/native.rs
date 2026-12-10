@@ -41,6 +41,50 @@ pub fn snake(name: &str) -> String {
     util::rust_ident(&s)
 }
 
+/// Normalize a numeric default literal (optional sign, decimal integer or finite float) to valid JSON.
+/// Rejects leading-zero integers (`010`, octal in PHP/Ruby and invalid JSON) and non-finite floats (`NaN`, `Inf`).
+pub fn number_json(v: &str, allow_underscores: bool) -> Option<String> {
+    let clean = if allow_underscores && v.contains('_') {
+        let b = v.as_bytes();
+        let mut out = String::with_capacity(v.len());
+        for (i, &c) in b.iter().enumerate() {
+            if c == b'_' {
+                if i == 0 || i + 1 >= b.len() || !b[i - 1].is_ascii_digit() || !b[i + 1].is_ascii_digit() {
+                    return None;
+                }
+            } else {
+                out.push(c as char);
+            }
+        }
+        out
+    } else {
+        v.to_string()
+    };
+    let unsigned = clean.strip_prefix(['+', '-']).unwrap_or(&clean);
+    if unsigned.starts_with('0') && unsigned.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    if let Ok(n) = clean.parse::<i64>() {
+        return Some(n.to_string());
+    }
+    if let Ok(n) = clean.parse::<f64>()
+        && n.is_finite()
+    {
+        return serde_json::to_string(&n).ok();
+    }
+    None
+}
+
+/// A plain single- or double-quoted string literal as JSON, rejecting inner quotes, escapes or interpolation markers.
+pub fn quoted_json(v: &str, single_reject: &[char], double_reject: &[char]) -> Option<String> {
+    let inner = v
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .filter(|s| !s.contains(single_reject))
+        .or_else(|| v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).filter(|s| !s.contains(double_reject)))?;
+    serde_json::to_string(inner).ok()
+}
+
 /// How NaN and infinity travel in the JSON: the tag, then the names for NaN, +inf and -inf.
 pub const FLOATS: [&str; 4] = ["$float", "NaN", "Infinity", "-Infinity"];
 
@@ -947,5 +991,18 @@ mod tests {
         }
         assert_eq!(snake("_"), "__");
         assert_eq!(snake("1st"), "_1st");
+    }
+
+    #[test]
+    fn number_json_normalizes_and_rejects_invalid_literals() {
+        assert_eq!(number_json("+1", false).as_deref(), Some("1"));
+        assert_eq!(number_json(".5", false).as_deref(), Some("0.5"));
+        assert_eq!(number_json("-.5", false).as_deref(), Some("-0.5"));
+        assert_eq!(number_json("1.", false).as_deref(), Some("1.0"));
+        assert_eq!(number_json("1_000.5", true).as_deref(), Some("1000.5"));
+        assert_eq!(number_json("1_000", false), None);
+        for bad in ["010", "-01", "NaN", "Inf", "-Inf", "infinity", "1e999", "_1", "1_", "1__0", "1_.5"] {
+            assert_eq!(number_json(bad, true), None, "should reject {bad}");
+        }
     }
 }

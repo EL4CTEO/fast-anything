@@ -314,14 +314,7 @@ pub fn default_json(value: &str) -> Option<String> {
     Some(match lower.as_str() {
         "null" | "true" | "false" => lower,
         "[]" | "array()" => "[]".into(),
-        _ if v.replace('_', "").parse::<i64>().is_ok() => v.replace('_', ""),
-        _ if v.parse::<f64>().is_ok() => v.into(),
-        _ if v.len() >= 2
-            && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) =>
-        {
-            serde_json::to_string(&v[1..v.len() - 1]).ok()?
-        }
-        _ => return None,
+        _ => native::number_json(v, true).or_else(|| native::quoted_json(v, &['\'', '\\'], &['"', '\\', '$']))?,
     })
 }
 
@@ -618,8 +611,19 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert_eq!(entry(&s(&["-d", "memory_limit=1G", "app.php", "x"])).unwrap(), "app.php");
         assert_eq!(default_json("0.85").as_deref(), Some("0.85"));
+        assert_eq!(default_json("+1").as_deref(), Some("1"));
+        assert_eq!(default_json(".5").as_deref(), Some("0.5"));
+        assert_eq!(default_json("1.").as_deref(), Some("1.0"));
+        assert_eq!(default_json("1_000.5").as_deref(), Some("1000.5"));
         assert_eq!(default_json("NULL").as_deref(), Some("null"));
         assert_eq!(default_json("array()").as_deref(), Some("[]"));
+        for rejected in ["NaN", "Inf", "-Inf", "010", "_1", "'a' . 'b'", "\"a\\nb\"", "\"$x\""] {
+            assert_eq!(default_json(rejected), None, "should reject {rejected}");
+        }
+        for valid in ["0.85", "+1", ".5", "1.", "1_000", "'ok'", "\"ok\""] {
+            let j = default_json(valid).unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&j).is_ok(), "invalid JSON for {valid}: {j}");
+        }
         assert_eq!(rust_type("?int").as_deref(), Some("Option<i64>"));
         assert_eq!(insert_at(b"function f() {\n}", vec![(14, " X;".into())]), b"function f() { X;\n}");
         // Latin-1 0xe9 is not UTF-8; insert still works at a byte offset

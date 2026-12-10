@@ -427,14 +427,7 @@ pub fn default_json(value: &str) -> Option<String> {
         "$false" => "false".into(),
         "@()" => "[]".into(),
         "@{}" => "{}".into(),
-        _ if v.parse::<i64>().is_ok() || v.parse::<f64>().is_ok_and(f64::is_finite) => v.into(),
-        _ if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') && !v[1..v.len() - 1].contains('\'') => {
-            serde_json::to_string(&v[1..v.len() - 1]).ok()?
-        }
-        _ if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') && !v[1..v.len() - 1].contains(['"', '$', '`']) => {
-            serde_json::to_string(&v[1..v.len() - 1]).ok()?
-        }
-        _ => return None,
+        _ => native::number_json(v, false).or_else(|| native::quoted_json(v, &['\''], &['"', '$', '`']))?,
     })
 }
 
@@ -607,11 +600,19 @@ mod tests {
         assert_eq!(default_json("$null").as_deref(), Some("null"));
         assert_eq!(default_json("$True").as_deref(), Some("true"));
         assert_eq!(default_json("2").as_deref(), Some("2"));
+        assert_eq!(default_json("+2").as_deref(), Some("2"));
+        assert_eq!(default_json(".5").as_deref(), Some("0.5"));
+        assert_eq!(default_json("1.").as_deref(), Some("1.0"));
+        assert_eq!(default_json("010"), None);
         assert_eq!(default_json("'a b'").as_deref(), Some("\"a b\""));
         assert_eq!(default_json("\"plain\"").as_deref(), Some("\"plain\""));
         assert_eq!(default_json("\"$x\""), None, "an expandable string isn't a literal");
         assert_eq!(default_json("@()").as_deref(), Some("[]"));
         assert_eq!(default_json("(Get-Date)"), None);
+        for valid in ["2", "+2", ".5", "1.", "'a b'", "\"plain\""] {
+            let j = default_json(valid).unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&j).is_ok(), "invalid JSON for {valid}: {j}");
+        }
         assert_eq!(module_of("lib/text.utils.ps1"), "lib.text.utils");
     }
 
