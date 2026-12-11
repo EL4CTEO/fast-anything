@@ -880,8 +880,10 @@ function Get-It { [CmdletBinding()] param([Parameter(Mandatory)][string[]]$names
 $text = [FastAnything.Shim]::Build(${function:Get-It}, 'port', 0)
 if ($text -notmatch '^\[CmdletBinding\(\)\]\s*param\(\[Parameter\(Mandatory\)\]\[string\[\]\]\$names, \[switch\]\$up, \$sep = ''\+''\)') { throw $text }
 if ($text -notmatch [regex]::Escape('::Call(0, ($names, $up, $sep))')) { throw $text }
+if ($text -notmatch [regex]::Escape('::F[0]) @PSBoundParameters }')) { throw $text }
 function One($a) { $a }
-if ([FastAnything.Shim]::Build(${function:One}, 'profile', 7) -notmatch [regex]::Escape('::F[7]) -a:$a')) { throw 'profile wrapper' }
+if ([FastAnything.Shim]::Build(${function:One}, 'profile', 7) -notmatch [regex]::Escape('::F[7]) @PSBoundParameters @args')) { throw 'profile wrapper' }
+if ([FastAnything.Shim]::Build(${function:One}, 'record', 7) -notmatch [regex]::Escape('::F) @PSBoundParameters @args')) { throw 'record wrapper' }
 
 # what the caller sees: nothing, one value, several values, an array written whole
 Check ($J::Enc([FastAnything.Rec]::Shape(@()), $true)) 'null'
@@ -902,5 +904,101 @@ Check ($J::Enc([FastAnything.Rec]::Shape(@(, @(5))), $true)) '[5]'
         let _ = fs::remove_dir_all(&dir);
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("ok"), "{}", combined(&out));
         assert!(compiled, "the compiled bridge is kept next to its source");
+    }
+
+    #[test]
+    fn optional_validated_parameters_stay_unbound_when_omitted() {
+        let Some(exe) = shell() else {
+            eprintln!("no PowerShell on PATH, skipping");
+            return;
+        };
+        let dir = temp("validate-unbound");
+        let app = r#"
+$ErrorActionPreference = 'Stop'
+function New-CheckResult {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][bool]$Ok,
+        [string]$Detail = '',
+        [double]$Seconds = 0,
+        [ValidateSet('ok', 'fail', 'n/a')][string]$Status,
+        [ValidateNotNullOrEmpty()][string]$Tag,
+        [ValidateRange(1, 10)][int]$Retries,
+        [string]$Summary = ($Name + ':' + $Ok)
+    )
+    if (-not $Status) { $Status = if ($Ok) { 'ok' } else { 'fail' } }
+    "$Name|$Status|$Summary"
+}
+function Invoke-Nested([int]$Depth, [ValidateSet('a', 'b')][string]$Kind) {
+    if ($Depth -gt 0) {
+        $inner = Invoke-Nested ($Depth - 1)
+        return "$Depth-$inner-$Kind"
+    }
+    "0-$Kind"
+}
+$r1 = New-CheckResult -Name 'alpha' -Ok $true
+$r2 = New-CheckResult -Name 'beta' -Ok $false -Status 'n/a' -Tag 't1' -Retries 3
+$n = Invoke-Nested 1
+"results:$r1;$r2;$n"
+"#;
+        fs::write(dir.join("app.ps1"), app).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let command = args("-NoProfile app.ps1 leaked-script-arg");
+        let p = profile(&ctx, exe, &command, None).unwrap();
+        assert!(
+            p.output.contains("results:alpha|ok|alpha:True;beta|n/a|beta:False;1-0--"),
+            "profile output mismatch:\n{}",
+            p.output
+        );
+
+        let check_fn = p.functions.iter().find(|f| f.name == "New-CheckResult").unwrap();
+        let rec_out = dir.join("check.jsonl");
+        let rec = record(&ctx, exe, &command, check_fn, &rec_out, 500).unwrap();
+        assert_eq!(rec.calls, 2);
+
+        let nested_fn = p.functions.iter().find(|f| f.name == "Invoke-Nested").unwrap();
+        let nested_out = dir.join("nested.jsonl");
+        let rec_nested = record(&ctx, exe, &command, nested_fn, &nested_out, 500).unwrap();
+        assert_eq!(rec_nested.calls, 1);
+
+        // Direct Shim::Build checks for port fallback, $PSBoundParameters preservation, and @args forwarding.
+        let lib = write_support(&ctx).unwrap();
+        let port_check = r#"
+$ErrorActionPreference = 'Stop'
+. (Join-Path $args[0] 'types.ps1')
+function Format-When {
+    param(
+        [Parameter(Mandatory)]$When,
+        [ValidateSet('short', 'long')][string]$Style
+    )
+    "$($When.Year)|$($PSBoundParameters.ContainsKey('Style'))"
+}
+function Pass-Extra($First) { "$First|$($args -join ',')" }
+[FastAnything.Port]::F.Add(${function:Format-When}) | Out-Null
+$slot = [FastAnything.Port]::F.Count - 1
+$wrapped = [scriptblock]::Create([FastAnything.Shim]::Build(${function:Format-When}, 'port', $slot))
+$out = & $wrapped -When ([datetime]::new(2026, 1, 2))
+if ($out -cne '2026|False') { throw "got $out" }
+
+[FastAnything.Prof]::Add(${function:Pass-Extra}, 99) | Out-Null
+$extraWrap = [scriptblock]::Create([FastAnything.Shim]::Build(${function:Pass-Extra}, 'profile', 99))
+$extraOut = & $extraWrap 'a' 'b' 'c'
+if ($extraOut -cne 'a|b,c') { throw "extra got $extraOut" }
+'port-fallback-ok'
+"#;
+        let port_script = dir.join("port_check.ps1");
+        fs::write(&port_script, port_check).unwrap();
+        let port_out = Command::new(exe)
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&port_script)
+            .arg(&lib)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            port_out.status.success() && String::from_utf8_lossy(&port_out.stdout).contains("port-fallback-ok"),
+            "{}",
+            combined(&port_out)
+        );
     }
 }
