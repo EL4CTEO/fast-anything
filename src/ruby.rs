@@ -164,14 +164,12 @@ pub fn default_json(value: &str) -> Option<String> {
     Some(match v {
         "nil" => "null".into(),
         "true" | "false" | "[]" | "{}" => v.into(),
-        _ if v.replace('_', "").parse::<i64>().is_ok() => v.replace('_', ""),
-        _ if v.parse::<f64>().is_ok() => v.into(),
-        _ if v.len() >= 2
-            && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) =>
-        {
-            serde_json::to_string(&v[1..v.len() - 1]).ok()?
-        }
-        _ => return None,
+        _ => crate::native::number_json(v, true).or_else(|| {
+            if v.starts_with('"') && (v.contains("#{") || v.contains("#@") || v.contains("#$")) {
+                return None;
+            }
+            crate::native::quoted_json(v, &['\'', '\\'], &['"', '\\'])
+        })?,
     })
 }
 
@@ -597,11 +595,20 @@ mod tests {
     #[test]
     fn ruby_defaults_become_json() {
         assert_eq!(default_json("2").as_deref(), Some("2"));
+        assert_eq!(default_json("+2").as_deref(), Some("2"));
         assert_eq!(default_json("1_000").as_deref(), Some("1000"));
+        assert_eq!(default_json("1_000.5").as_deref(), Some("1000.5"));
         assert_eq!(default_json("nil").as_deref(), Some("null"));
         assert_eq!(default_json("'a'").as_deref(), Some("\"a\""));
+        assert_eq!(default_json("\"#tag\"").as_deref(), Some("\"#tag\""));
         assert_eq!(default_json("[]").as_deref(), Some("[]"));
-        assert_eq!(default_json("SOME_CONST"), None);
+        for rejected in ["SOME_CONST", "NaN", "Inf", "010", "_1", "'a' + 'b'", "\"a\\nb\"", "\"#{x}\""] {
+            assert_eq!(default_json(rejected), None, "should reject {rejected}");
+        }
+        for valid in ["2", "+2", "1_000", "1_000.5", "'a'", "\"#tag\""] {
+            let j = default_json(valid).unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&j).is_ok(), "invalid JSON for {valid}: {j}");
+        }
         assert!(is_ruby("ruby") && is_ruby("C:\\Ruby40-x64\\bin\\ruby.exe") && !is_ruby("rubocop"));
     }
 

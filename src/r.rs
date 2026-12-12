@@ -236,14 +236,13 @@ pub fn default_json(value: &str) -> Option<String> {
         "NULL" | "NA" => "null".into(),
         "TRUE" | "T" => "true".into(),
         "FALSE" | "F" => "false".into(),
-        _ if v.strip_suffix('L').unwrap_or(v).parse::<i64>().is_ok() => v.trim_end_matches('L').into(),
-        _ if v.parse::<f64>().is_ok() => v.into(),
-        _ if v.len() >= 2
-            && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) =>
-        {
-            serde_json::to_string(&v[1..v.len() - 1]).ok()?
+        _ => {
+            if let Some(int) = v.strip_suffix('L') {
+                return crate::native::number_json(int, false).filter(|s| !s.contains(['.', 'e', 'E']));
+            }
+            crate::native::number_json(v, false)
+                .or_else(|| crate::native::quoted_json(v, &['\'', '\\'], &['"', '\\']))?
         }
-        _ => return None,
     })
 }
 
@@ -755,9 +754,18 @@ mod tests {
             "list(\"lib\" = \"C:\\\\x\", \"n\" = 2, \"none\" = NULL, \"on\" = TRUE, \"xs\" = list(1, \"a\"))"
         );
         assert_eq!(default_json("2L").as_deref(), Some("2"));
+        assert_eq!(default_json("+2L").as_deref(), Some("2"));
+        assert_eq!(default_json(".5").as_deref(), Some("0.5"));
+        assert_eq!(default_json("1.").as_deref(), Some("1.0"));
         assert_eq!(default_json("TRUE").as_deref(), Some("true"));
         assert_eq!(default_json("NA").as_deref(), Some("null"));
         assert_eq!(default_json("'a'").as_deref(), Some("\"a\""));
-        assert_eq!(default_json("c(1, 2)"), None);
+        for rejected in ["c(1, 2)", "NaN", "Inf", "-Inf", "010", "\"a\\nb\"", "'a', 'b'"] {
+            assert_eq!(default_json(rejected), None, "should reject {rejected}");
+        }
+        for valid in ["2L", "+2L", ".5", "1.", "'a'"] {
+            let j = default_json(valid).unwrap();
+            assert!(serde_json::from_str::<serde_json::Value>(&j).is_ok(), "invalid JSON for {valid}: {j}");
+        }
     }
 }
