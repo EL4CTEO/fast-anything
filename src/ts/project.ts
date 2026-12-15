@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { join, relative, matchesGlob, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, matchesGlob, sep } from 'node:path';
 import { parse as parseToml, stringify } from 'smol-toml';
 import { parse as parseYaml } from 'yaml';
 import { parseTsconfig } from 'get-tsconfig';
@@ -24,10 +24,27 @@ type Package = {
   outDir?: string;
   dependencies: boolean;
 };
+export type CargoPackage = {
+  name: string;
+  dir: string;
+  bins: string[];
+  benches: string[];
+  benchmarks: string[];
+  defaultRun?: string;
+  hasLib: boolean;
+  checks: { build: string[]; test: string[] };
+};
+export type CargoInspection = {
+  workspace: boolean;
+  packages: CargoPackage[];
+  test: string[];
+  suggestion?: { package: string; bin: string; build: string[]; run: string[] };
+};
 export type Inspection = {
   manager: Manager;
   configured: boolean;
   packages: Package[];
+  cargo?: CargoInspection;
   workloads: string[];
   suggestion?: { workspace: string; script: string };
   warnings: string[];
@@ -159,6 +176,347 @@ function config(root: string): FastConfig | undefined {
   return parseToml(text(path)) as FastConfig;
 }
 
+type CargoManifest = {
+  package?: {
+    name?: string;
+    autobins?: boolean;
+    autobenches?: boolean;
+    'default-run'?: string;
+  };
+  workspace?: {
+    members?: string[];
+    exclude?: string[];
+  };
+  bin?: { name?: string; path?: string }[];
+  bench?: { name?: string; path?: string }[];
+  lib?: { name?: string; path?: string };
+};
+const isCargoBench = (name: string) =>
+  /^(?:bench(?:mark)?s?|perf(?:ormance)?|profile)(?:[_:-]|$)/i.test(name);
+const exeSuffix = process.platform === 'win32' ? '.exe' : '';
+
+function readCargoManifest(abs: string, warnings: string[]): CargoManifest | undefined {
+  const file = join(abs, 'Cargo.toml');
+  if (!existsSync(file)) return;
+  try {
+    return parseToml(text(file)) as CargoManifest;
+  } catch {
+    warnings.push('Could not parse ' + file + '. Check that Cargo.toml is valid TOML.');
+    return;
+  }
+}
+
+function cargoTargetsInDir(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  const names: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
+    if (entry.isFile() && entry.name.endsWith('.rs')) {
+      names.push(entry.name.slice(0, -3));
+    } else if (entry.isDirectory() && existsSync(join(dir, entry.name, 'main.rs'))) {
+      names.push(entry.name);
+    }
+  }
+  return names;
+}
+
+function describeCargoPackage(
+  root: string,
+  dir: string,
+  parsed: CargoManifest,
+  inWorkspace: boolean,
+): CargoPackage | undefined {
+  if (!parsed.package) return;
+  const abs = join(root, dir);
+  const name = parsed.package.name ?? (dir === '.' ? 'app' : (dir.split('/').at(-1) ?? 'app'));
+  const binSet = new Set<string>();
+  for (const b of parsed.bin ?? []) if (b.name) binSet.add(b.name);
+  if (parsed.package.autobins !== false) {
+    if (existsSync(join(abs, 'src', 'main.rs'))) binSet.add(name);
+    for (const b of cargoTargetsInDir(join(abs, 'src', 'bin'))) binSet.add(b);
+  }
+  const benchSet = new Set<string>();
+  for (const b of parsed.bench ?? []) if (b.name) benchSet.add(b.name);
+  if (parsed.package.autobenches !== false) {
+    for (const b of cargoTargetsInDir(join(abs, 'benches'))) benchSet.add(b);
+  }
+  const bins = [...binSet].sort();
+  const benches = [...benchSet].sort();
+  // Keep runnable bench binaries separate from `benches/*.rs` targets (`cargo bench --bench`).
+  const benchmarks = bins.filter(isCargoBench);
+  const hasLib = !!parsed.lib || existsSync(join(abs, 'src', 'lib.rs'));
+  const pkgFlag = inWorkspace && dir !== '.' ? ['-p', name] : [];
+  return {
+    name,
+    dir,
+    bins,
+    benches,
+    benchmarks,
+    defaultRun: parsed.package['default-run'],
+    hasLib,
+    checks: {
+      build: ['cargo', 'build', '--release', ...pkgFlag],
+      test: ['cargo', 'test', ...pkgFlag],
+    },
+  };
+}
+
+function cargoMemberDirs(root: string, members: string[], excludes: string[], warnings: string[]) {
+  if (!members.length) return [];
+  const include = members.map((p) => p.replace(/^\.\//, '').replace(/\/$/, ''));
+  const exclude = excludes.map((p) => p.replace(/^\.\//, '').replace(/\/$/, ''));
+  const found: string[] = [];
+  const queue = ['.'];
+  const ignored = new Set(['node_modules', 'dist', 'target', 'build', '.git', '.venv', 'vendor']);
+  for (let i = 0; i < queue.length; i++) {
+    if (i >= 5000) {
+      warnings.push('Cargo workspace discovery reached 5,000 folders.');
+      break;
+    }
+    const dir = queue[i]!;
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      if (
+        !entry.isDirectory() ||
+        entry.name.startsWith('.') ||
+        ignored.has(entry.name) ||
+        entry.isSymbolicLink()
+      )
+        continue;
+      const rel = dir === '.' ? entry.name : dir + '/' + entry.name;
+      if (exclude.some((glob) => matchesGlob(rel, glob))) continue;
+      if (include.some((glob) => matchesGlob(rel, glob)) && existsSync(join(root, rel, 'Cargo.toml')))
+        found.push(rel);
+      if (include.some((glob) => glob.includes('**') || glob.split('/').length > rel.split('/').length))
+        queue.push(rel);
+    }
+  }
+  return found.sort();
+}
+
+function inspectCargo(root: string, warnings: string[]): CargoInspection | undefined {
+  const rootManifest = readCargoManifest(root, warnings);
+  if (!rootManifest) return;
+  const workspace = !!rootManifest.workspace;
+  const packages: CargoPackage[] = [];
+  const rootPkg = describeCargoPackage(root, '.', rootManifest, workspace);
+  if (rootPkg) packages.push(rootPkg);
+  if (rootManifest.workspace?.members?.length) {
+    for (const dir of cargoMemberDirs(
+      root,
+      rootManifest.workspace.members,
+      rootManifest.workspace.exclude ?? [],
+      warnings,
+    )) {
+      const m = readCargoManifest(join(root, dir), warnings);
+      if (!m) continue;
+      const pkg = describeCargoPackage(root, dir, m, true);
+      if (pkg) packages.push(pkg);
+    }
+  }
+  const benchBins = packages.flatMap((p) =>
+    p.benchmarks.map((bin) => ({ package: p.name, dir: p.dir, bin })),
+  );
+  let suggestion: CargoInspection['suggestion'];
+  if (benchBins.length === 1) {
+    const only = benchBins[0]!;
+    const pkgFlag = workspace && only.dir !== '.' ? ['-p', only.package] : [];
+    suggestion = {
+      package: only.package,
+      bin: only.bin,
+      build: ['cargo', 'build', '--release', ...pkgFlag, '--bin', only.bin],
+      run: ['./target/release/' + only.bin + exeSuffix],
+    };
+  } else if (benchBins.length === 0) {
+    const allBins = packages.flatMap((p) => p.bins.map((bin) => ({ package: p.name, dir: p.dir, bin })));
+    if (allBins.length === 1) {
+      const only = allBins[0]!;
+      const pkgFlag = workspace && only.dir !== '.' ? ['-p', only.package] : [];
+      suggestion = {
+        package: only.package,
+        bin: only.bin,
+        build: ['cargo', 'build', '--release', ...pkgFlag, '--bin', only.bin],
+        run: ['./target/release/' + only.bin + exeSuffix],
+      };
+    }
+  }
+  return {
+    workspace,
+    packages,
+    test: ['cargo', 'test'],
+    suggestion,
+  };
+}
+
+const cargoValueFlags = new Set([
+  '--bin',
+  '--example',
+  '-p',
+  '--package',
+  '--profile',
+  '--target',
+  '--target-dir',
+  '--features',
+  '-F',
+  '--manifest-path',
+  '--config',
+  '-j',
+  '--jobs',
+  '--message-format',
+  '--color',
+  '-Z',
+  '-C',
+]);
+const cargoPreValueFlags = new Set(['--config', '--color', '-C', '-Z']);
+
+function splitCargoRun(
+  root: string,
+  argv: string[],
+  cargo?: CargoInspection,
+): { build: string[]; run: string[] } | undefined {
+  const first = argv[0]?.replace(/\.exe$/i, '');
+  if (!first || !/(?:^|[\\/])cargo$/i.test(first)) return;
+  let i = 1;
+  const pre: string[] = [];
+  if (argv[i]?.startsWith('+')) {
+    pre.push(argv[i]!);
+    i++;
+  }
+  while (i < argv.length && argv[i]!.startsWith('-')) {
+    const flag = argv[i]!;
+    pre.push(flag);
+    if (cargoPreValueFlags.has(flag) && i + 1 < argv.length) {
+      pre.push(argv[i + 1]!);
+      i += 2;
+    } else {
+      i++;
+    }
+  }
+  const sub = argv[i];
+  if (sub !== 'run' && sub !== 'r') return;
+  const rest = argv.slice(i + 1);
+  const sepIdx = rest.indexOf('--');
+  const cargoArgs = sepIdx < 0 ? rest : rest.slice(0, sepIdx);
+  const appArgs = sepIdx < 0 ? [] : rest.slice(sepIdx + 1);
+
+  let profileDir = 'debug';
+  let binName: string | undefined;
+  let exampleName: string | undefined;
+  let pkgName: string | undefined;
+  let targetTriple: string | undefined;
+  let targetDir: string | undefined;
+  let manifestPath: string | undefined;
+  const buildFlags: string[] = [];
+
+  for (let j = 0; j < cargoArgs.length; j++) {
+    const a = cargoArgs[j]!;
+    if (a === '--release' || a === '-r') {
+      profileDir = 'release';
+      buildFlags.push(a);
+    } else if (a === '--profile' && j + 1 < cargoArgs.length) {
+      const p = cargoArgs[++j]!;
+      profileDir = p === 'dev' || p === 'test' ? 'debug' : p === 'bench' ? 'release' : p;
+      buildFlags.push(a, p);
+    } else if (a.startsWith('--profile=')) {
+      const p = a.slice(10);
+      profileDir = p === 'dev' || p === 'test' ? 'debug' : p === 'bench' ? 'release' : p;
+      buildFlags.push(a);
+    } else if (a === '--bin' && j + 1 < cargoArgs.length) {
+      binName = cargoArgs[++j]!;
+      buildFlags.push(a, binName);
+    } else if (a.startsWith('--bin=')) {
+      binName = a.slice(6);
+      buildFlags.push(a);
+    } else if (a === '--example' && j + 1 < cargoArgs.length) {
+      exampleName = cargoArgs[++j]!;
+      buildFlags.push(a, exampleName);
+    } else if (a.startsWith('--example=')) {
+      exampleName = a.slice(10);
+      buildFlags.push(a);
+    } else if ((a === '-p' || a === '--package') && j + 1 < cargoArgs.length) {
+      pkgName = cargoArgs[++j]!;
+      buildFlags.push(a, pkgName);
+    } else if (a.startsWith('--package=')) {
+      pkgName = a.slice(10);
+      buildFlags.push(a);
+    } else if (a === '--target' && j + 1 < cargoArgs.length) {
+      targetTriple = cargoArgs[++j]!;
+      buildFlags.push(a, targetTriple);
+    } else if (a.startsWith('--target=')) {
+      targetTriple = a.slice(9);
+      buildFlags.push(a);
+    } else if (a === '--target-dir' && j + 1 < cargoArgs.length) {
+      targetDir = cargoArgs[++j]!;
+      buildFlags.push(a, targetDir);
+    } else if (a.startsWith('--target-dir=')) {
+      targetDir = a.slice(13);
+      buildFlags.push(a);
+    } else if (a === '--manifest-path' && j + 1 < cargoArgs.length) {
+      manifestPath = cargoArgs[++j]!;
+      buildFlags.push(a, manifestPath);
+    } else if (a.startsWith('--manifest-path=')) {
+      manifestPath = a.slice(16);
+      buildFlags.push(a);
+    } else if (cargoValueFlags.has(a) && j + 1 < cargoArgs.length) {
+      buildFlags.push(a, cargoArgs[++j]!);
+    } else if (a.startsWith('-')) {
+      buildFlags.push(a);
+    } else {
+      // Positional argument after `cargo run` is passed to the binary.
+      appArgs.unshift(...cargoArgs.slice(j));
+      break;
+    }
+  }
+
+  let effectiveCargo = cargo;
+  let defaultBaseTarget = './target';
+  let targetPkgDir = '.';
+  if (manifestPath) {
+    const absManifest = isAbsolute(manifestPath) ? resolve(manifestPath) : resolve(root, manifestPath);
+    const relManifest = relative(root, absManifest).replaceAll('\\', '/');
+    if (
+      !relManifest ||
+      relManifest.startsWith('..') ||
+      isAbsolute(relManifest) ||
+      !existsSync(absManifest)
+    ) {
+      return;
+    }
+    const manifestDir = dirname(absManifest);
+    const relDir = relative(root, manifestDir).replaceAll('\\', '/') || '.';
+    const isRootWorkspaceMember = !!cargo?.workspace && cargo.packages.some((p) => p.dir === relDir);
+    if (relDir !== '.' && !isRootWorkspaceMember) {
+      defaultBaseTarget = './' + relDir + '/target';
+      effectiveCargo = inspectCargo(manifestDir, []);
+      if (!effectiveCargo) return;
+      targetPkgDir = '.';
+    } else {
+      targetPkgDir = relDir;
+    }
+  }
+
+  let relExe: string | undefined;
+  if (exampleName) {
+    relExe = 'examples/' + exampleName + exeSuffix;
+  } else {
+    if (!binName) {
+      if (!effectiveCargo) return;
+      const pkg = pkgName
+        ? effectiveCargo.packages.find((p) => p.name === pkgName)
+        : (effectiveCargo.packages.find((p) => p.dir === targetPkgDir) ??
+          (effectiveCargo.packages.length === 1 ? effectiveCargo.packages[0] : undefined));
+      binName = pkg?.defaultRun ?? (pkg?.bins.length === 1 ? pkg.bins[0] : undefined);
+    }
+    if (!binName) return;
+    relExe = binName + exeSuffix;
+  }
+  const baseTarget = (targetDir ?? defaultBaseTarget).replace(/\/+$/, '');
+  const binary = [baseTarget, ...(targetTriple ? [targetTriple] : []), profileDir, relExe].join('/');
+  return {
+    build: [argv[0]!, ...pre, 'build', ...buildFlags],
+    run: [binary, ...appArgs],
+  };
+}
+
 /** Read-only inventory. Never starts package managers or installs dependencies. */
 export function inspectProject(root: string): Inspection {
   const pkg = readManifest(root);
@@ -176,6 +534,7 @@ export function inspectProject(root: string): Inspection {
       : []),
     ...workspaceDirs(root, patterns, warnings).map((dir) => describe(root, dir, warnings)),
   ];
+  const cargo = inspectCargo(root, warnings);
   const fast = config(root);
   const rootPkg = packages.find((p) => p.dir === '.');
   const candidates = rootPkg?.benchmarks.length
@@ -197,6 +556,7 @@ export function inspectProject(root: string): Inspection {
   return {
     manager: pm,
     packages,
+    ...(cargo ? { cargo } : {}),
     warnings,
     configured: !!fast,
     workloads: (fast?.workload ?? []).map((w) => w.name),
@@ -259,6 +619,66 @@ export function execution(root: string, o: Options, init = false): Execution {
   const result: Execution = { argv: o.argv?.length ? o.argv : undefined, test: o.test };
   const argv =
     result.argv ?? (Array.isArray(configured?.run) ? configured.run : configured?.run.split(/\s+/)) ?? [];
+  const hasCargo = existsSync(join(root, 'Cargo.toml'));
+  const isCargoCommand = /(?:^|[\\/])cargo(?:\.exe)?$/i.test(argv[0] ?? '');
+  if ((hasCargo || isCargoCommand) && !o.script && !o.workspace) {
+    const info = inspectProject(root);
+    const cargo = info.cargo;
+    if ((cargo || isCargoCommand) && !o.noInfer) {
+      if (result.argv?.length && isCargoCommand) {
+        const split = splitCargoRun(root, result.argv, cargo);
+        if (split) {
+          result.build = split.build;
+          result.argv = split.run;
+        }
+      } else if (selected && cargo && !info.packages.length) {
+        if (cargo.suggestion) {
+          result.build = cargo.suggestion.build;
+          result.argv = cargo.suggestion.run;
+        } else {
+          const available = cargo.packages.flatMap((p) =>
+            (p.benchmarks.length ? p.benchmarks : p.bins).map((bin) => ({
+              pkg: p.name,
+              dir: p.dir,
+              bin,
+            })),
+          );
+          if (available.length) {
+            const first = available[0]!;
+            const pkgFlag = cargo.workspace && first.dir !== '.' ? ` -p ${first.pkg}` : '';
+            throw new Error(
+              'Multiple Cargo binary targets found (' +
+                available
+                  .slice(0, 6)
+                  .map((a) => a.bin)
+                  .join(', ') +
+                '). Pass a command after --, e.g. fast-anything scan -- cargo run --release' +
+                pkgFlag +
+                ' --bin ' +
+                first.bin +
+                '.',
+            );
+          }
+          const benches = cargo.packages.flatMap((p) => p.benches);
+          throw new Error(
+            benches.length
+              ? 'No Cargo binary target found (found Cargo benches: ' +
+                  benches.slice(0, 6).join(', ') +
+                  '). Pass a command after --, e.g. fast-anything scan -- cargo bench --bench ' +
+                  benches[0] +
+                  '.'
+              : 'No Cargo binary target found. Pass your workload after --.',
+          );
+        }
+      }
+      if (cargo && (!fast || init) && !result.test && !info.packages.length) {
+        result.test = cargo.test;
+      }
+      if (!info.packages.length) return result;
+    } else if (selected && !info.packages.length) {
+      throw new Error('No unique benchmark. Run fast-anything inspect or pass a command after --.');
+    }
+  }
   const projectHint =
     !!o.script ||
     !!o.workspace ||

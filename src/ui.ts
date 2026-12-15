@@ -300,9 +300,48 @@ export function render(v: View, details = false) {
       if (shown.length < p.packages.length)
         prose(p.packages.length - shown.length + ' more packages. Add --details for all.', 2, muted);
     }
+    if (p.cargo?.packages.length) {
+      group(p.cargo.workspace ? 'Cargo workspace' : 'Cargo');
+      const shown = details ? p.cargo.packages : p.cargo.packages.slice(0, 8);
+      for (const pkg of shown) {
+        add('  ' + ivory(clip(pkg.name, w - 12)) + '   ' + muted(clip(pkg.dir, w - 12)));
+        if (pkg.benchmarks.length) prose('Benchmarks   ' + pkg.benchmarks.join(', '), 4, mint);
+        const otherBins = pkg.bins.filter((b) => !pkg.benchmarks.includes(b));
+        if (otherBins.length) prose('Binaries     ' + otherBins.join(', '), 4);
+        if (pkg.benches.length)
+          prose(
+            'Cargo benches  ' + pkg.benches.map((b) => 'cargo bench --bench ' + b).join(', '),
+            4,
+            muted,
+          );
+        prose('Checks       ' + pkg.checks.test.join(' '), 4, muted);
+      }
+      if (shown.length < p.cargo.packages.length)
+        prose(p.cargo.packages.length - shown.length + ' more crates. Add --details for all.', 2, muted);
+    }
     if (!v.actions?.length) {
       group('Examples');
-      add('  fast-anything scan -- node bench.mjs\n  fast-anything scan -- python main.py');
+      if (p.cargo?.packages.length) {
+        const sampleBin =
+          p.cargo.suggestion?.bin ??
+          p.cargo.packages.flatMap((pkg) => (pkg.benchmarks.length ? pkg.benchmarks : pkg.bins))[0];
+        const sampleBench = p.cargo.packages.flatMap((pkg) => pkg.benches)[0];
+        add(
+          sampleBin
+            ? '  fast-anything scan -- cargo run --release --bin ' +
+                sampleBin +
+                '\n  fast-anything init -- cargo run --release --bin ' +
+                sampleBin
+            : sampleBench
+              ? '  fast-anything scan -- cargo bench --bench ' +
+                sampleBench +
+                '\n  fast-anything init -- cargo bench --bench ' +
+                sampleBench
+              : '  fast-anything scan -- cargo run --release',
+        );
+      } else {
+        add('  fast-anything scan -- node bench.mjs\n  fast-anything scan -- python main.py');
+      }
     }
     for (const line of p.warnings) prose(line, 2, amber);
   }

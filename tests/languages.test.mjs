@@ -113,12 +113,16 @@ test('an arbitrary runtime needs observable results, and a wrong answer never re
   });
   assert.match(verdict.attempt.result.reason, /insufficient whole-workload evidence/);
 });
-test('Rust sources build outside the timed command and retain workload-only evidence', async () => {
+test('Rust sources build outside the timed command and retain workload-only verification', async () => {
   const root = join(home, 'compiled');
   cpSync(resolve('examples/rust'), root, { recursive: true });
   const e = new Engine(root);
   const r = await e.execute('go', { mode: 'native', runs: 3 });
-  assert.equal(r.scan.level, 'workload');
+  assert.ok(['profile', 'workload'].includes(r.scan.level), r.scan.level);
+  if (process.platform === 'darwin') {
+    assert.equal(r.scan.level, 'profile');
+    assert.ok(r.scan.symbols >= 1);
+  }
   assert.equal(r.attempts[0].choice.language, 'rust');
   const verdict = r.attempts[0].result;
   assert.equal(verdict.level, 'workload', verdict.reason);

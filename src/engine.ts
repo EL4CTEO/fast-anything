@@ -110,7 +110,7 @@ export class Engine {
         tools: info,
         support: coverage,
         message:
-          'Replay    Python · JavaScript · TypeScript\nProfile   Ruby · PHP · Go · Java · Kotlin · C · C++ · C# · CUDA · Swift · R · PowerShell\nWorkload  Any executable with observable output\nPort      ' +
+          'Replay    Python · JavaScript · TypeScript\nProfile   Rust · Ruby · PHP · Go · Java · Kotlin · C · C++ · C# · CUDA · Swift · R · PowerShell\nWorkload  Any executable with observable output\nPort      ' +
           targets(v.root)
             .filter((t) => !t.manual)
             .map((t) => t.language)

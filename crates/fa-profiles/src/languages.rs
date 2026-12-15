@@ -30,9 +30,10 @@ pub struct Report {
 }
 
 /// Name, how it runs, how it reaches the port, and the doctor check for its runtime.
-const SUPPORTED: [(&str, &str, &str, &str); 14] = [
+const SUPPORTED: [(&str, &str, &str, &str); 15] = [
     ("Python 3.10+", "python app.py", "PyO3 extension module", "python"),
     ("JavaScript / TypeScript", "node app.ts  (22+; or bun, deno run -A)", "napi-rs addon", "node"),
+    ("Rust", "cargo run --release  (or rustc -O main.rs)", "native Rust (in-language)", "cargo"),
     ("Ruby 3.3+", "ruby app.rb", "C entry point through Fiddle", "ruby"),
     ("Java 22+", "java App.java  (or Maven, Gradle)", "C entry point through the FFM API", "java"),
     ("Kotlin/JVM", "gradle run  (src/main/kotlin, JDK 22+)", "C entry point through the FFM API", "java"),
@@ -163,6 +164,8 @@ mod tests {
             "swift",
             "xcodebuild",
             "nvcc",
+            "cargo",
+            "rustc",
         ] {
             let label = Lang::detect(program).unwrap().label();
             let label = if label == "JavaScript" { "JavaScript / TypeScript" } else { label };

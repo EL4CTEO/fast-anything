@@ -118,6 +118,7 @@ const registry = new Map(
 export const coverage = {
   replay: ['python', 'javascript', 'typescript'],
   profile: [
+    'rust',
     'ruby',
     'java',
     'kotlin',
