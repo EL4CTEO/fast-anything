@@ -191,6 +191,9 @@ fn rust_profile_request(
     args: &[String],
 ) -> Option<(Vec<String>, Vec<(String, String)>)> {
     let mut env = Vec::new();
+    if let Some(cache) = cargo_cache::cache_dir(&r.state, "cargo-cache-profile") {
+        env.push(("FA_RUST_PROFILE_TARGET_DIR".to_owned(), cache.to_string_lossy().into_owned()));
+    }
     let run_args = argv(w);
     if let Some(build_cmd) = &p.config.checks.build {
         let build_args = cmd_argv(build_cmd);
@@ -278,7 +281,11 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String]) -> Result<
     let rust_req = if r.profile_command.is_empty() {
         rust_profile_request(p, w, r, args)
     } else if matches!(name.as_str(), "cargo" | "rustc") {
-        Some((args.to_vec(), Vec::new()))
+        let mut env = Vec::new();
+        if let Some(cache) = cargo_cache::cache_dir(&r.state, "cargo-cache-profile") {
+            env.push(("FA_RUST_PROFILE_TARGET_DIR".to_owned(), cache.to_string_lossy().into_owned()));
+        }
+        Some((args.to_vec(), env))
     } else {
         None
     };
@@ -330,12 +337,12 @@ pub fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     let root = r.state.join("baseline");
     if let Some(cmd) = &p.config.checks.build {
         Events.step("Building the baseline outside the timer");
-        let done = run::run_check(
+        let done = cargo_cache::run_check(
             p,
+            &r.state,
             &r.base,
             cmd,
             p.config.checks.timeout.map(|s| s.duration()).unwrap_or(Duration::from_secs(600)),
-            None,
         )?;
         ensure!(done.ok, "baseline build failed. {}", done.summary)
     }

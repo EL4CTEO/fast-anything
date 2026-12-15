@@ -19,7 +19,7 @@ use std::{fs, time::Duration};
 
 const SEED: u64 = 831_557;
 
-fn checks(p: &Project, tree: &Path, build: &[String]) -> Result<Vec<String>> {
+fn checks(p: &Project, state: &Path, tree: &Path, build: &[String]) -> Result<Vec<String>> {
     let c = &p.config.checks;
     let timeout = c.timeout.map(|t| t.duration()).unwrap_or(Duration::from_secs(300));
     let native = (!build.is_empty()).then(|| Cmd::Argv(build.to_vec()));
@@ -34,7 +34,7 @@ fn checks(p: &Project, tree: &Path, build: &[String]) -> Result<Vec<String>> {
     for (name, cmd) in commands.into_iter().chain(c.extra.iter().map(|x| (x.name.as_str(), Some(&x.run)))) {
         if let Some(cmd) = cmd {
             Events.detail(name);
-            let result = run::run_check(p, tree, cmd, timeout, None)?;
+            let result = cargo_cache::run_check(p, state, tree, cmd, timeout)?;
             ensure!(result.ok, "{name} failed. {}", result.summary);
             passed.push(name.to_owned());
         }
@@ -475,9 +475,9 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     ensure!((3..=100).contains(&runs) && (0.0..1.0).contains(&gain), "expected 3–100 runs and a gain below 100%");
     let root = r.state.join("checks").join(fa_core::now_ms().to_string());
     Events.step("Baseline checks");
-    checks(p, &r.base, &[])?;
+    checks(p, &r.state, &r.base, &[])?;
     Events.step("Candidate checks");
-    let checks = checks(p, &r.candidate, &r.build)?;
+    let checks = checks(p, &r.state, &r.candidate, &r.build)?;
     Events.step("Establishing clean output");
     let reference = sample(p, w, &r.base, &root.join("reference"), false)?;
     let expected = fingerprint(w, &reference)?;

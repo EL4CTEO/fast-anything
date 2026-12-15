@@ -1,4 +1,5 @@
 //! Private, single-request process interface. Only the coordinator writes user-facing output.
+mod cargo_cache;
 mod context;
 mod portable;
 mod verify;
@@ -167,7 +168,7 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     if let Some(command) = &p.config.checks.build {
         Events.step("Building the baseline before measurement");
         let timeout = p.config.checks.timeout.map(|s| s.duration()).unwrap_or(std::time::Duration::from_secs(300));
-        let done = fa_measure::run::run_check(p, &r.base, command, timeout, None)?;
+        let done = cargo_cache::run_check(p, &r.state, &r.base, command, timeout)?;
         ensure!(done.ok, "baseline build failed. {}", done.summary);
     }
     let options = fa_graph::IndexOptions {

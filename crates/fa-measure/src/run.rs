@@ -450,9 +450,22 @@ pub fn run_check(
     timeout: Duration,
     probe: Option<(&ProbeSpec, &Path)>,
 ) -> anyhow::Result<CheckRun> {
+    run_check_with_env(project, tree, cmd, timeout, &[], probe)
+}
+
+/// Like [`run_check`], with additional environment variables applied after `CI=1`.
+pub fn run_check_with_env(
+    project: &Project,
+    tree: &Path,
+    cmd: &Cmd,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+    probe: Option<(&ProbeSpec, &Path)>,
+) -> anyhow::Result<CheckRun> {
     let tree = std::path::absolute(tree).with_context(|| format!("could not resolve {}", tree.display()))?;
     let mut env = crate::copies::env(project, &tree);
     env.push(("CI".to_string(), "1".to_string()));
+    env.extend(extra_env.iter().cloned());
     if let Some((spec, out_dir)) = probe {
         let out_dir =
             std::path::absolute(out_dir).with_context(|| format!("could not resolve {}", out_dir.display()))?;
