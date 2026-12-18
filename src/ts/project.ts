@@ -238,12 +238,45 @@ function loaders(command: string) {
   if (/\btsconfig-paths\/register\b/.test(command)) result.push('tsconfig-paths/register');
   return result;
 }
-function launcher(argv: string[]) {
-  const tool = argv[0]?.replace(/\.cmd$/i, '');
-  if (!tool || !managers.includes(tool as Manager)) return;
-  const index = argv.findIndex((s) => s === 'run' || s === 'run-script');
-  if (index < 0) return;
-  return argv.slice(index + 1).find((s) => !s.startsWith('-'));
+const workspaceOptions: Record<Manager, { flags: string[]; prefixes: string[] }> = {
+  npm: { flags: ['--workspace', '-w'], prefixes: ['--workspace='] },
+  pnpm: { flags: ['--dir', '-C'], prefixes: ['--dir='] },
+  yarn: { flags: ['--cwd'], prefixes: ['--cwd='] },
+  bun: { flags: ['--cwd'], prefixes: ['--cwd='] },
+};
+function launcher(argv: string[]): { script?: string; workspace?: string } {
+  const tool = argv[0]?.replace(/\.(?:cmd|exe)$/i, '').toLowerCase() as Manager | undefined;
+  if (!tool || !managers.includes(tool)) return {};
+  const { flags, prefixes } = workspaceOptions[tool];
+  const stop = argv.indexOf('--');
+  const head = stop < 0 ? argv : argv.slice(0, stop);
+  let workspace: string | undefined;
+  let runIndex = -1;
+  let script: string | undefined;
+  for (let i = 1; i < head.length; i++) {
+    const arg = head[i]!;
+    const prefix = prefixes.find((p) => arg.startsWith(p));
+    if (prefix) {
+      workspace ??= arg.slice(prefix.length) || undefined;
+      continue;
+    }
+    if (flags.includes(arg) || (runIndex < 0 && tool === 'yarn' && arg === 'workspace')) {
+      const next = head[++i];
+      if (!workspace && next) workspace = next;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    if (runIndex < 0) {
+      if (arg === 'run' || arg === 'run-script') {
+        runIndex = i;
+        continue;
+      }
+      return {};
+    }
+    script ??= arg;
+    if (tool !== 'npm') break;
+  }
+  return runIndex >= 0 && script ? { script, workspace } : {};
 }
 export function execution(root: string, o: Options, init = false): Execution {
   if (o.script && o.argv?.length) throw new Error('Select a package script or supply argv after --');
@@ -266,17 +299,11 @@ export function execution(root: string, o: Options, init = false): Execution {
     /^(?:node|tsx|ts-node|npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?$/i.test(argv[0] ?? '');
   if (!projectHint) return result;
   const info = inspectProject(root);
-  const workspaceFlag = argv.find((value) => value.startsWith('--workspace='))?.slice(12);
-  const workspaceArg = argv.findIndex((v) => ['--workspace', '--dir', '--cwd', '-w'].includes(v));
-  const selectedDir =
-    workspaceFlag ??
-    (workspaceArg > 0 ? argv[workspaceArg + 1] : argv[1] === 'workspace' ? argv[2] : undefined);
+  const parsed = launcher(argv);
   const requested =
-    o.workspace ??
-    (launcher(argv) ? selectedDir : undefined) ??
-    (selected && !o.script ? info.suggestion?.workspace : undefined);
+    o.workspace ?? parsed.workspace ?? (selected && !o.script ? info.suggestion?.workspace : undefined);
   let pack = requested ? resolvePackage(info, requested) : info.packages.find((p) => p.dir === '.');
-  let script = o.script ?? launcher(argv);
+  let script = o.script ?? parsed.script;
   if (selected) {
     if (!requested && script && !pack?.scripts.includes(script)) {
       const matches = info.packages.filter((p) => p.scripts.includes(script!));
