@@ -149,3 +149,45 @@ test('npm workspace with tsx and path aliases is measured, rewritten, typechecke
   assert.deepEqual(readFileSync(file), original);
   assert.match((await e.execute('diff', { session: run.session, attempt: a.id })).diff, /new Set<string>/);
 });
+test('raw package-manager argv parses workspace flags, Windows shims, and script passthrough args', () => {
+  const root = workspace('raw-argv');
+  const rootManifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  rootManifest.scripts.bench = 'node --import tsx root-bench.ts';
+  write(join(root, 'package.json'), rootManifest);
+
+  for (const argv of [
+    ['npm', 'run', '-w', 'apps/report', 'bench'],
+    ['npm', 'run', '--workspace', '@store/report', 'bench'],
+    ['npm', 'run', 'bench', '-w', 'apps/report'],
+    ['NPM.CMD', 'run', '-w', 'apps/report', 'bench'],
+    ['pnpm', 'run', '--dir', './apps/report', 'bench'],
+    ['pnpm', '--dir=./apps/report', 'run', 'bench'],
+    ['pnpm', '-C', 'apps/report', 'run', 'bench'],
+    ['bun.exe', '--cwd=./apps/report', 'run', 'bench'],
+    ['yarn', '--silent', 'workspace', '@store/report', 'run', 'bench'],
+    ['npm', 'run', '-w', 'apps/report', 'bench', '--', '-w', '4'],
+  ]) {
+    const plan = execution(root, { argv });
+    assert.equal(plan.workspace, 'apps/report', argv.join(' '));
+    assert.equal(plan.script, 'bench', argv.join(' '));
+    assert.deepEqual(plan.imports, ['tsx'], argv.join(' '));
+    assert.equal(plan.config, 'apps/report/tsconfig.json', argv.join(' '));
+  }
+
+  for (const argv of [
+    ['npm', 'run', 'bench', '--', '-w', '4'],
+    ['npm', 'run', 'bench', '--', '--workspace=other'],
+    ['pnpm', '-w', 'run', 'bench'],
+    ['pnpm', 'run', 'bench', '--dir', 'fixtures'],
+    ['bun', 'run', 'bench', '--cwd', 'fixtures'],
+  ]) {
+    const plan = execution(root, { argv });
+    assert.equal(plan.workspace, '.', argv.join(' '));
+    assert.equal(plan.script, 'bench', argv.join(' '));
+    assert.deepEqual(plan.imports, ['tsx'], argv.join(' '));
+  }
+
+  const execPlan = execution(root, { argv: ['npm', 'exec', '--', 'run', 'bench'] });
+  assert.equal(execPlan.script, undefined);
+  assert.equal(execPlan.workspace, undefined);
+});
