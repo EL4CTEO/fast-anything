@@ -500,7 +500,11 @@ function start() {
         if (builtin) {
           fresh = !builtinSeen.has(filename);
           builtinSeen.add(filename);
-        } else fresh = Module._cache[filename] === undefined;
+        } else {
+          // an ES module importing a CommonJS file caches it (loaded=false) before _load runs, so that still counts as its first load
+          const cached = Module._cache[filename];
+          fresh = cached === undefined || (cached.loaded === false && !loadChain.includes(filename));
+        }
       } catch {
         return original.apply(this, arguments); /*fa:real*/
       }
