@@ -9,7 +9,14 @@ export function indexedCollection(text: string, attempt: Attempt): string | unde
     const m = pattern.exec(normalized);
     if (!m) return;
     const line = normalized.slice(0, m.index).split('\n').length;
-    if (attempt.focus.name !== '[workload]' && Math.abs(line - attempt.focus.line) > 6) return;
+    const inlinedRustCallee =
+      file.endsWith('.rs') && !!m[1] && attempt.focus.name === 'main' && normalized.includes(m[1] + '(');
+    if (
+      attempt.focus.name !== '[workload]' &&
+      !inlinedRustCallee &&
+      Math.abs(line - attempt.focus.line) > 6
+    )
+      return;
     const out = normalized.slice(0, m.index) + render(...m) + normalized.slice(m.index + m[0].length);
     return text.includes('\r\n') ? out.replaceAll('\n', '\r\n') : out;
   };

@@ -28,6 +28,7 @@ mod python;
 mod r;
 mod report;
 mod ruby;
+mod rust;
 mod sha256;
 mod show;
 mod state;

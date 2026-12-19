@@ -100,6 +100,45 @@ export function guide(view: View): View {
         script,
         workspace: workspace === '.' ? undefined : workspace,
       });
+    } else if (project.cargo?.packages.length && !project.packages.some((p) => p.benchmarks.length)) {
+      if (project.cargo.suggestion) {
+        const sug = project.cargo.suggestion;
+        const sugPkg = project.cargo.packages.find((p) => p.name === sug.package);
+        const pkgFlag = project.cargo.workspace && sugPkg && sugPkg.dir !== '.' ? ['-p', sugPkg.name] : [];
+        add('scan', 'Measure ' + sug.bin + ' (build & run split automatically)', {
+          argv: ['cargo', 'run', '--release', ...pkgFlag, '--bin', sug.bin],
+        });
+      } else {
+        const binCandidates = project.cargo.packages.flatMap((pkg) =>
+          (pkg.benchmarks.length ? pkg.benchmarks : pkg.bins).map((bin) => ({
+            pkg: pkg.name,
+            dir: pkg.dir,
+            bin,
+          })),
+        );
+        if (binCandidates.length) {
+          for (const item of binCandidates.slice(0, 6)) {
+            const pkgFlag = project.cargo.workspace && item.dir !== '.' ? ['-p', item.pkg] : [];
+            add('scan', 'Measure ' + item.bin + ' (pass any extra args after --)', {
+              argv: ['cargo', 'run', '--release', ...pkgFlag, '--bin', item.bin],
+            });
+          }
+        } else {
+          const benchCandidates = project.cargo.packages.flatMap((pkg) =>
+            pkg.benches.map((bench) => ({
+              pkg: pkg.name,
+              dir: pkg.dir,
+              bench,
+            })),
+          );
+          for (const item of benchCandidates.slice(0, 6)) {
+            const pkgFlag = project.cargo.workspace && item.dir !== '.' ? ['-p', item.pkg] : [];
+            add('scan', 'Measure benchmark ' + item.bench, {
+              argv: ['cargo', 'bench', ...pkgFlag, '--bench', item.bench],
+            });
+          }
+        }
+      }
     } else
       for (const pkg of project.packages)
         for (const script of pkg.benchmarks) {

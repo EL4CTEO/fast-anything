@@ -4,7 +4,7 @@
 use crate::hotspot::Hotspot;
 use crate::state::{Ctx, Port, Verify};
 use crate::util::{combined, output, tail};
-use crate::{cfamily, csharp, golang, java, kotlin, node, php, powershell, python, r, ruby, swift};
+use crate::{cfamily, csharp, golang, java, kotlin, node, php, powershell, python, r, ruby, rust, swift};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -31,6 +31,7 @@ pub enum Lang {
     Kotlin,
     #[serde(rename = "powershell")]
     PowerShell,
+    Rust,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +100,8 @@ impl Lang {
             Ok(Lang::PowerShell)
         } else if swift::is_swift(program) {
             Ok(Lang::Swift)
+        } else if rust::is_rust(program) {
+            Ok(Lang::Rust)
         } else if let Some(lang) = cfamily::detect(program) {
             Ok(lang)
         } else if let Some(hint) = wrapper_hint(program) {
@@ -154,6 +157,7 @@ impl Lang {
             Lang::R => "R",
             Lang::Kotlin => "Kotlin",
             Lang::PowerShell => "PowerShell",
+            Lang::Rust => "Rust",
         }
     }
 
@@ -171,6 +175,7 @@ impl Lang {
             Lang::R => r::resolve(program, root),
             Lang::Kotlin => java::resolve(program, root),
             Lang::PowerShell => powershell::resolve(program, root),
+            Lang::Rust => rust::resolve(program, root),
         }
     }
 
@@ -191,6 +196,7 @@ impl Lang {
                 | Lang::CSharp
                 | Lang::PowerShell
                 | Lang::Swift
+                | Lang::Rust
         ) || (self == Lang::R && cfg!(unix))
     }
 
@@ -222,6 +228,7 @@ impl Lang {
             Lang::R => r::profile(ctx, exe, args, duration),
             Lang::Kotlin => kotlin::profile(ctx, exe, args, duration),
             Lang::PowerShell => powershell::profile(ctx, exe, args, duration),
+            Lang::Rust => rust::profile(ctx, exe, args, duration),
         }
     }
 
@@ -247,6 +254,7 @@ impl Lang {
             Lang::R => r::record(ctx, exe, args, hs, out, limit),
             Lang::Kotlin => kotlin::record(ctx, exe, args, hs, out, limit),
             Lang::PowerShell => powershell::record(ctx, exe, args, hs, out, limit),
+            Lang::Rust => rust::record(ctx, exe, args, hs, out, limit),
         }
     }
 
@@ -264,6 +272,7 @@ impl Lang {
             Lang::R => r::scaffold(ctx, hs, helpers, port),
             Lang::Kotlin => kotlin::scaffold(ctx, hs, helpers, port),
             Lang::PowerShell => powershell::scaffold(ctx, hs, helpers, port),
+            Lang::Rust => rust::scaffold(ctx, hs, helpers, port),
         }
     }
 
@@ -281,6 +290,7 @@ impl Lang {
             Lang::R => r::verify(ctx, port),
             Lang::Kotlin => kotlin::verify(ctx, port),
             Lang::PowerShell => powershell::verify(ctx, port),
+            Lang::Rust => rust::verify(ctx, port),
         }
     }
 
@@ -298,6 +308,7 @@ impl Lang {
             Lang::R => r::enable(ctx, port),
             Lang::Kotlin => kotlin::enable(ctx, port),
             Lang::PowerShell => powershell::enable(ctx, port),
+            Lang::Rust => rust::enable(ctx, port),
         }
     }
 
@@ -315,6 +326,7 @@ impl Lang {
             Lang::R => r::disable(ctx, port),
             Lang::Kotlin => kotlin::disable(ctx, port),
             Lang::PowerShell => powershell::disable(ctx, port),
+            Lang::Rust => rust::disable(ctx, port),
         }
     }
 
@@ -357,7 +369,8 @@ impl Lang {
             | Lang::CSharp
             | Lang::Kotlin
             | Lang::R
-            | Lang::PowerShell => built.clone(),
+            | Lang::PowerShell
+            | Lang::Rust => built.clone(),
         };
         (built, dest)
     }
