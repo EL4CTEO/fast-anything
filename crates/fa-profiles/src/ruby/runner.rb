@@ -12,7 +12,14 @@ IO_CALLS = %i[puts print p pp gets printf putc open system exec spawn sleep warn
 IO_RECEIVERS = %w[File IO Dir STDIN STDOUT STDERR $stdout $stderr $stdin Kernel Net::HTTP Socket TCPSocket Process FileUtils Open3].freeze
 NONDET_CALLS = %i[rand srand].freeze
 NONDET_RECEIVERS = %w[Random Time SecureRandom Date DateTime].freeze
+RANDOM_ORDER_CALLS = %i[shuffle shuffle! sample].freeze
 GUARDS = ["__FILE__==$0", "$0==__FILE__", "__FILE__==$PROGRAM_NAME", "$PROGRAM_NAME==__FILE__"].freeze
+
+# Array#shuffle / #sample draw from the global RNG unless given a random: keyword
+def seeded?(call)
+  args = call.arguments&.arguments || []
+  args.any? { |a| a.is_a?(Prism::KeywordHashNode) && a.elements.any? { |e| e.is_a?(Prism::AssocNode) && e.key.respond_to?(:unescaped) && e.key.unescaped == "random" } }
+end
 
 # The app's  ruby [options] script.rb [args]: -C and -I act as ruby acts on them (in order, so a
 # relative -I follows an earlier -C), -r libraries are returned to be required just before the script.
@@ -144,6 +151,7 @@ def describe(path, line, name, entry, root)
       io << "#{recv}.#{n.name}" if recv && IO_RECEIVERS.include?(recv)
       nondet << (recv ? "#{recv}.#{n.name}" : n.name.to_s) if (recv.nil? && NONDET_CALLS.include?(n.name)) || NONDET_RECEIVERS.include?(recv)
       local = recv.nil? || recv == "self" || recv == owner_base
+      nondet << "#{recv ? "#{recv}." : ""}#{n.name}" if RANDOM_ORDER_CALLS.include?(n.name) && !seeded?(n)
       helpers << n.name.to_s if local && siblings.include?(n.name) && n.name != node.name
     when Prism::XStringNode, Prism::InterpolatedXStringNode then io << "backticks"
     when Prism::YieldNode then blockers << "yields to a block"

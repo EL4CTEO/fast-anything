@@ -509,6 +509,30 @@ mod tests {
     }
 
     #[test]
+    fn unseeded_shuffle_and_sample_are_not_deterministic() {
+        let Ok(ruby) = resolve("ruby", Path::new(".")) else {
+            eprintln!("no Ruby 3.3+ on PATH, skipping");
+            return;
+        };
+        let tmp = std::env::temp_dir();
+        // macOS's temp folder is behind a symlink; the profile has the real paths
+        let tmp = if cfg!(windows) { tmp } else { tmp.canonicalize().unwrap() };
+        let dir = tmp.join(format!("fa-rb-shuffle-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let lib = "def pick(items)\n  items.shuffle.first\nend\n\ndef pick_seeded(items, rng)\n  items.shuffle(random: rng).first\nend\n";
+        let app = "require_relative \"lib\"\n\nt = 0\n200.times { t += pick([1, 2, 3]) + pick_seeded([1, 2, 3], Random.new(1)) }\nputs t\n";
+        fs::write(dir.join("lib.rb"), lib).unwrap();
+        fs::write(dir.join("app.rb"), app).unwrap();
+        let ctx = Ctx::open(&dir).unwrap();
+        let p = profile(&ctx, &ruby, &["app.rb".into()], None);
+        let _ = fs::remove_dir_all(&dir);
+        let p = p.unwrap();
+        let blockers = |name: &str| p.functions.iter().find(|f| f.name == name).map(|f| f.blockers.clone());
+        assert_eq!(blockers("pick"), Some(vec!["not deterministic: items.shuffle".to_string()]), "{:?}", p.functions);
+        assert_eq!(blockers("pick_seeded"), Some(vec![]), "{:?}", p.functions);
+    }
+
+    #[test]
     fn scan_applies_the_ruby_options_that_change_what_loads() {
         let Ok(ruby) = resolve("ruby", Path::new(".")) else {
             eprintln!("no Ruby 3.3+ on PATH, skipping");
