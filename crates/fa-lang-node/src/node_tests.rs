@@ -1672,6 +1672,24 @@ main();
 }
 
 #[test]
+fn profile_times_pg_queries_when_imported_from_an_es_module() {
+    let app = r#"
+import pg from 'pg';
+const client = new pg.Client();
+for (let i = 0; i < 4; i++) await client.query('SELECT name FROM users WHERE id = $1', [i]);
+"#;
+    let mut files = fake_packages();
+    files.push(("app.mjs", app));
+    let p = Project::new(&files);
+    let spec = p.spec(ProbeMode::Profile);
+    let out = p.run(&spec, &["app.mjs"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let report = p.report(&spec);
+    let pg = report.io.iter().find(|g| g.key == "SELECT name FROM users WHERE id = $1");
+    assert_eq!(pg.map(|g| g.count), Some(4), "{:?}", report.io.iter().map(|g| &g.key).collect::<Vec<_>>());
+}
+
+#[test]
 fn profile_reports_node_http_clients_by_route() {
     let app = r#"
 const http = require('node:http');
