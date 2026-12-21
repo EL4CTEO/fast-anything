@@ -130,6 +130,7 @@ export const coverage = {
     'csharp',
     'r',
     'powershell',
+    'rust',
   ],
   workload: 'Any executable workload with deterministic results',
   sources: Object.keys(extensions),
@@ -166,7 +167,9 @@ function sourcePaths(base: string) {
     .filter((file) => file && !protectedSource(file));
 }
 export function sourceFocus(base: string, wanted: string): Hot {
-  const [file, name] = wanted.replaceAll('\\', '/').split('::');
+  // A Rust method is named Type::method, so only the first separator ends the file.
+  const [file, ...rest] = wanted.replaceAll('\\', '/').split('::');
+  const name = rest.join('::');
   if (!file || !sourcePaths(base).includes(file))
     throw new Error('Select one unprotected source file in this snapshot');
   const path = safe(base, file);
