@@ -32,11 +32,23 @@ Pass the command after `fast-anything scan --`. Use each application's usual wor
 | Swift | `swift run -c release Product` | Supported SwiftPM layout and toolchain. Single files can use `swiftc` |
 | R | `Rscript main.R` | Rscript on PATH |
 | PowerShell | `pwsh -NoProfile -File main.ps1` | PowerShell or Windows PowerShell |
-| Rust | `cargo run --release` | Whole workload. See `examples/rust` for a separate build |
+| Rust | `cargo run --release` | A Cargo project, a `rustc` command or a program under `target/`. See [Rust](#rust). `examples/rust` shows a separate build |
 | Lua, Julia, Elixir, Dart or other runtimes | `lua app.lua`, `julia main.jl`, `elixir main.exs`, `dart run` | Whole workload or a custom profiler |
 | Unknown language | `your-runtime input.ext` | Use `--whole` and select a text file with `--focus input.ext` |
 
 The clean run must complete and provide observable behavior. Print a deterministic result or checksum, declare output files via `outputs`, or supply `state` commands. A process that only exits successfully provides insufficient evidence for a whole-workload win. A new file the run leaves behind must be listed in `outputs`. Build folders the project's own `.gitignore` covers, such as `.gradle/`, `build/`, `bin/` and `obj/`, are not counted. Arbitrary external effects are not monitored in this mode. Work against disposable services and fixtures.
+
+## Rust
+
+`fast-anything scan -- cargo run --release` names the hot functions of a Cargo project. `fast-anything scan --cwd examples/rust-cargo -- cargo run --release --quiet` is a small one to try. The profiler also takes a `rustc` command, such as `rustc -O main.rs`, and a built program under `target/`, such as `target/release/app`. For a built program it runs the project's `[checks].build` when that is a Cargo command and otherwise `cargo build` with the profile and target from the path.
+
+It puts a timer at the top of each function in the private copy, builds that copy into a folder of its own under the system temp directory and runs it once. Your sources, `Cargo.toml` and `Cargo.lock` are put back as soon as the build ends, and the project's own `target/` is never used. The same code runs on Windows, Linux and macOS. Dependencies are built once and kept for later scans of the same lock file. The reported times leave out the cost of the timers.
+
+- A function of up to three lines without a loop is counted inside its callers. `const fn`, `async fn`, `#[inline(always)]` functions and functions written inside a macro are not timed.
+- Procedural macro crates, and crates that are `no_std` or `no_main`, are left out and the scan says so.
+- `main` has to return normally. The profile is written when it ends, so `std::process::exit` leaves no profile and the scan falls back to the whole workload.
+- Only `cargo run` is profiled. Other Cargo commands, such as `cargo test`, run as a whole workload.
+- Functions are listed as `Type::method` and `module::function`. To pick one with `--focus`, write `src/lib.rs::Mesh::area`.
 
 ## Build separately
 

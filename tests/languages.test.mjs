@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, cpSync } from 'node:fs';
 import { Engine } from '../dist/engine.js';
 import { coverage, language } from '../dist/languages.js';
@@ -126,6 +127,24 @@ test('Rust sources build outside the timed command and retain workload-only evid
   assert.ok(verdict.checks.includes('build'));
   assert.equal(verdict.timing.samples.base.length, 3);
   assert.match(readFileSync(r.report, 'utf8'), /No per-call replay/);
+});
+test('a Cargo project is timed by function and its sources stay as they were', async (t) => {
+  if (spawnSync('cargo', ['--version'], { stdio: 'ignore' }).status !== 0)
+    return t.skip('cargo is not installed');
+  const root = join(home, 'cargo');
+  cpSync(resolve('examples/rust-cargo'), root, { recursive: true });
+  const before = readFileSync(join(root, 'src/main.rs'), 'utf8');
+  const e = new Engine(root);
+  const { scan } = await e.execute('scan', { argv: ['cargo', 'run', '--release', '--quiet'] });
+  assert.equal(scan.level, 'profile', scan.notes.join('\n'));
+  assert.ok(scan.languages.includes('rust'));
+  assert.deepEqual(
+    [scan.hot[0].symbol.file, scan.hot[0].symbol.name, scan.hot[0].calls],
+    ['src/main.rs', 'unique_count', 1],
+  );
+  assert.ok(scan.hot[0].self > 0 && scan.hot[0].share > 0);
+  assert.equal(readFileSync(join(root, 'src/main.rs'), 'utf8'), before);
+  assert.ok(!readFileSync(join(root, 'Cargo.toml'), 'utf8').includes('fa_prof_rt'));
 });
 test('custom collector can profile a new source language and cannot nominate a file outside the snapshot', async () => {
   const root = join(home, 'plugin');

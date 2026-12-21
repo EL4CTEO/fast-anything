@@ -1,0 +1,9 @@
+[project]
+languages = ["rust"]
+
+[[workload]]
+name = "catalog"
+run = ["cargo", "run", "--release", "--quiet"]
+
+[proof]
+runs = 5
