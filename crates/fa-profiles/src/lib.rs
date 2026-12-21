@@ -28,6 +28,7 @@ mod python;
 mod r;
 mod report;
 mod ruby;
+mod rust;
 mod sha256;
 mod show;
 mod state;
@@ -101,6 +102,9 @@ pub fn measure_command(argv: Vec<String>) -> anyhow::Result<serde_json::Value> {
     ui::set_quiet(true);
     let root = std::env::current_dir()?;
     anyhow::ensure!(root.join(".git").exists(), "expected an isolated checkout");
+    if rust::handles(&argv) {
+        return rust::measure(&root, &argv);
+    }
     let out = pipeline::scan(&root, argv, None)?;
     let functions: Vec<_> = out
         .hotspots
