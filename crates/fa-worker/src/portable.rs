@@ -116,17 +116,26 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String]) -> Result<
                 | "bun"
                 | "deno"
         );
-    ensure!(supported, "no function profiler for {name}");
+    // A Rust program: `cargo run`, `rustc`, or the program cargo built under target/.
+    let rust = matches!(name.as_str(), "cargo" | "rustc")
+        || program.replace('\\', "/").split('/').any(|part| part == "target");
+    ensure!(supported || rust, "no function profiler for {name}");
     ensure!(
         w.cwd.is_none() && w.env.is_empty() && w.drive.is_none(),
         "custom cwd, environment or driver uses whole-workload validation"
     );
     Events.step(&format!("Profiling with the {name} adapter"));
     let bin = std::env::current_exe()?.with_file_name(if cfg!(windows) { "fa-profiler.exe" } else { "fa-profiler" });
-    let out = fa_sys::proc::Command::new(bin, &r.base)
-        .envs(p.tree_env(&r.base))
+    // The Rust profiler rebuilds the program with timers: when the workload is the built program it
+    // needs the project's own build command, and a first build of the dependencies takes time.
+    let limit = Duration::from_secs(if rust { 900 } else { 180 });
+    let mut command = fa_sys::proc::Command::new(bin, &r.base).envs(p.tree_env(&r.base));
+    if let (true, Some(Cmd::Argv(build))) = (rust, &p.config.checks.build) {
+        command = command.env("FAST_ANYTHING_BUILD", serde_json::to_string(build)?);
+    }
+    let out = command
         .stdin_text(serde_json::to_string(args)?)
-        .timeout(w.timeout.map(|t| t.duration()).unwrap_or(Duration::from_secs(180)))
+        .timeout(w.timeout.map(|t| t.duration()).unwrap_or(limit))
         .keep_tail(4 * 1024 * 1024)
         .run()?;
     ensure!(out.success(), "{}", out.failure_summary(4));
