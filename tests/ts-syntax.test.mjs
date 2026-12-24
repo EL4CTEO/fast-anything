@@ -140,6 +140,103 @@ test('indexes readonly lists with a safe fallback for custom includes and iterat
     [[{ id: 2 }], [1]],
   ]);
 });
+test('readonly membership leaves custom arrays, getters and mutating rows on their original path', () => {
+  const values =
+    'export const select = (list: readonly number[], allowed: readonly number[]) => list.filter(x => allowed.includes(x))';
+  const patchedValues = rewrite(values);
+  assert.equal(patchedValues?.rule.id, 'readonly-membership');
+  const filterValues = executable(patchedValues.source, 'select');
+
+  const lazyAllowed = [1];
+  Object.defineProperty(lazyAllowed, 1, {
+    enumerable: true,
+    get() {
+      throw new Error('should not be evaluated');
+    },
+  });
+  assert.deepEqual(filterValues([1], lazyAllowed), [1]);
+
+  let emptyReads = 0;
+  const countedEmpty = [];
+  Object.defineProperty(countedEmpty, 0, {
+    enumerable: true,
+    get() {
+      emptyReads++;
+      return 1;
+    },
+  });
+  assert.deepEqual(filterValues([], countedEmpty), []);
+  assert.equal(emptyReads, 0);
+
+  let repeatReads = 0;
+  const countedRepeat = [];
+  Object.defineProperty(countedRepeat, 0, {
+    enumerable: true,
+    get() {
+      repeatReads++;
+      return 1;
+    },
+  });
+  assert.deepEqual(filterValues([1, 1], countedRepeat), [1, 1]);
+  assert.equal(repeatReads, 2);
+
+  const getterIncludes = [1];
+  Object.defineProperty(getterIncludes, 'includes', {
+    get() {
+      throw new Error('includes getter');
+    },
+  });
+  assert.deepEqual(filterValues([], getterIncludes), []);
+
+  const lateAllowed = [];
+  const mutatingList = [];
+  Object.defineProperty(mutatingList, 0, {
+    enumerable: true,
+    get() {
+      lateAllowed.push(9);
+      return 9;
+    },
+  });
+  assert.deepEqual(filterValues(mutatingList, lateAllowed), [9]);
+
+  const subclassAllowed = [];
+  class MutatingList extends Array {
+    filter(cb) {
+      subclassAllowed.push(2);
+      return super.filter(cb);
+    }
+  }
+  const derived = filterValues(MutatingList.from([2]), subclassAllowed);
+  assert.ok(derived instanceof MutatingList);
+  assert.deepEqual([...derived], [2]);
+
+  const rows =
+    'export function select(rows: readonly { id?: number }[], allowed: readonly number[]) { return rows.filter(r => allowed.includes(r.id)); }';
+  const patchedRows = rewrite(rows);
+  assert.equal(patchedRows?.rule.id, 'readonly-membership');
+  const filterRows = executable(patchedRows.source, 'select');
+
+  assert.deepEqual(filterRows([{}, { id: 1 }], [1]), [{ id: 1 }]);
+  assert.throws(() => filterRows([null], [1]), TypeError);
+
+  const mutAllowed = [1];
+  const mutatingRow = {
+    get id() {
+      mutAllowed.push(2);
+      return 2;
+    },
+  };
+  assert.deepEqual(filterRows([mutatingRow], mutAllowed), [mutatingRow]);
+
+  const inheritedAllowed = [1];
+  const inheritedRow = Object.create({
+    get id() {
+      inheritedAllowed.push(3);
+      return 3;
+    },
+  });
+  assert.deepEqual(filterRows([inheritedRow], inheritedAllowed), [inheritedRow]);
+});
 test('keeps stateful regexps, mutable arrays, escapes and variable Intl settings unchanged', () => {
   for (const body of [
     'return rows.map(row=>new RegExp("a","g").test(row))',
@@ -162,12 +259,25 @@ test('keeps stateful regexps, mutable arrays, escapes and variable Intl settings
     'return rows.filter(row=>allowed.includes(change(row)))',
     'const Set = other;return rows.filter(row=>allowed.includes(row))',
     'return rows.filter(row=>{ save(allowed);return allowed.includes(row) })',
+    'return rows.filter(row=>allowed.includes(row), sideEffect())',
+    'return rows.filter((row = sideEffect())=>allowed.includes(row))',
+    'return rows.filter((row, index)=>allowed.includes(row))',
+    'return rows.filter(row=>allowed.includes(box.id))',
   ])
     assert.equal(
       rewrite('function select(rows:string[], allowed:readonly string[]){' + body + '}'),
       undefined,
       body,
     );
+  for (const shadow of ['undefined', 'Object']) {
+    assert.equal(
+      rewrite(
+        `const ${shadow} = other; function select(rows: readonly string[], allowed: readonly string[]) { return rows.filter(row => allowed.includes(row)); }`,
+      ),
+      undefined,
+      shadow,
+    );
+  }
 });
 test('reuses formatters and stateless patterns within a single call, even on concise arrow expressions', () => {
   const examples = [
