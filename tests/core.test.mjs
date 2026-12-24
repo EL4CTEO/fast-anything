@@ -2,17 +2,27 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync, cpSync } from 'node:fs';
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  existsSync,
+  cpSync,
+  symlinkSync,
+} from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { advise } from '../dist/advisor.js';
 import { Engine, best } from '../dist/engine.js';
 import { plan } from '../dist/planner.js';
 import { Vault, git, safe } from '../dist/workspace.js';
+import { packedSnapshot } from '../dist/snapshot.js';
 import { report } from '../dist/report.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { version } from '../dist/model.js';
-import { bin } from '../dist/system.js';
+import { bin, hash } from '../dist/system.js';
 
 const cli = resolve('dist/cli.js');
 const temp = mkdtempSync(join(tmpdir(), 'FA v3 è-'));
@@ -88,6 +98,67 @@ test('snapshot does not commit or overwrite user changes and excludes secrets', 
     ),
   );
 });
+test('packed snapshot rejects linked entries, linked parents and traversal', async () => {
+  const root = join(temp, 'packed');
+  const target = join(temp, 'packed-target');
+  mkdirSync(root);
+  mkdirSync(target);
+  writeFileSync(join(target, 'note.txt'), 'private');
+  symlinkSync(target, join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const pack = (path) => Array.fromAsync(packedSnapshot(root, path + '\0', () => {}));
+  await assert.rejects(pack('linked'), /Linked sources or submodules/);
+  await assert.rejects(pack('linked/note.txt'), /Linked sources or submodules/);
+  await assert.rejects(pack('../packed-target/note.txt'), /Invalid snapshot path/);
+});
+
+test('snapshot refuses a source symlink', async (t) => {
+  const root = fixture('linked-source');
+  try {
+    symlinkSync('app.py', join(root, 'alias.py'), 'file');
+  } catch (error) {
+    if (process.platform === 'win32' && error.code === 'EPERM')
+      return t.skip('Creating file symlinks requires Windows Developer Mode or elevated privileges');
+    throw error;
+  }
+  await assert.rejects(new Vault(root).snapshot(), /Linked sources or submodules/);
+});
+
+test('apply and undo reject traversal and linked destinations before writing', async () => {
+  const root = join(temp, 'delivery');
+  const outside = join(temp, 'sibling');
+  mkdirSync(root);
+  mkdirSync(outside);
+  git(root, ['init', '-q']);
+  writeFileSync(join(root, '.gitignore'), '/linked\n');
+  writeFileSync(join(root, 'source.txt'), 'original');
+  writeFileSync(join(outside, 'note.txt'), 'unchanged');
+  const vault = new Vault(root);
+  const session = await vault.snapshot();
+  // Keep the link out of the inventory so apply reaches destination validation.
+  symlinkSync(outside, join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const dir = join(session.state, 'a1');
+  const patch = hash('fixture');
+  const proof = join(dir, 'proof-' + patch.slice(0, 16));
+  mkdirSync(proof, { recursive: true });
+  writeFileSync(join(dir, 'change.patch'), 'fixture');
+  writeFileSync(join(proof, 'source.txt'), 'updated');
+  for (const undo of [false, true]) {
+    const initial = undo ? 'updated' : 'original';
+    writeFileSync(join(root, 'source.txt'), initial);
+    for (const [path, reason] of [
+      ['../sibling/note.txt', /Invalid candidate path/],
+      ['linked/note.txt', /Refusing linked path/],
+      ['linked/new.txt', /Refusing linked path/],
+    ]) {
+      const files = { 'source.txt': [hash('original'), hash('updated')], [path]: [null, null] };
+      const attempt = { id: 'a1', patch, files, result: { status: 'keep' } };
+      assert.throws(() => vault.deliver(session, attempt, undo), reason);
+      assert.equal(readFileSync(join(root, 'source.txt'), 'utf8'), initial);
+      assert.equal(readFileSync(join(outside, 'note.txt'), 'utf8'), 'unchanged');
+      assert.ok(!existsSync(join(outside, 'new.txt')));
+    }
+  }
+});
 test('report escapes workload and stack samples', () => {
   const root = join(temp, 'report');
   mkdirSync(root);
@@ -139,6 +210,18 @@ test('MCP stdio negotiates, lists tools and returns structured errors', async (t
   const list = await client.listTools();
   for (const name of ['scan', 'plan', 'prepare', 'verify', 'status', 'apply', 'undo', 'report'])
     assert.ok(list.tools.some((t) => t.name === 'fast_' + name));
+  for (const [name, args, field] of [
+    ['fast_scan', { argv: [42] }, 'argv'],
+    ['fast_apply', {}, 'session'],
+    ['fast_apply', { session: 'example', attempt: false }, 'attempt'],
+    ['fast_undo', { session: 'invalid id' }, 'session'],
+    ['fast_history', { compact: 'yes' }, 'compact'],
+  ]) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, true, name);
+    assert.match(result.content[0].text, /input validation/i);
+    assert.ok(result.content[0].text.includes(field), name);
+  }
   const history = await client.callTool({ name: 'fast_history', arguments: {} });
   assert.deepEqual(history.structuredContent.history, []);
   assert.equal(
