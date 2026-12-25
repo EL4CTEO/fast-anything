@@ -153,6 +153,56 @@ with tempfile.TemporaryDirectory() as d:
 }
 
 #[test]
+fn pathlib_tracks_writes_regardless_of_import_order() {
+    let script = r#"
+import copy, io, os, sys, weakref
+import fast_hooks, fast_outside, fast_probe
+
+if sys.argv[1] == "early":
+    import pathlib
+fast_hooks.roots = [os.getcwd()]
+log = fast_outside.WriteLog(10)
+fast_probe._install_touch_hooks(fast_outside.hooks_after_import)
+fast_outside.install(write_list=log)
+fast_outside.install(write_list=log)
+from pathlib import Path
+assert open is io.open
+assert copy.deepcopy(open) is open
+assert weakref.ref(open)() is open
+path = Path("check.txt")
+path.write_text("hello", encoding="utf-8")
+assert path.read_text(encoding="utf-8") == "hello"
+path.unlink()
+log.settle(final=True)
+assert [(w["kind"], w["key"]) for w in log.items] == [("file-write", "check.txt")] * 2, log.items
+assert log.items[0]["digest"] != log.items[1]["digest"]
+
+class Closed:
+    def refuse(self, kind, key):
+        assert (kind, key) == ("file-write", "check.txt")
+
+fast_hooks.world = Closed()
+try:
+    path.write_bytes(b"blocked")
+except PermissionError:
+    pass
+else:
+    raise AssertionError("pathlib missed the write guard")
+assert not path.exists()
+"#;
+    let p = Project::new(&[]);
+    for order in ["early", "late"] {
+        let out = Command::new(python())
+            .args(["-S", "-c", script, order])
+            .env("PYTHONPATH", &p.rt)
+            .current_dir(&p.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{order}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
 fn writes_are_only_collected_when_asked_for() {
     let script = "open('out.txt', 'w').write('x')\n";
     let p = Project::new(&[("w.py", script)]);
