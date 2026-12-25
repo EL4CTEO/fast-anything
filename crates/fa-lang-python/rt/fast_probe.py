@@ -1086,6 +1086,7 @@ def _install_touch_hooks(watch):
         mode = a[1] if len(a) > 1 else k.get("mode", "r")
         return not isinstance(file, int) and isinstance(mode, str) and bool(writes.intersection(mode))
 
+    before = fast_outside.pathlib_ops()
     opener = _touching(builtins.open, "file-write", open_writes)
     builtins.open = opener
     io.open = opener
@@ -1095,6 +1096,7 @@ def _install_touch_hooks(watch):
         orig = getattr(os, name, None)
         if orig is not None and not getattr(orig, "_fa_touch", False):
             setattr(os, name, _touching(orig, "process" if name.startswith(("sys", "spawn", "start")) else "file-write"))
+    fast_outside.refresh_pathlib(before)
 
     def patch_subprocess(module):
         _touch_methods(module.Popen, ("__init__",), "process")
