@@ -158,6 +158,7 @@ export function evidence(w: Workload, plan: Plan, c: Comparison, t: Timing | und
   });
   if (c.status === 'mismatch') return { ...blocked('mismatch', 'mismatch'), testCounts: c.testCounts };
   if (c.issue === 'dependencies') return blocked('dependency');
+  if (c.testCounts?.after === null) return { ...blocked('tests'), testCounts: c.testCounts };
   if (c.issue === 'baseline') return blocked('baseline');
   if (c.issue === 'unchanged') return blocked('inputs');
   const { policy, inputs } = plan;

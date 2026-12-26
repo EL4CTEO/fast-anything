@@ -233,6 +233,32 @@ test('a test that passes on the base and fails on the pull request is a behavior
   assert.equal(report.checks[0].reason, 'mismatch');
   assert.doesNotMatch(p.stdout + p.stderr, /PRIVATE_MARKER/);
 });
+test('pr reports a missing candidate test summary even when the command succeeds', (t) => {
+  const f = fixture(t, policy, {
+    'app/logic.mjs': 'export const quiet = false;',
+    'app/driver.mjs': 'console.log(42);',
+    'app/checks.mjs': `import { quiet } from './logic.mjs';
+      console.log('PRIVATE_MARKER');
+      if (!quiet) {
+        const { test } = await import('node:test');
+        test('first', () => {});
+        test('second', () => {});
+      }`,
+  });
+  f.write('app/logic.mjs', 'export const quiet = true;');
+  f.commit();
+  const json = f.invoke([...refs, '--json']);
+  assert.equal(json.status, 3, json.stdout + json.stderr);
+  const report = JSON.parse(json.stdout);
+  assert.equal(report.status, 'inconclusive');
+  assert.equal(report.checks[0].reason, 'tests');
+  assert.deepEqual(report.checks[0].testCounts, { runner: 'node:test', before: 2, after: null });
+  const md = f.invoke([...refs, '--markdown']);
+  assert.equal(md.status, 3, md.stdout + md.stderr);
+  assert.match(md.stdout, /candidate test summary is missing/i);
+  assert.match(md.stdout, /2 passed/);
+  assert.doesNotMatch(json.stdout + md.stdout, /PRIVATE_MARKER/);
+});
 test('identical stdout cannot mask a changed declared output file', async (t) => {
   const f = fixture(
     t,

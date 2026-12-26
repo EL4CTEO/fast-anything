@@ -164,7 +164,12 @@ export function renderReview(r: Review, md = false, details = false) {
     if (c.reason === 'inputs') continue;
     title(c.id);
     if (c.reason) {
-      para(blocked[c.reason]);
+      const counts = c.testCounts;
+      if (c.reason === 'tests' && counts?.after === null)
+        para(
+          `The candidate test summary is missing or unrecognized. Baseline · ${code(counts.runner)} · ${counts.before} passed`,
+        );
+      else para(blocked[c.reason]);
       continue;
     }
     if (md)
