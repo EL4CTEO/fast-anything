@@ -66,7 +66,22 @@ function manager(root: string, declared?: string): Manager {
   return 'npm';
 }
 const scriptName = /^[\w][\w:./-]*$/;
-const persistent = /(?:^|\s)(?:--watch(?:=|\s|$)|-w(?:\s|$)|watch(?:\s|$)|--ui(?:\s|$))/;
+function npmWorkspace(command: string) {
+  if (/[^\w@./:= \t-]/.test(command)) return;
+  const argv = command.trim().split(/\s+/);
+  if (!/^npm(?:\.cmd|\.exe)?$/i.test(argv[0]!)) return;
+  const stop = argv.indexOf('--');
+  for (const [index, arg] of argv.entries()) {
+    if (arg !== '-w') continue;
+    const value = argv[index + 1];
+    if ((stop >= 0 && index > stop) || !value || value.startsWith('-')) return;
+  }
+  return launcher(argv).workspace;
+}
+function persistent(command: string) {
+  if (/(?:^|\s)(?:--watch(?:=|\s|$)|watch(?:\s|$)|--ui(?:\s|$))/.test(command)) return true;
+  return /(?:^|\s)-w(?:\s|$)/.test(command) && !npmWorkspace(command);
+}
 const isBench = (s: string) => /^(?:bench(?:mark)?s?|perf(?:ormance)?|profile)(?:[:/-]|$)/.test(s);
 const checks = {
   build: ['build', 'compile'],
@@ -80,7 +95,7 @@ function describe(root: string, dir: string, warnings: string[]): Package {
     (name) => scriptName.test(name) && !!pkg.scripts[name]?.trim(),
   );
   const ok = (s: string) =>
-    scripts.includes(s) && !persistent.test(pkg.scripts[s]!) && !/no test specified/i.test(pkg.scripts[s]!);
+    scripts.includes(s) && !persistent(pkg.scripts[s]!) && !/no test specified/i.test(pkg.scripts[s]!);
   const result: Package = {
     name: pkg.name ?? dir,
     dir,
@@ -210,12 +225,10 @@ export function inspectProject(root: string): Inspection {
   };
 }
 
-function resolvePackage(project: Inspection, value: string) {
+function findPackage(project: Inspection, value: string) {
   const key = value.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/$/, '') || '.';
   const matches = project.packages.filter((p) => p.dir === key || p.name === key);
-  if (matches.length !== 1)
-    throw new Error('Choose one workspace package name or folder from fast-anything inspect.');
-  return matches[0]!;
+  return matches.length === 1 ? matches[0] : undefined;
 }
 function scriptCommand(pm: Manager, p: Package, script: string): string[] {
   if (!scriptName.test(script) || !p.scripts.includes(script))
@@ -308,7 +321,10 @@ export function execution(root: string, o: Options, init = false): Execution {
   const parsed = launcher(argv);
   const requested =
     o.workspace ?? parsed.workspace ?? (selected && !o.script ? info.suggestion?.workspace : undefined);
-  let pack = requested ? resolvePackage(info, requested) : info.packages.find((p) => p.dir === '.');
+  const rootPkg = info.packages.find((p) => p.dir === '.');
+  let pack = requested ? findPackage(info, requested) : rootPkg;
+  if (requested && !pack)
+    throw new Error('Choose one workspace package name or folder from fast-anything inspect.');
   let script = o.script ?? parsed.script;
   if (selected) {
     if (!requested && script && !pack?.scripts.includes(script)) {
@@ -339,13 +355,14 @@ export function execution(root: string, o: Options, init = false): Execution {
       else if (existsSync(join(root, 'tsconfig.json'))) result.config = 'tsconfig.json';
     }
     if (pack && (!fast || init)) {
-      const rootPkg = info.packages.find((p) => p.dir === '.');
-      const pkgBuild = pack.checks.build ? pack : rootPkg;
+      const forwarded = selected && pack === rootPkg ? npmWorkspace(command) : undefined;
+      const fallback = forwarded ? findPackage(info, forwarded) : rootPkg;
+      const pkgBuild = pack.checks.build ? pack : fallback;
       const emit = /(?:^|[\s/\\])(?:dist|lib|out|build)[/\\]/.test(command);
       if (pkgBuild?.checks.build && (emit || !!pack.outDir || selected) && script !== pkgBuild.checks.build)
         result.build = scriptCommand(info.manager, pkgBuild, pkgBuild.checks.build);
-      const typed = pack.checks.typecheck ? pack : rootPkg;
-      const tested = pack.checks.test ? pack : rootPkg;
+      const typed = pack.checks.typecheck ? pack : fallback;
+      const tested = pack.checks.test ? pack : fallback;
       if (typed?.checks.typecheck && script !== typed.checks.typecheck)
         result.typecheck = scriptCommand(info.manager, typed, typed.checks.typecheck);
       if (!result.test && tested?.checks.test && script !== tested.checks.test)
