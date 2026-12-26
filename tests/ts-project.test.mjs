@@ -88,6 +88,17 @@ test('pnpm include and exclude globs, ambiguous scripts and explicit checks', ()
   assert.deepEqual(chosen.test, ['node', 'checks.js']);
   assert.deepEqual(parse(configText(chosen)).checks.test, chosen.test);
 });
+test('auto-selecting a root benchmark wrapper keeps the workspace test', () => {
+  const root = join(tmp, 'wrapper');
+  write(join(root, 'package.json'), { workspaces: ['pkg'], scripts: { bench: 'npm run -w pkg bench' } });
+  write(join(root, 'pkg/package.json'), {
+    name: 'pkg',
+    scripts: { bench: 'node main.mjs', test: 'node test.mjs' },
+  });
+  const plan = execution(root, {});
+  assert.deepEqual(plan.argv, ['npm', '--silent', 'run', 'bench']);
+  assert.deepEqual(plan.test, ['npm', '--silent', '--workspace=./pkg', 'run', 'test']);
+});
 test('watch mode and development servers are never inferred as a benchmark', () => {
   const root = join(tmp, 'server');
   write(join(root, 'package.json'), {
@@ -96,10 +107,16 @@ test('watch mode and development servers are never inferred as a benchmark', () 
       start: 'node server.js',
       dev: 'vite',
       benchmark: 'vitest --watch',
+      'bench:watch': 'tsc -w src.ts',
+      'bench:args': 'npm run bench -- -w pkg',
+      'bench:missing': 'npm run bench -w',
+      'bench:chain': 'npm run bench && tsc -w src.ts',
+      'bench:pnpm': 'pnpm run -w pkg bench',
       test: 'echo "Error: no test specified" && exit 1',
     },
   });
   const project = inspectProject(root);
+  assert.deepEqual(project.packages[0].benchmarks, []);
   assert.ok(!project.suggestion);
   assert.ok(!project.packages[0].checks.test);
   assert.throws(() => execution(root, {}), /Choose --script/);

@@ -97,6 +97,43 @@ test('slowdown uses reversed reciprocal bounds, uncertainty and independent cont
   assert.equal(judge({ ...timing, samples: { ...samples, trial: [1, 0, 1] } }, 1).status, 'inconclusive');
 });
 
+test('guard runs build and test scripts forwarded with npm -w', async (t) => {
+  const { root, put, commit } = fixture(t);
+  mkdirSync(join(root, 'pkg'));
+  put(
+    'package.json',
+    JSON.stringify({
+      private: true,
+      workspaces: ['pkg'],
+      scripts: {
+        bench: 'npm run -w pkg bench',
+        build: 'npm run -w pkg build',
+        test: 'npm run -w pkg test',
+      },
+    }),
+  );
+  put(
+    'pkg/package.json',
+    JSON.stringify({
+      name: 'pkg',
+      scripts: { bench: 'node main.mjs', build: 'node build.mjs', test: 'node test.mjs' },
+    }),
+  );
+  put('pkg/build.mjs', "import {copyFileSync} from 'node:fs'; copyFileSync('src.mjs', 'app.mjs')");
+  put('pkg/main.mjs', "import {price} from './src.mjs'; console.log(price(21))");
+  put(
+    'pkg/test.mjs',
+    "import {price} from './app.mjs'; import assert from 'node:assert/strict'; assert.equal(price(0),0)",
+  );
+  put('pkg/src.mjs', 'export const price=qty=>(qty??1)*2');
+  const base = commit('original');
+  put('pkg/src.mjs', 'export const price=qty=>(qty||1)*2');
+  const head = commit('break zero quantity');
+  const result = await runRegression(root, 'guard', { base, head, script: 'bench', runs: 3 });
+  assert.equal(result.status, 'mismatch');
+  assert.match(result.comparisons[0].reason, /test command passes .* and fails on the candidate/);
+});
+
 test('guard compares working bytes, runs a common build and leaves staged, dirty and untracked files intact', async (t) => {
   const { root, git, put, commit, original, clean } = fixture(t);
   put('.env', 'excluded even when tracked');
