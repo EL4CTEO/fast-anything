@@ -346,11 +346,12 @@ fn default_bin(base: &Path, package: Option<&str>) -> Option<String> {
             packages.into_iter().filter(|p| defaults.is_empty() || defaults.contains(&p["id"])).collect()
         }
     };
+    let mut defaults = chosen.iter().filter_map(|p| p["default_run"].as_str());
+    if let Some(name) = defaults.next() {
+        return defaults.next().is_none().then(|| name.to_owned());
+    }
     let mut bins = Vec::new();
     for p in &chosen {
-        if let Some(name) = p["default_run"].as_str() {
-            return Some(name.to_owned());
-        }
         for t in p["targets"].as_array().into_iter().flatten() {
             if t["kind"].as_array().is_some_and(|k| k.iter().any(|x| x == "bin")) {
                 bins.push(t["name"].as_str()?.to_owned());
@@ -739,6 +740,32 @@ mod tests {
         ] {
             assert!(dotnet_run(&s(whole), Path::new(".")).is_none(), "{whole:?}");
         }
+    }
+
+    #[test]
+    fn cargo_requires_a_unique_default_among_selected_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let manifest = base.join("Cargo.toml");
+        let workspace = "[workspace]\nresolver = '2'\nmembers = ['alpha', 'beta']\n";
+        std::fs::write(&manifest, workspace).unwrap();
+        let write_member = |name: &str, default: &str| {
+            let member = base.join(name);
+            std::fs::create_dir_all(member.join("src")).unwrap();
+            std::fs::write(member.join("src/main.rs"), "fn main() {}").unwrap();
+            let package = format!("[package]\nname = '{name}'\nversion = '0.1.0'\n{default}");
+            std::fs::write(member.join("Cargo.toml"), package).unwrap();
+        };
+        write_member("alpha", "");
+        write_member("beta", "");
+        assert_eq!(default_bin(base, None), None);
+        write_member("alpha", "default-run = 'alpha'");
+        assert_eq!(default_bin(base, None).as_deref(), Some("alpha"));
+        write_member("beta", "default-run = 'beta'");
+        assert_eq!(default_bin(base, None), None);
+        std::fs::write(manifest, format!("{workspace}default-members = ['alpha']\n")).unwrap();
+        assert_eq!(default_bin(base, None).as_deref(), Some("alpha"));
+        assert_eq!(default_bin(base, Some("beta")).as_deref(), Some("beta"));
     }
 
     #[test]
