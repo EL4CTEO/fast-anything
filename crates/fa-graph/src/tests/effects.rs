@@ -66,13 +66,37 @@ fn python_a_parameter_called_random_is_not_nondeterministic() {
 
 #[test]
 fn javascript_nondeterministic_covers_math_random_and_dates() {
-    let f = js(
-        "function f() {\n  const a = Math.random();\n  const b = Date.now();\n  const c = new Date();\n  return [a, b, c];\n}\n",
+    let f = js("function f() {
+          return [Math.random(), Date.now(), new Date(), Date(0).length,
+                  globalThis.Math.random(), globalThis.Date.now(), globalThis.process.uptime()];
+        }");
+    assert_eq!(
+        sym(&f, "f").effects.nondeterministic,
+        [
+            "Math.random",
+            "Date.now",
+            "new Date",
+            "Date",
+            "globalThis.Math.random",
+            "globalThis.Date.now",
+            "globalThis.process.uptime",
+        ]
     );
-    let nd = &sym(&f, "f").effects.nondeterministic;
-    assert!(nd.contains(&"Math.random".to_string()), "{nd:?}");
-    assert!(nd.contains(&"Date.now".to_string()), "{nd:?}");
-    assert!(nd.iter().any(|e| e.contains("Date")), "{nd:?}");
+}
+
+#[test]
+fn javascript_local_bindings_shadow_clock_and_random_sources() {
+    let f = js("const Date = x => x;
+        function f(globalThis) {
+          const Math = globalThis.Math;
+          return Date(0) + Math.random() + globalThis.Date.now();
+        }
+        function g(items) {
+          const { Math } = globalThis;
+          return items.map(process => process.uptime()).length + Math.random();
+        }");
+    assert!(sym(&f, "f").effects.nondeterministic.is_empty());
+    assert_eq!(sym(&f, "g").effects.nondeterministic, ["Math.random"]);
 }
 
 #[test]

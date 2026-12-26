@@ -762,6 +762,7 @@ struct ModuleInfo {
     vars: HashSet<String>,
     /// Names bound to functions, classes or imports at module level.
     defs: HashSet<String>,
+    global_aliases: HashSet<String>,
     containers: HashMap<String, Container>,
     mutated: HashSet<String>,
     /// Local names the file exports (`export { a }`, `module.exports = { a }`, `exports.a = a`).
@@ -802,6 +803,9 @@ fn module_value_decl(n: Node<'_>, src: &str, m: &mut ModuleInfo) {
                 || require_call(v, src).is_some()
         });
         for nm in names {
+            if is_builtin_root(&nm) && binds_global(d, &nm, src) {
+                m.global_aliases.insert(nm.clone());
+            }
             if is_def {
                 m.defs.insert(nm);
             } else {
@@ -1558,6 +1562,7 @@ struct FnScan<'w, 'a> {
     this_ok: bool,
     params: HashSet<String>,
     locals: HashSet<String>,
+    builtin_bindings: Vec<BuiltinBinding>,
     /// Names bound to a function defined in this body (`const f = () => ..`, `function f() {}`).
     local_fns: HashSet<String>,
     scan: Scan,
@@ -1612,20 +1617,58 @@ fn is_nested_symbol(n: Node<'_>, src: &str) -> bool {
 struct Bound {
     counts: HashMap<String, u32>,
     declared: HashSet<String>,
+    builtin_bindings: Vec<BuiltinBinding>,
 }
 
-impl Bound {
-    fn bind(&mut self, names: Vec<String>, declares: bool) {
-        for name in names {
-            if declares {
-                self.declared.insert(name.clone());
-            }
-            *self.counts.entry(name).or_insert(0) += 1;
+struct BuiltinBinding {
+    name: String,
+    scope: std::ops::Range<usize>,
+    from_global: bool,
+}
+
+fn is_builtin_root(name: &str) -> bool {
+    matches!(name, "Date" | "Math" | "process" | "performance" | "globalThis")
+}
+
+fn binds_global(node: Node<'_>, name: &str, src: &str) -> bool {
+    let Some(value) = node.child_by_field_name("value").map(unwrap_expr) else { return false };
+    match value.kind() {
+        "identifier" => {
+            txt(value, src) == "globalThis"
+                && node.child_by_field_name("name").is_some_and(|n| n.kind() == "object_pattern")
         }
+        "member_expression" => callee_text(value, src).strip_prefix("globalThis.") == Some(name),
+        _ => false,
     }
 }
 
-fn collect_locals(n: Node<'_>, src: &str, b: &mut Bound) {
+fn collect_locals<'tree>(n: Node<'tree>, src: &str, b: &mut Bound, mut scope: Node<'tree>, mut body: Node<'tree>) {
+    match n.kind() {
+        "statement_block" | "switch_body" | "for_statement" | "for_in_statement" | "catch_clause" => scope = n,
+        kind if is_function_node(kind) => {
+            scope = n;
+            body = n.child_by_field_name("body").unwrap_or(n);
+        }
+        "variable_declaration" => scope = body,
+        _ => {}
+    }
+    let mut bind = |names: Vec<String>, declares: bool| {
+        for name in names {
+            if declares {
+                if is_builtin_root(&name)
+                    && !n.child_by_field_name("value").is_some_and(|v| require_call(v, src).is_some())
+                {
+                    b.builtin_bindings.push(BuiltinBinding {
+                        from_global: binds_global(n, &name, src),
+                        name: name.clone(),
+                        scope: scope.byte_range(),
+                    });
+                }
+                b.declared.insert(name.clone());
+            }
+            *b.counts.entry(name).or_insert(0) += 1;
+        }
+    };
     let names_of = |node: Option<Node<'_>>| {
         let mut names = Vec::new();
         if let Some(x) = node {
@@ -1639,31 +1682,31 @@ fn collect_locals(n: Node<'_>, src: &str, b: &mut Bound) {
         | "class_declaration"
         | "abstract_class_declaration" => {
             if let Some(nm) = n.child_by_field_name("name") {
-                b.bind(vec![txt(nm, src).to_string()], true);
+                bind(vec![txt(nm, src).to_string()], true);
             }
             return;
         }
         "variable_declarator" => {
-            b.bind(names_of(n.child_by_field_name("name")), true);
+            bind(names_of(n.child_by_field_name("name")), true);
             if is_nested_symbol(n, src) {
                 return;
             }
         }
         "assignment_expression" | "augmented_assignment_expression" => {
-            b.bind(names_of(n.child_by_field_name("left")), false);
+            bind(names_of(n.child_by_field_name("left")), false);
         }
-        "for_in_statement" => b.bind(names_of(n.child_by_field_name("left")), true),
-        "catch_clause" => b.bind(names_of(n.child_by_field_name("parameter")), true),
+        "for_in_statement" => bind(names_of(n.child_by_field_name("left")), true),
+        "catch_clause" => bind(names_of(n.child_by_field_name("parameter")), true),
         k if is_function_node(k) => {
             let mut names = Vec::new();
             param_local_names(n, src, &mut names);
-            b.bind(names, true);
+            bind(names, true);
         }
         _ => {}
     }
     let mut c = n.walk();
     for ch in n.named_children(&mut c) {
-        collect_locals(ch, src, b);
+        collect_locals(ch, src, b, scope, body);
     }
 }
 
@@ -1789,13 +1832,19 @@ impl<'w, 'a> FnScan<'w, 'a> {
     fn new(w: &'w Walker<'a>, fnode: Node<'_>, params: &[Param], body: Node<'_>) -> Self {
         let src = w.src;
         let mut bound = Bound::default();
-        collect_locals(body, src, &mut bound);
+        collect_locals(body, src, &mut bound, body, body);
         let mut local_fns: HashSet<String> = HashSet::new();
         collect_local_fns(body, src, &mut local_fns);
-        let mut locals: HashSet<String> = std::mem::take(&mut bound.declared);
         let mut pnames = Vec::new();
         param_local_names(fnode, src, &mut pnames);
-        locals.extend(pnames);
+        for name in pnames.iter().filter(|name| is_builtin_root(name)) {
+            bound.builtin_bindings.push(BuiltinBinding {
+                name: name.clone(),
+                scope: fnode.byte_range(),
+                from_global: false,
+            });
+        }
+        bound.declared.extend(pnames);
         let simple_params: HashSet<String> = params
             .iter()
             .filter(|p| !p.variadic && !p.name.contains(['{', '[', ' ']))
@@ -1811,7 +1860,8 @@ impl<'w, 'a> FnScan<'w, 'a> {
             w,
             this_ok: true,
             params: simple_params,
-            locals,
+            locals: bound.declared,
+            builtin_bindings: bound.builtin_bindings,
             local_fns,
             scan,
             effects: Effects::default(),
@@ -2324,12 +2374,34 @@ impl<'w, 'a> FnScan<'w, 'a> {
         });
     }
 
-    fn note_effects(&mut self, display: String, v: crate::tables::Verdict) {
+    fn shadows_builtin(&self, root: &str, position: usize) -> bool {
+        if !is_builtin_root(root) {
+            return false;
+        }
+        if let Some(binding) = self
+            .builtin_bindings
+            .iter()
+            .filter(|binding| binding.name == root && binding.scope.contains(&position))
+            .min_by_key(|binding| binding.scope.len())
+        {
+            return !binding.from_global
+                || (root != "globalThis" && self.shadows_builtin("globalThis", binding.scope.start));
+        }
+        let module = self.w.module;
+        (module.defs.contains(root) || module.vars.contains(root))
+            && !self.w.aliases.has(root)
+            && !module.global_aliases.contains(root)
+    }
+
+    fn note_effects(&mut self, node: Node<'_>, display: String, v: crate::tables::Verdict) {
         if v.io.is_some() {
             push_unique(&mut self.effects.io, display.clone());
         }
         if v.nondeterministic {
-            push_unique(&mut self.effects.nondeterministic, display);
+            let root = callee_root(display.strip_prefix("new ").unwrap_or(&display));
+            if !self.shadows_builtin(root, node.start_byte()) {
+                push_unique(&mut self.effects.nondeterministic, display);
+            }
         }
     }
 
@@ -2344,7 +2416,7 @@ impl<'w, 'a> FnScan<'w, 'a> {
         let arg_nodes = call_args(n);
         let args: Vec<Arg> = arg_nodes.iter().map(|a| arg_info(*a, src)).collect();
         let verdict = classify_js(&written, self.w.aliases, false, args.is_empty());
-        self.note_effects(written.clone(), verdict);
+        self.note_effects(n, written.clone(), verdict);
         let fu = unwrap_expr(func);
         let mut prop = "";
         if fu.kind() == "member_expression" {
@@ -2438,7 +2510,7 @@ impl<'w, 'a> FnScan<'w, 'a> {
                 let cb = callee_text(a, src);
                 let canon = self.w.aliases.canonical(&cb);
                 let v = classify_js(&cb, self.w.aliases, false, false);
-                self.note_effects(cb.clone(), v);
+                self.note_effects(a, cb.clone(), v);
                 self.fact(
                     a,
                     FactInput { callee: cb, canon, args: Vec::new(), is_new: false, io: v.io, recv_literal: false },
@@ -2460,7 +2532,7 @@ impl<'w, 'a> FnScan<'w, 'a> {
         let arg_nodes = call_args(n);
         let args: Vec<Arg> = arg_nodes.iter().map(|a| arg_info(*a, src)).collect();
         let verdict = classify_js(&written, self.w.aliases, true, args.is_empty());
-        self.note_effects(format!("new {written}"), verdict);
+        self.note_effects(n, format!("new {written}"), verdict);
         self.fact(n, FactInput { callee: written, canon, args, is_new: true, io: verdict.io, recv_literal: false });
         if ctor.kind() == "member_expression" {
             self.member(ctor, true);
