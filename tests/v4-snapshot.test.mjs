@@ -164,6 +164,44 @@ test(
   },
 );
 
+test(
+  'a Git snapshot outside Windows is packed and keeps working-tree modes and unusual names',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const { root, put, vault } = fixture(t);
+    git(root, ['init', '-q', '--template=']);
+    put('bin/"é" [1]', 'run');
+    chmodSync(join(root, 'bin/"é" [1]'), 0o755);
+    put('large', Buffer.alloc(300000, 42));
+    put('plain', 'text');
+    // Git keeps an import of fewer than 100 objects loose.
+    for (let i = 0; i < 100; i++) put('many/' + i, String(i));
+    git(root, ['add', '.']);
+    // The index says executable, the working tree does not.
+    git(root, ['update-index', '--chmod=+x', 'plain']);
+    const list = (dir) =>
+      git(dir, ['ls-tree', '-r', '-z', 'HEAD'])
+        .split('\0')
+        .filter((row) => row && !row.includes('\tmany/'))
+        .map((row) => [row.slice(0, 6), row.slice(row.indexOf('\t') + 1)]);
+    const loose = (dir) => Number.parseInt(git(dir, ['count-objects']), 10);
+    const expected = [
+      ['100755', 'bin/"é" [1]'],
+      ['100644', 'large'],
+      ['100644', 'plain'],
+    ];
+    const packed = await vault.snapshot();
+    assert.deepEqual(list(packed.base), expected);
+    assert.equal(loose(packed.base), 0);
+
+    // Windows cannot have these names, so the packed stream refuses them.
+    put('a\\b:c\td', 'other');
+    const other = await vault.snapshot();
+    assert.deepEqual(list(other.base), [['100644', 'a\\b:c\td'], ...expected]);
+    assert.equal(readFileSync(join(other.base, 'a\\b:c\td'), 'utf8'), 'other');
+  },
+);
+
 test('stream inventory drops duplicate stages and deleted paths, rejecting growth in a pending batch', async (t) => {
   const { root, put } = fixture(t);
   put('a', '1');

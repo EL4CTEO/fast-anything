@@ -493,7 +493,9 @@ export class Vault {
     configure(base);
     const source = projectFiles(this.root, progress);
     let paths: string[] = [];
-    if (process.platform === 'win32' && source?.paths) {
+    // A pack is much faster than one loose object for each file. Names that
+    // are only valid outside Windows still take the slower route.
+    if (source?.paths && (process.platform === 'win32' || !/[\\:\x01-\x1f]/.test(source.paths))) {
       await importSnapshot(
         base,
         packedSnapshot(this.root, source.paths, progress, paths, source.executable),

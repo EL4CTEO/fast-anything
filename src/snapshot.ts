@@ -102,7 +102,8 @@ export async function* packedSnapshot(
     if (!stat) continue;
     if (stat.isSymbolicLink() || !stat.isFile())
       throw new Error('Linked sources or submodules require a narrower project root. ' + path);
-    const file = { full, path, size: stat.size, executable: executable.has(path) };
+    const runs = process.platform === 'win32' ? executable.has(path) : (stat.mode & 0o100) !== 0;
+    const file = { full, path, size: stat.size, executable: runs };
     if (file.size > block) {
       if (pending.length) yield await flush();
       yield* large(file);
