@@ -374,6 +374,7 @@ fn replay(p: &Project, r: &Request, target: &SymbolRef, source_id: &str, dir: &P
     let lang = Language::from_path(&target.file).context("unsupported file")?;
     let mutants = fa_graph::plant_bugs(&text, lang, &target.name, proof.planted_bugs.min(3), seed);
     let mut detected = 0;
+    let mut inconclusive = 0;
     let mut mutations = Vec::new();
     if !mutants.is_empty() {
         Events.step("Checking sensitivity with planted bugs");
@@ -405,11 +406,21 @@ fn replay(p: &Project, r: &Request, target: &SymbolRef, source_id: &str, dir: &P
                     json!("caught")
                 }
                 Ok(None) => json!("survived"),
-                Err(_) => json!("inconclusive"),
+                Err(_) => {
+                    inconclusive += 1;
+                    json!("inconclusive")
+                }
             };
             mutations.push(detail);
         }
-        ensure!(detected > 0, "inconclusive replay. Cases missed every planted bug");
+        if detected == 0 {
+            // Trials that could not complete say nothing about sensitivity; only a
+            // completed trial that saw no difference is a missed planted bug.
+            if inconclusive == mutants.len() {
+                bail!("inconclusive replay. Planted-bug trials could not be completed, so sensitivity is unknown");
+            }
+            bail!("inconclusive replay. Cases missed every planted bug");
+        }
     }
     Ok(Counts {
         recorded,
@@ -876,6 +887,12 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         ("inconclusive", "gain did not clear noise and minimum gain")
     };
     let ratio = (measured && costs.comparable_memory()).then_some(ratio);
+    // A keep can still rest on thin replay evidence: when planted bugs survived,
+    // say so in the reason a --json reader sees first, not only in the counts.
+    let reason = match replay.as_ref().and_then(planted_note) {
+        Some(note) => format!("{reason}; {note}"),
+        None => reason.to_string(),
+    };
     let mut result = json!({"status":status,"level":if whole{"workload"}else{"replay"},"reason":reason,"checks":checks,"writes":writes,"replay":replay,"observed":observed,
      "timing":{"goal":r.goal,"resources":costs.comparison(gain,seed),"speedup":d.speedup,"low":d.ci_low,"high":d.ci_high,"noise":d.noise,"memoryRatio":ratio,"minGain":gain,
      "before":fa_stats::median(&base),"after":fa_stats::median(&trial),"samples":{"base":base,"trial":trial,"control":control}}});
@@ -889,6 +906,16 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
         result["timing"]["extendedFrom"] = json!(first);
     }
     Ok(result)
+}
+/// The thin-evidence note for a replay that caught only some planted bugs, in the
+/// same wording fa-proof's verdict uses. `None` when every planted bug was caught
+/// or none were planted.
+fn planted_note(replay: &Value) -> Option<String> {
+    let caught = replay["caught"].as_u64()?;
+    let mutants = replay["mutants"].as_u64()?;
+    (mutants > 0 && caught < mutants).then(|| {
+        format!("the recorded calls caught only {caught} of {mutants} planted bugs: a pass on them proves little")
+    })
 }
 /// Reorders the extra runs of an extended benchmark, so they do not repeat the first schedule.
 const EXTENSION_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -926,6 +953,16 @@ mod tests {
         assert!(!close_call(&reading(1.5, 1.4, 0.074, Standing::Faster, true), 0.03));
         assert!(!close_call(&reading(0.5, 0.4, 0.074, Standing::Slower, true), 0.03));
         assert!(!close_call(&reading(1.5, 0.0, 0.0, Standing::Same, false), 0.03));
+    }
+    #[test]
+    fn planted_note_only_when_some_planted_bugs_survive() {
+        assert_eq!(
+            planted_note(&json!({"caught":1,"mutants":3})).as_deref(),
+            Some("the recorded calls caught only 1 of 3 planted bugs: a pass on them proves little")
+        );
+        assert_eq!(planted_note(&json!({"caught":3,"mutants":3})), None);
+        assert_eq!(planted_note(&json!({"caught":0,"mutants":0})), None);
+        assert_eq!(planted_note(&json!({})), None);
     }
     #[test]
     fn wire_budget_counts_escaped_json_bytes() {

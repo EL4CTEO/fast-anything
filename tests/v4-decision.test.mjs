@@ -241,3 +241,19 @@ test('reasons use safe IDs and report only recorded budget counters', () => {
   const noDuplicate = explainTradeoffs(tradeoffs([a], axes), [a, a]);
   assert.deepEqual(noDuplicate.measurements, []);
 });
+
+test('a verified summary names surviving planted bugs instead of reading as a clean keep', () => {
+  const thin = attempt('a1', SPEED);
+  thin.result.replay = { recorded: 10, heldOut: 2, generated: 0, skipped: 0, caught: 1, mutants: 3 };
+  const view = guide({ action: 'verify', session: 's', winner: 'a1', attempts: [thin] });
+  assert.match(
+    view.summary,
+    /caught only 1 of 3 planted bugs: a pass on them proves little\. Your project is unchanged\./,
+  );
+  const full = attempt('a1', SPEED);
+  full.result.replay = { recorded: 10, heldOut: 2, generated: 0, skipped: 0, caught: 3, mutants: 3 };
+  assert.doesNotMatch(
+    guide({ action: 'verify', session: 's', winner: 'a1', attempts: [full] }).summary,
+    /planted bugs/,
+  );
+});

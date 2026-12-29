@@ -465,13 +465,26 @@ export function guide(view: View): View {
         });
     }
     const saving = benefit(win?.result?.timing);
+    // A keep can still rest on thin replay evidence: when planted bugs survived,
+    // the summary says so instead of reading as a clean pass.
+    const replay = win?.result?.replay;
+    const planted =
+      replay && replay.mutants > 0 && replay.caught < replay.mutants
+        ? 'The recorded calls caught only ' +
+          replay.caught +
+          ' of ' +
+          replay.mutants +
+          ' planted bugs: a pass on them proves little. '
+        : '';
     return done(
       view.applied ? 'applied' : 'verified',
       (saving
         ? 'Verified ' + saving + '. '
         : speed
           ? speed.toFixed(2) + '× speedup measured. '
-          : 'Verified change. ') + (view.applied ? 'Patch applied.' : 'Your project is unchanged.'),
+          : 'Verified change. ') +
+        planted +
+        (view.applied ? 'Patch applied.' : 'Your project is unchanged.'),
     );
   }
   if ((cmd === 'scan' || cmd === 'status') && scan && !selected) {
