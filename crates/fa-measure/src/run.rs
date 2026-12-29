@@ -27,10 +27,12 @@ use fa_core::{Fault, Progress, Project};
 use fa_sys::proc::{Command, End, OutputGuard, OutputIssue, Running};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 /// How long a workload may run when `fast.toml` does not say.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -689,6 +691,32 @@ fn git_in(tree: &Path) -> anyhow::Result<impl Fn(&[&str]) -> Command + use<>> {
     })
 }
 
+/// Lets git trust the file times of a fresh copy, once per copy.
+///
+/// Git compares times in whole seconds on most systems, so it reads every file written in the same
+/// second as the index again, each time it is asked what changed. In a copy that is all of them. An
+/// index written in a later second ends that, and git checks the bytes once more before writing it.
+fn refresh_index(tree: &Path, git: &impl Fn(&[&str]) -> Command) -> anyhow::Result<()> {
+    static DONE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if DONE.lock().is_ok_and(|done| done.contains(tree)) {
+        return Ok(());
+    }
+    let index = git(&["rev-parse", "--git-path", "index"]).run()?;
+    let Ok(index) = tree.join(index.stdout.trim_end_matches(['\r', '\n'])).metadata() else {
+        return Ok(());
+    };
+    let second = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    if second(index.modified()?) >= second(SystemTime::now()) {
+        return Ok(());
+    }
+    // A changed file makes this exit with 1. The caller looks for those next.
+    git(&["update-index", "-q", "--refresh"]).run()?;
+    if let Ok(mut done) = DONE.lock() {
+        done.insert(tree.to_path_buf());
+    }
+    Ok(())
+}
+
 /// Puts back every tracked file of `tree` (and below it) that differs from the tree's HEAD, in the
 /// working folder and the index: the deleted ones, the staged ones, and the ones whose bytes were
 /// rewritten with other line endings. When requested, returns the inventory
@@ -703,6 +731,7 @@ fn restore_tracked(
     progress: &dyn Progress,
 ) -> anyhow::Result<Option<std::collections::BTreeSet<String>>> {
     let git = git_in(tree)?;
+    refresh_index(tree, &git)?;
     let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let worktree = git(&["diff-files", "--name-only", "-z", "--no-renames", "--relative"]).spawn()?;
     let index = git(&["diff-index", "--cached", "--name-only", "-z", "--no-renames", "--relative", "HEAD"]).spawn()?;

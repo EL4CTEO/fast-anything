@@ -1130,6 +1130,31 @@ fn reset_and_state_commands_run_where_the_workload_runs() {
 }
 
 #[test]
+fn the_index_of_a_copy_is_refreshed_once_and_an_edit_of_the_same_size_is_still_put_back() {
+    let sandbox = Sandbox::new(&[("fast.toml", "[project]\n"), ("data.txt", "orig")]);
+    let project = sandbox.bare_project(Config::default());
+    let tree = sandbox.work.join("copy");
+    copies::make(&project, &tree, "HEAD", "fa/index", &NoProgress).unwrap();
+    let git = git_in(&tree).unwrap();
+    let index = git(&["rev-parse", "--git-path", "index"]).run().unwrap().stdout;
+    let index = tree.join(index.trim_end());
+    let written = || index.metadata().unwrap().modified().unwrap();
+    let copied = written();
+
+    // In the second of the copy, a new index would be no better than the first.
+    std::thread::sleep(Duration::from_millis(1100));
+    restore_tracked(&tree, None, &NoProgress).unwrap();
+    let refreshed = written();
+    assert!(refreshed > copied);
+    restore_tracked(&tree, None, &NoProgress).unwrap();
+    assert_eq!(written(), refreshed);
+
+    std::fs::write(tree.join("data.txt"), "edit").unwrap();
+    restore_tracked(&tree, None, &NoProgress).unwrap();
+    assert_eq!(read_in(&tree, "data.txt"), "orig");
+}
+
+#[test]
 fn a_project_inside_a_bigger_repository_is_put_back_below_its_own_folder() {
     let python = need_python!();
     let sandbox = Sandbox::new(&[
