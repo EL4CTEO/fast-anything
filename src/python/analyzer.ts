@@ -1,3 +1,4 @@
+import { groupAnalyzer } from './group.js';
 import { histogramAnalyzer } from './histogram.js';
 import { matrixAnalyzer } from './matrix.js';
 import { splitAnalyzer } from './split.js';
@@ -324,6 +325,7 @@ def regex(src, loop, used, refs, other):
 
 
 ${matrixAnalyzer}
+${groupAnalyzer}
 ${histogramAnalyzer}
 ${splitAnalyzer}
 
@@ -358,6 +360,7 @@ def candidates(src, target):
     other = collections.Counter(bindings(n for n in nodes if not isinstance(n, ast.Name)))
     used = set(src.bound) | set(refs)
     yield from dedupe(src, fn, used)
+    yield from group_join(src, fn, used)
     yield from histogram(src, fn, used)
     if src.numpy:
         yield from matrix_chain(src, fn, nodes, other)

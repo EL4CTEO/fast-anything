@@ -19,6 +19,11 @@ const rules = {
     reason:
       'Locate the first or last literal separator and slice only the requested field. Keep the original call and indexing for other inputs.',
   },
+  'python-group-join': {
+    title: 'Group rows by key in one pass',
+    reason:
+      'Index exact dict rows by an exact string or integer key instead of rescanning them for every parent. Keep the original nested loop for other inputs.',
+  },
   'python-histogram': {
     title: 'Count scalar frequencies in one pass',
     reason:
@@ -149,7 +154,10 @@ export async function catalogPython(scan: Scan, root: string): Promise<void> {
           .map(({ id, line }) => ({
             id,
             line,
-            strategy: id === 'python-dedupe' || id === 'python-histogram' ? 'algorithm' : id,
+            strategy:
+              id === 'python-dedupe' || id === 'python-group-join' || id === 'python-histogram'
+                ? 'algorithm'
+                : id,
             ...rules[id],
           }));
         if (suggestions.length) hot.rewrites = suggestions;

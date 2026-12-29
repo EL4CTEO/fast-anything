@@ -70,6 +70,58 @@ const unique = `def work(values):
     return seen
 `;
 
+const grouped = `def work(authors, posts):
+    result = []
+    for author in authors:
+        matches = []
+        for post in posts:
+            if post['author_id'] == author['id']:
+                matches.append(post)
+        result.append(matches)
+    return result
+`;
+
+check('group join keeps order, duplicates and fresh lists, and falls back for other keys', async () => {
+  const probe = `
+class Rows(list):
+    pass
+class Row(dict):
+    pass
+class Key:
+    def __init__(self, value): self.value = value
+    def __eq__(self, other):
+        print('compare', getattr(other, 'value', other))
+        return isinstance(other, Key) and self.value == other.value
+    def __hash__(self): raise AssertionError('hashed custom key')
+    def __repr__(self): return 'Key(' + str(self.value) + ')'
+authors = [{'id': 2}, {'id': 1}, {'id': 2}, {'id': 3}]
+posts = [{'author_id': 1, 'n': 'a'}, {'author_id': 2, 'n': 'b'},
+         {'author_id': 2, 'n': 'c'}, {'author_id': 4, 'n': 'd'}]
+out = work(authors, posts)
+print(out)
+print(out[0] is out[2], out[0][0] is posts[1])
+out[0].append('x')
+print(out[2])
+print(work([], posts), work(authors, []), work([], [{'author_id': None}]))
+print(work([{'id': True}, {'id': 1.0}, {'id': None}],
+           [{'author_id': 1}, {'author_id': True}, {'author_id': None}]))
+print(work(Rows(authors), posts), work(authors, Rows(posts)))
+print(work([Row(id=1)], posts), work(authors, [Row(author_id=2)]))
+print(work([{'id': Key(1)}], [{'author_id': Key(1)}, {'author_id': Key(2)}]))
+print(work(iter(authors), posts))
+for pair in (([{'name': 1}], posts), (authors, [{'n': 1}])):
+    try: work(*pair)
+    except KeyError as err: print('KeyError', err)
+print(work([{'name': 1}], []), work([], [{'n': 1}]))
+`;
+  const [rule] = await catalog(grouped);
+  assert.equal(rule.strategy, 'algorithm');
+  const edited = await compare(grouped, 'python-group-join', probe);
+  assert.match(edited, /_fa_index\.setdefault\(_fa_row\['author_id'\]/);
+  const swapped = grouped.replace("post['author_id'] == author['id']", "author['id'] == post['author_id']");
+  await compare(swapped, 'python-group-join', probe);
+});
+
 check(
   'ordered deduplication retains the first equal value and preserves iterator and subclass behavior',
   async () => {
@@ -247,6 +299,13 @@ check('no changes to escaping, writable, shadowed, dynamic or ambiguous targets'
     growth.replace(' + [x]', ' + x'),
     growth.replace(' + [x]', ' + [result]'),
     growth.replace('return result', 'return result, 0'),
+    grouped.replace('authors, posts', 'authors, posts, type'),
+    grouped.replace('result = []', 'result = []; _fa_index = {}'),
+    grouped.replace("post['author_id']", "post.get('author_id')"),
+    grouped.replace("author['id']", 'author[key]'),
+    grouped.replace('matches.append(post)', 'matches.append(post); log(post)'),
+    grouped.replace('result.append(matches)', 'result.append(matches); log(matches)'),
+    grouped + 'list = my_list\n',
     growth + 'unclosed(\n',
   ];
   const hot = cases.map((source, i) => {
