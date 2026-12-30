@@ -676,9 +676,14 @@ export class Vault {
     configure(base);
     if (process.platform === 'win32') source ??= folderFiles(this.root, base);
     let paths: string[] = [];
-    // A pack is much faster than one loose object for each file. Names that
-    // are only valid outside Windows still take the slower route.
-    if (source?.paths && (process.platform === 'win32' || !/[\\:\x01-\x1f]/.test(source.paths))) {
+    // A pack is much faster than one loose object for each file. Outside Windows
+    // the slower route still takes names that are not valid there, and copies on
+    // a disk without executable bits: Git ignores the bits in the delivery check.
+    const packed =
+      process.platform === 'win32' ||
+      (!/[\\:\x01-\x1f]/.test(source?.paths ?? '') &&
+        !/^\s*filemode = false$/m.test(readFileSync(join(base, '.git', 'config'), 'utf8')));
+    if (packed && source?.paths) {
       await importSnapshot(
         base,
         packedSnapshot(this.root, source.paths, progress, paths, source.executable),
