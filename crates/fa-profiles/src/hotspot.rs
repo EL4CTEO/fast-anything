@@ -1,6 +1,7 @@
 //! What a scan finds: functions, how much of the run they cost, and whether they can move to Rust.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// Functions under this share of the run aren't worth porting. It applies to the time a port can
 /// actually speed up (the function's own body, plus helpers it covers) as well as to its total.
@@ -60,6 +61,18 @@ pub struct Hotspot {
     pub owner: Option<String>,
     /// Python: dataclasses and NamedTuples from the same file that the signature uses, with their fields.
     pub records: std::collections::BTreeMap<String, Vec<Param>>,
+    /// The lines most of its time goes to, the calls it waits for included, and their share of the run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<(u32, f64)>,
+}
+
+/// The lines worth telling of a function that took `total`, with their share of `all`: the heaviest
+/// first, without those that took little of it.
+pub(crate) fn hottest(lines: impl IntoIterator<Item = (u32, f64)>, total: f64, all: f64) -> Vec<(u32, f64)> {
+    let mut rows: Vec<(u32, f64)> = lines.into_iter().filter(|row| row.1 > 0.0 && row.1 >= total * 0.05).collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    rows.truncate(5);
+    rows.into_iter().map(|(line, spent)| (line, (spent / all).min(1.0))).collect()
 }
 
 impl Hotspot {
@@ -319,9 +332,51 @@ fn best_overload_first(list: &mut [Hotspot]) {
     }
 }
 
+/// Credits one stack sample to the app's methods on it. `frames` runs from where the sample stopped
+/// outward; `None` is a frame outside the app (the runtime, a library).
+///
+/// A method's own time takes the samples that stopped in it or in library code it called: the nearest app
+/// method up the stack pays for `List.Contains` or `ArrayList.contains`. Its total takes every sample it is
+/// on, once however often it recurs.
+pub(crate) fn credit(
+    frames: impl IntoIterator<Item = Option<usize>>,
+    count: u64,
+    own: &mut HashMap<usize, u64>,
+    total: &mut HashMap<usize, u64>,
+) {
+    let mut seen = HashSet::new();
+    for i in frames.into_iter().flatten() {
+        if seen.is_empty() {
+            *own.entry(i).or_default() += count;
+        }
+        if seen.insert(i) {
+            *total.entry(i).or_default() += count;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_time_is_the_cost_of_the_app_method_that_called_it() {
+        let (mut own, mut total) = (HashMap::new(), HashMap::new());
+        // stopped in a library called by method 1, which method 0 called
+        credit([None, None, Some(1), Some(0)], 90, &mut own, &mut total);
+        // stopped in method 0 itself
+        credit([Some(0), None], 6, &mut own, &mut total);
+        // a library calls back into the app: the callback (2) pays, not the method that started it (1)
+        credit([None, Some(2), None, Some(1), Some(0)], 3, &mut own, &mut total);
+        // recursion: own time once, total once
+        credit([Some(1), Some(1), Some(0)], 1, &mut own, &mut total);
+        // no app method on the stack: nobody is charged
+        credit([None, None], 50, &mut own, &mut total);
+        assert_eq!((own.get(&0), own.get(&1), own.get(&2)), (Some(&6), Some(&91), Some(&3)));
+        assert_eq!((total.get(&0), total.get(&1), total.get(&2)), (Some(&100), Some(&94), Some(&3)));
+        // every sample with an app method on it is charged to exactly one method
+        assert_eq!(own.values().sum::<u64>(), 100);
+    }
 
     fn hs(name: &str, module: Option<&str>, cumtime: f64, portability: f64, blocked: bool) -> Hotspot {
         Hotspot {

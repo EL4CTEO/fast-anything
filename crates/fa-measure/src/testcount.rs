@@ -38,6 +38,7 @@ static PYTEST: LazyLock<Regex> = LazyLock::new(|| {
         r"(?m)^(=+ )?((?:{item}|no tests ran)(?:, {item})*) in [0-9]+(?:\.[0-9]+)?(?:s| seconds)(?: \([0-9:]+\))?(?: =+)?$"
     ))
 });
+static UNITTEST: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^-{70}\nRan ([0-9]+) (tests?) in [0-9]+\.[0-9]+s$"));
 static JEST: LazyLock<Regex> = LazyLock::new(|| {
     re(r"(?m)^Test Suites: .* total\nTests: +((?:[0-9]+ (?:failed|skipped|todo|passed), )*)([0-9]+) total\nSnapshots: ")
 });
@@ -75,6 +76,7 @@ pub(crate) fn read(streams: [(&str, bool); 2]) -> Option<TestCount> {
             ("TAP", tap),
             ("cargo test", cargo(&text, whole)),
             ("pytest", pytest(&text)),
+            ("unittest", unittest(&text)),
             ("Jest", jest(&text)),
         ] {
             match seen {
@@ -212,6 +214,36 @@ fn pytest(text: &str) -> Seen {
             (None, Some(_)) => Some(Some(0)),
             (None, None) => None,
         }
+    }))
+}
+
+fn unittest(text: &str) -> Seen {
+    single(UNITTEST.captures_iter(text).map(|c| {
+        let header = c.get(0)?;
+        let ran = num(&c, 1)?;
+        if (ran == 1) != (&c[2] == "test") {
+            return None;
+        }
+        let status = text[header.end()..].strip_prefix("\n\n")?.lines().next()?;
+        // A skip may refer to a class setup or subtest, outside 'Ran N tests'.
+        // Only subtract skips when the progress line has one mark per test
+        // and agrees with every counter in the closing summary.
+        let progress = text[..header.start()].lines().next_back().unwrap_or_default();
+        if progress.is_empty() || !progress.bytes().all(|b| matches!(b, b'.' | b's' | b'x')) {
+            return (status == "OK" || (ran == 0 && status == "NO TESTS RAN")).then_some(ran);
+        }
+        if progress.len() as u64 != ran {
+            return None;
+        }
+        let mut details = Vec::new();
+        for (marker, kind) in [('s', "skipped"), ('x', "expected failures")] {
+            let count = progress.matches(marker).count();
+            if count > 0 {
+                details.push(format!("{kind}={count}"));
+            }
+        }
+        let expected = if details.is_empty() { "OK".to_string() } else { format!("OK ({})", details.join(", ")) };
+        (status == expected).then(|| progress.matches('.').count() as u64)
     }))
 }
 
@@ -408,6 +440,45 @@ Time:        1.2 s
         assert_eq!(both("", &JEST_ERR.replace("Snapshots:   0 total\n", "")), None);
         assert_eq!(both("", "Tests:       9 passed, 9 total\n"), None);
         assert_eq!(both("", &JEST_ERR.repeat(2)), None);
+    }
+
+    fn unittest_run(progress: &str, count: &str, status: &str) -> String {
+        format!("{progress}\n{}\nRan {count} in 0.012s\n\n{status}\n", "-".repeat(70))
+    }
+
+    #[test]
+    fn unittest_skips_are_not_passes_even_if_the_command_exits_successfully() {
+        // Pygments 2.19.1, python -m unittest test_graphql, before and after skipping test_float.
+        let all = unittest_run("....................", "20 tests", "OK");
+        let fewer = unittest_run("...............s....", "20 tests", "OK (skipped=1)");
+        let stderr = |s: &str| read([("", false), (s, false)]);
+        assert_eq!(stderr(&all), Some(TestCount { runner: "unittest", passed: 20 }));
+        assert_eq!(stderr(&fewer), Some(TestCount { runner: "unittest", passed: 19 }));
+        assert!(shortfall(stderr(&all), stderr(&fewer)).is_some());
+        let mixed = unittest_run("xs.", "3 tests", "OK (skipped=1, expected failures=1)");
+        assert_eq!(out(&mixed.replace('\n', "\r\n")), Some(1));
+        assert_eq!(out(&unittest_run("x", "1 test", "OK (expected failures=1)")), Some(0));
+        assert_eq!(out(&unittest_run(".", "1 test", "\x1b[32mOK\x1b[0m")), Some(1));
+        assert_eq!(out(&unittest_run("", "0 tests", "NO TESTS RAN")), Some(0));
+        assert_eq!(out(&unittest_run("", "3 tests", "OK")), Some(3));
+    }
+
+    #[test]
+    fn unittest_rejects_mixed_incomplete_or_inconsistent_summaries() {
+        let all = unittest_run("..", "2 tests", "OK");
+        assert_eq!(out(&all.repeat(2)), None);
+        assert_eq!(both(&all, JEST_ERR), None);
+        assert_eq!(out("Ran 2 tests in 0.012s\n\nOK\n"), None);
+        assert_eq!(out(&all.replace("OK", "")), None);
+        assert_eq!(out(&all.replace("OK", "FAILED (failures=1)")), None);
+        assert_eq!(out(&all.replace("OK", "OK (skipped=1)")), None);
+        assert_eq!(out(&unittest_run(".s", "2 tests", "OK")), None);
+        assert_eq!(out(&unittest_run("s.", "2 tests", "OK (skipped=2)")), None);
+        // A skip may belong to a whole class or a subtest, outside the count of tests run.
+        assert_eq!(out(&unittest_run("s..", "2 tests", "OK (skipped=1)")), None);
+        assert_eq!(out(&unittest_run("", "2 tests", "OK (skipped=1)")), None);
+        assert_eq!(out(&unittest_run("", "999999999999999999999 tests", "OK")), None);
+        assert_eq!(out(&unittest_run("", "2 tests", "NO TESTS RAN")), None);
     }
 
     #[test]

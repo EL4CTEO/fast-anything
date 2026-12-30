@@ -188,7 +188,7 @@ for(let i=0;i<20;i++)edit(state,null);
 test(
   'Engine selects the Vue source through a Node SSR launcher and rejects a mutation-only regression',
   {
-    skip: !vue ? skip : !existsSync(bin) ? 'Build the V4 worker first' : false,
+    skip: !vue ? skip : !existsSync(bin) ? 'Build the worker first' : false,
     timeout: 120000,
   },
   async (t) => {

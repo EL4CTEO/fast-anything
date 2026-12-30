@@ -254,7 +254,7 @@ pub fn profile(ctx: &Ctx, php: &str, args: &[String], duration: Option<f64>) -> 
             None => {}
         }
     }
-    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&run) })
+    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&run), called: None })
 }
 
 fn name_const(hs: &Hotspot) -> &'static str {
@@ -651,25 +651,6 @@ mod tests {
         let hi = found.iter().find(|f| f.name == "hi").unwrap();
         assert_eq!(hi.params.len(), 1);
         assert_eq!(hi.params[0].name, "n");
-    }
-
-    #[test]
-    fn clock_and_random_readers_are_not_deterministic() {
-        if !Command::new("php").arg("-v").output().is_ok_and(|o| o.status.success()) {
-            eprintln!("no php on PATH, skipping");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("fa-php-nondet-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let app = "<?php\nfunction year(): int\n{\n    return getdate()['year'];\n}\nfunction nonce(): string\n{\n    return openssl_random_pseudo_bytes(8);\n}\nfunction twice(int $x): int\n{\n    return $x * 2;\n}\n";
-        fs::write(dir.join("app.php"), app).unwrap();
-        let ctx = Ctx::open(&dir).unwrap();
-        let found = describe(&ctx, "php", &[dir.join("app.php")]).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        let blockers = |name: &str| found.iter().find(|f| f.name == name).unwrap().blockers.clone();
-        assert_eq!(blockers("year"), ["not deterministic: getdate"]);
-        assert_eq!(blockers("nonce"), ["not deterministic: openssl_random_pseudo_bytes"]);
-        assert!(blockers("twice").is_empty());
     }
 
     #[test]

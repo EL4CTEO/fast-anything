@@ -977,7 +977,6 @@ impl<'a> Walker<'a> {
         let sorts = matches!(name, "sort" | "sorted");
         let for_rules = if sorts { "it.sort".to_string() } else { written.clone() };
         st.scan.calls.push(CallFact {
-            leaves: false,
             canon: for_rules.clone(),
             callee: for_rules,
             line: line_of(node),
@@ -990,6 +989,7 @@ impl<'a> Walker<'a> {
             is_new: node.kind() == "constructor_expression"
                 || written.chars().next().is_some_and(char::is_uppercase) && !written.contains('.'),
             source: one_line(txt(node, src), 120),
+            once: false,
         });
         st.written.push(written);
         match receiver {
@@ -1039,7 +1039,7 @@ fn imports(root: Node<'_>, src: &str, out: &mut Vec<Import>) {
         if n.kind() == "import_declaration" {
             let module = txt(n, src).trim().trim_start_matches("@testable").trim().trim_start_matches("import").trim();
             let module = module.split_whitespace().last().unwrap_or(module).to_string();
-            out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, resolved: None });
+            out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, ..Import::default() });
         }
     }
 }

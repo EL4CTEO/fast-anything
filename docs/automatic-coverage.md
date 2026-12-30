@@ -22,13 +22,13 @@ The original expression still runs for blank strings, line terminators, special 
 
 ## Reproduce the formatter check
 
-Run the [differential tests](../tests/v4-auto-coverage.test.mjs) from a built checkout. They cover callback side effects, errors, changed matchers, UTF-16 boundaries and stale edits.
+Run the [differential tests](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/tests/v4-auto-coverage.test.mjs) from a built checkout. They cover callback side effects, errors, changed matchers, UTF-16 boundaries and stale edits.
 
 ```sh
 node --test tests/v4-auto-coverage.test.mjs
 ```
 
-For the [optional CLI check](../tests/v4-auto-coverage-date-fns.test.mjs), point `FAST_DATE_FNS_SOURCE` at a trusted local checkout of [the pinned date-fns revision](../scripts/qa/corpus/revisions.json). The check copies 38 source files into a temporary project and uses the existing TypeScript loader. It runs the [32,000-date driver](../scripts/qa/corpus/drivers/date-fns.mjs) eight times per process to reduce the share of startup time. Set `FAST_DATE_FNS_PASSES=1` to run the original single pass.
+For the [optional CLI check](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/tests/v4-auto-coverage-date-fns.test.mjs), point `FAST_DATE_FNS_SOURCE` at a trusted local checkout of [the pinned date-fns revision](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/corpus/revisions.json). The check copies 38 source files into a temporary project and uses the existing TypeScript loader. It runs the [32,000-date driver](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/corpus/drivers/date-fns.mjs) eight times per process to reduce the share of startup time. Set `FAST_DATE_FNS_PASSES=1` to run the original single pass.
 
 The same test file also runs a separate coverage check. It cycles through 24 patterns, including localized `P` and `p` formats, quoted letters, Unicode and literal separators. It compares 32,000 formatted dates, checks the original checksum and requires replay to catch all three planted mutations. The timing driver stays unchanged.
 

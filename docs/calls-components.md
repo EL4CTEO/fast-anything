@@ -3,11 +3,11 @@
 Use a trusted server-side rendering command that compiles the component from its checkout and renders it on Node. Supply the original component path and the function name. For example, a project with a renderer in `render.mjs` can select a function in either component format.
 
 ```sh
-fast-anything scan --calls --focus Card.vue::edit -- node render.mjs
-fast-anything scan --calls --focus Card.svelte::edit -- node render.mjs
+fast scan --calls --focus Card.vue::edit -- node render.mjs
+fast scan --calls --focus Card.svelte::edit -- node render.mjs
 ```
 
-The V4 worker selects the component source even when the launcher is JavaScript. The normal project command supplies the Vue or Svelte compiler, any TypeScript processing and the renderer. The probe obtains file access through Node's `process.getBuiltinModule`. Use a command that rebuilds from source and actually reaches the selected function. A prebuilt page, browser-only interaction or cached bundle can leave the probe without any calls.
+The worker selects the component source even when the launcher is JavaScript. The normal project command supplies the Vue or Svelte compiler, any TypeScript processing and the renderer. The probe obtains file access through Node's `process.getBuiltinModule`. Use a command that rebuilds from source and actually reaches the selected function. A prebuilt page, browser-only interaction or cached bundle can leave the probe without any calls.
 
 ## Eligible functions
 
@@ -31,7 +31,7 @@ The adapter parses each eligible script with Babel and checks that the name reso
 
 ## Values and runtime behavior
 
-Use ordinary JSON data. Supported TypeScript parameter annotations include `number`, `boolean`, `string`, `unknown`, `any`, the file's own interfaces and type aliases, object and tuple types, unions of these, and arrays of all of them. Numeric values must be finite and integral values must be within JavaScript's safe range. Signed zero is preserved. A void result becomes `null`, and a returned bigint becomes a decimal string.
+Use ordinary JSON data. Supported TypeScript parameter annotations include `number`, `boolean`, `string`, `unknown`, `any`, the file's own interfaces and type aliases, object and tuple types, unions of these, and arrays of all of them. Numeric values must be finite and integral values must be within JavaScript's safe range. Signed zero is preserved. A void result becomes `null`. In return values and final arguments the probe tags bigint decimal text so that `42n`, `42` and `"42"` compare differently. If an earlier recording used untagged bigint values, scan again to refresh it.
 
 Capture skips proxies, accessors, sparse arrays, shared object references, cycles and nonstandard prototypes. Reactive framework state often contains proxies. Prefer a function that receives plain input data. The recorder tries up to 64 calls, keeping up to 16 successful observations within 8 MiB. Inputs must fit in 2 MiB of UTF-8 JSON. Objects and arrays are bounded in size and depth.
 

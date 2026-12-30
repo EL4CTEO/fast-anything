@@ -4,7 +4,7 @@ The [CPU usage example](../examples/v4-elm/) counts how often a reading exceeds 
 
 ```sh
 cd examples/v4-elm
-fast-anything scan --calls --focus src/Usage.elm::countAbove
+fast scan --calls --focus src/Usage.elm::countAbove
 ```
 
 The build in `fast.toml` compiles an optimized Elm worker inside each disposable copy. The trusted driver in `fast-replay.json` launches `check.mjs`, which sends one list of readings and its threshold at a time through the worker’s ports. The host checks that all percentages are integers from 0 to 100. It reports each Elm result and the unchanged arguments.

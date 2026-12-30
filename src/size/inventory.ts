@@ -1,3 +1,4 @@
+import type { BigIntStats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, opendir } from 'node:fs/promises';
@@ -24,6 +25,7 @@ export function projectPath(root: string, path: string) {
     /^[/\\]/.test(local) ||
     file.includes('\\') ||
     isAbsolute(file) ||
+    file.split('/').includes('..') ||
     /[\x00-\x1f\x7f]/.test(file)
   )
     throw new Error('Choose a build file or directory inside the project, for example --artifact dist.');
@@ -41,24 +43,56 @@ export async function inspect(
   const entries: Entry[] = [];
   let total = 0,
     directories = 0;
-  async function visit(file: string, depth: number): Promise<void> {
+  async function visit(file: string, depth: number, known?: BigIntStats): Promise<void> {
     signal?.throwIfAborted();
     if (depth > maxDepth || entries.length + directories >= maxEntries)
       throw new Error('This build has too many paths. Select a smaller artifact.');
     const path = resolve(root, file);
-    const stat = await lstat(path, { bigint: true });
+    const stat =
+      known ??
+      (await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT' || depth) throw error;
+        throw new Error(
+          'There is no build at ' +
+            requested +
+            '. Build the project first, or name another file or folder.',
+        );
+      }));
     if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()))
       throw new Error(
         'Build contains a link or special file. Choose an artifact made up of regular files.',
       );
+    if (known && !stat.isFile()) throw new Error('The build changed during measurement.');
     if (stat.isDirectory()) {
       directories++;
+      // Bound outstanding metadata requests independently of the size and depth
+      // of the tree. Process results in directory order, including failures.
+      const names: string[] = [];
+      const flush = async () => {
+        signal?.throwIfAborted();
+        const stats = await Promise.allSettled(
+          names.map((name) => lstat(resolve(root, name), { bigint: true })),
+        );
+        for (const [i, result] of stats.entries()) {
+          if (result.status === 'rejected') throw result.reason;
+          await visit(names[i]!, depth + 1, result.value);
+        }
+        names.length = 0;
+      };
       const dir = await opendir(path);
       for await (const child of dir) {
         if (/[\x00-\x1f\x7f\\:\ufffd]/.test(child.name) || /^\.git$/i.test(child.name))
           throw new Error('Choose a separate build output with portable paths and no Git metadata.');
-        await visit(file + '/' + child.name, depth + 1);
+        const name = file + '/' + child.name;
+        if (child.isFile()) {
+          names.push(name);
+          if (names.length === 16) await flush();
+        } else {
+          if (names.length) await flush();
+          await visit(name, depth + 1);
+        }
       }
+      if (names.length) await flush();
     } else {
       const bytes = Number(stat.size);
       total += bytes;

@@ -1,10 +1,10 @@
 # Run a project's performance checks
 
-Keep the limits and the commands that matter to your project in `fast-checks.json`. Run `fast-anything check --dry-run` to read the plan without launching any commands. A normal run measures each selected check in order and shows a result for each one. It leaves source changes for a separate optimization session.
+Keep the limits and the commands that matter to your project in `fast-checks.json`. Run `fast check --dry-run` to read the plan without launching any commands. A normal run measures each selected check in order and shows a result for each one. It leaves source changes for a separate optimization session.
 
 ## Try the included example
 
-From a built V4 checkout, preview the [example plan](../examples/v4-dispatch/fast-checks.json), run both checks, then read the file size by itself.
+From a built checkout, preview the [example plan](../examples/v4-dispatch/fast-checks.json), run both checks, then read the file size by itself.
 
 ```sh
 node dist/cli.js check --cwd examples/v4-dispatch --dry-run
@@ -68,13 +68,13 @@ If one check errors, later independent checks can still run. The summary gives e
 Use a complete, reviewed plan with `optimize` to hold each promising trial to the same checks. This example assumes the project has a `bench` script.
 
 ```sh
-fast-anything check --checks fast-checks.json --dry-run --json
-fast-anything optimize --autonomous --script bench --checks fast-checks.json --plan-hash HASH
+fast check --checks fast-checks.json --dry-run --json
+fast optimize --autonomous --script bench --checks fast-checks.json --plan-hash HASH
 ```
 
 Read all the commands, scripts and referenced files. Replace `HASH` with the preview's `check.planHash`. Leave out `--only`, `--dry-run` and any guard `base` or `head` fields when optimizing. The optimizer always compares the original project snapshot with the submitted patch. A plan for a standalone comparison of two other revisions needs a separate file.
 
-The plan digest covers the JSON bytes. At the start of the search V4 additionally records the applicable manifests, selected configuration, named service scenarios and input cases. These must agree with the snapshot and stay unchanged during verification and application. The snapshot does not freeze your environment, installed dependencies or external data.
+The plan digest covers the JSON bytes. At the start of the search Fast Anything additionally records the applicable manifests, selected configuration, named service scenarios and input cases. These must agree with the snapshot and stay unchanged during verification and application. The snapshot does not freeze your environment, installed dependencies or external data.
 
 - Each passing primary trial gets a fresh copy for the plan. A guard checks the original snapshot against the patch. A resource check compares outputs and tests every candidate run against the requested ceilings.
 - A size check reads the submitted files. It does not run a build. A leak check tests the candidate over the configured inputs.
@@ -83,6 +83,8 @@ The plan digest covers the JSON bytes. At the start of the search V4 additionall
 
 ## Passing test totals
 
-When an original test command prints a recognized summary, V4 checks that the trial reports at least as many passing tests in the same format. Fewer passing tests block the change even when the command exits successfully. A missing or changed summary on the trial makes this comparison inconclusive. The original and candidate totals appear under `testCounts` in the trial or Git comparison.
+When an original test command prints a recognized summary, Fast Anything checks that the trial reports at least as many passing tests in the same format. Fewer passing tests block the change even when the command exits successfully. A missing or changed summary on the trial makes this comparison inconclusive. The original and candidate totals appear under `testCounts` in the trial or Git comparison.
 
-Recognized formats include Node's test runner, simple TAP, Cargo tests, pytest and Jest. If the original summary cannot be read reliably, V4 still checks the exit code. Counts alone cannot prove that the same test cases ran or establish equivalent coverage.
+Recognized formats include Node's test runner, simple TAP, Cargo tests, pytest, Python's `unittest` and Jest. If the original summary cannot be read reliably, Fast Anything still checks the exit code. Counts alone cannot prove that the same test cases ran or establish equivalent coverage.
+
+For `python -m unittest`, the total after `Ran` can include skipped tests and expected failures. Fast Anything excludes both when the progress line has one mark per test and matches the summary. A skipped class or subtest can make those counts disagree. In that case, or when quiet or verbose output omits the marks needed to check the exclusions, the count is unknown.

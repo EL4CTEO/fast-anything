@@ -10,8 +10,8 @@ use fa_core::traits::{DetectInput, Detector};
 pub const MIN_CALLS: u64 = 20;
 /// At most one call in three has arguments never seen before: the rest repeat.
 pub const REPEAT_FACTOR: u64 = 3;
-/// The part of the repeated time a cache is sure to remove (hit cost and memory take the rest).
-pub const SURE_PART: f64 = 0.7;
+/// Counts alone cannot guarantee a positive saving, even for pure functions.
+pub const SURE_PART: f64 = 0.0;
 
 /// Finds functions that keep answering the same question.
 #[derive(Debug, Clone, Copy, Default)]
@@ -46,7 +46,6 @@ impl Detector for RepeatedCall {
                 continue;
             }
             let distinct = distinct.max(1);
-            let saved = sh * (1.0 - distinct as f64 / calls as f64);
             let mut blockers = Vec::new();
             if !sym.effects.reads_self.is_empty() {
                 blockers
@@ -67,29 +66,22 @@ impl Detector for RepeatedCall {
                     ));
                 }
             }
-            // The calls and the repeats are measured, so the range is sure; what stands in the way of
-            // a cache is carried in `blockers` for whoever applies it.
-            let confidence = Level::High;
+            // A bounded cache can miss every repeat. Costs can also vary by key, so
+            // the fraction of duplicate calls does not bound the fraction of time.
             let name = &sym.name;
             let basis = format!(
-                "`{name}` took {} ({} of the run) over {} calls with only {} different inputs. Answering repeats from memory saves up to {} of the run; the low end keeps back {} for cache cost.",
+                "The {} ({}) spent in `{name}` bounds potential savings, but call order and cost per repeat are unknown \
+                 and cache overhead can slow the run.",
                 secs(f.total_s),
-                pct(sh),
-                num(calls),
-                num(distinct),
-                pct(saved),
-                pct(saved * (1.0 - SURE_PART))
+                pct(sh)
             );
             out.push(finish(Finding {
                 id: make_id(self.id(), &id),
                 detector: self.id().into(),
-                title: format!("`{name}` runs {} times for {} different inputs", num(calls), num(distinct)),
+                title: format!("`{name}` runs {} times for about {} different inputs", num(calls), num(distinct)),
                 summary: format!(
-                    "`{name}` is called {} times, but only {} of those calls bring new arguments. It does nothing but \
-                     compute from its arguments, so the same arguments always give the same answer. Remembering the \
-                     answers removes the repeated work.",
-                    num(calls),
-                    num(distinct)
+                    "Input fingerprints repeat in `{name}`. Check state, errors and result identity before skipping calls. \
+                     Measure hits, elapsed time and retained memory with a bounded cache."
                 ),
                 workload: input.profile.workload.clone(),
                 targets: vec![with_line(input.graph, &f.symbol)],
@@ -106,7 +98,7 @@ impl Detector for RepeatedCall {
                     ev("share of the run", pct(sh)),
                 ],
                 share: sh,
-                estimate: Estimate { low: SURE_PART * saved, high: saved, confidence, basis },
+                estimate: Estimate { low: SURE_PART * sh, high: sh, confidence: Level::Low, basis },
                 effort: Level::Low,
                 risk: if blockers.is_empty() { Level::Low } else { Level::Medium },
                 plays: vec![PlayKind::Cache],
@@ -145,15 +137,31 @@ mod tests {
         assert_eq!(found.len(), 1);
         let f = &found[0];
         assert_eq!(f.id, "repeated-call:app/text.py::slugify");
-        assert_eq!(f.title, "`slugify` runs 1,000 times for 40 different inputs");
+        assert_eq!(f.title, "`slugify` runs 1,000 times for about 40 different inputs");
         assert_eq!(target_ids(f), ["app/text.py::slugify"]);
         assert_eq!(f.plays, [PlayKind::Cache]);
         close(f.share, 0.2);
-        close(f.estimate.low, 0.7 * 0.2 * 0.96);
-        close(f.estimate.high, 0.2 * 0.96);
-        assert_eq!(f.estimate.confidence, Level::High);
+        close(f.estimate.low, 0.0);
+        close(f.estimate.high, f.share);
+        assert_eq!(f.estimate.confidence, Level::Low);
+        assert!(f.estimate.basis.contains("cache overhead"));
         assert!(f.blockers.is_empty());
         assert_readable(&found);
+    }
+
+    #[test]
+    fn counts_allow_zero_hits_or_expensive_repeats() {
+        // With 1,025 keys and 32 requests per key, an LRU of size 1,024 gets
+        // zero hits in cyclic order and 31,775 hits if requests are grouped.
+        let found = run(&world(Some(32_800), Some(1_025), 2.0));
+        let f = &found[0];
+        close(f.estimate.low, 0.0);
+        assert_eq!(f.estimate.confidence, Level::Low);
+
+        // One expensive key repeated 41 times and 19 cheap singletons can
+        // spend more than 40/60 of their time on the 40 repeat calls.
+        let mixed = run(&world(Some(60), Some(20), 2.0));
+        close(mixed[0].estimate.high, mixed[0].share);
     }
 
     #[test]
@@ -212,8 +220,8 @@ mod tests {
         let f = &run(&w)[0];
         assert_eq!(f.blockers.len(), 1);
         assert!(f.blockers[0].contains("parts"));
-        // The calls are measured, so the range is as sure as without the blocker.
-        assert_eq!(f.estimate.confidence, Level::High);
+        close(f.estimate.low, 0.0);
+        assert_eq!(f.estimate.confidence, Level::Low);
     }
 
     #[test]
@@ -224,7 +232,8 @@ mod tests {
         w.graph.files[0].symbols[0] = s;
         let f = &run(&w)[0];
         assert!(f.blockers[0].contains("self.table"));
-        assert_eq!(f.estimate.confidence, Level::High);
+        close(f.estimate.low, 0.0);
+        assert_eq!(f.estimate.confidence, Level::Low);
     }
 
     #[test]

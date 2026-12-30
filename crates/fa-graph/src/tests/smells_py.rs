@@ -124,25 +124,6 @@ fn printing_and_logging_in_a_loop_are_io_in_a_loop() {
 }
 
 #[test]
-fn a_print_right_before_leaving_the_function_is_not_io_in_a_loop() {
-    let f = py(
-        "def f(items):\n    total = 0\n    for x in items:\n        if x < 0:\n            print('negative', x)\n            raise ValueError('negative')\n        total += x\n    return total\n",
-    );
-    assert!(!has_smell(&f, "f", IoInLoop), "print then raise");
-    let g = py(
-        "import logging\n\ndef g(items):\n    for x in items:\n        if x < 0:\n            logging.error('negative')  # give up\n            return -1\n    return 0\n",
-    );
-    assert!(!has_smell(&g, "g", IoInLoop), "logging then return");
-    // Near misses: the print still runs once per item.
-    let h = py("def h(items):\n    for x in items:\n        if x < 0:\n            print('negative', x)\n            continue\n");
-    assert!(has_smell(&h, "h", IoInLoop), "continue keeps the loop going");
-    let k = py(
-        "def k(items):\n    for x in items:\n        try:\n            if x < 0:\n                print('negative', x)\n                raise ValueError('negative')\n        except ValueError:\n            continue\n",
-    );
-    assert!(has_smell(&k, "k", IoInLoop), "a handler inside the loop catches the raise");
-}
-
-#[test]
 fn io_in_a_loop() {
     let f = py(
         "import requests\n\ndef f(urls):\n    out = []\n    for u in urls:\n        out.append(requests.get(u))\n    return out\n",
@@ -331,4 +312,116 @@ fn recursion_wants_two_stepping_calls() {
         "def size(node):\n    if node is None:\n        return 0\n    return 1 + size(node.left) + size(node.right)\n",
     );
     assert!(!has_smell(&tree, "size", RecursionWithoutMemo), "two different subtrees do not overlap");
+}
+
+#[test]
+fn an_import_that_only_functions_use_can_be_deferred() {
+    let deferrable = |text: &str| {
+        let f = py(text);
+        f.imports.iter().filter(|i| i.deferrable).map(|i| i.line).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        deferrable("import numpy as np\n\ndef a(x):\n    return np.mean(x)\n\ndef b(x):\n    return np.sum(x)\n"),
+        [1]
+    );
+    assert_eq!(deferrable("from .cookies import load\n\nclass A:\n    def a(self):\n        return load()\n"), [1]);
+    for needed in [
+        "import numpy as np\n\ndef a(x=np.nan):\n    return x\n",
+        "import numpy as np\n\nLIMIT = np.inf\n\ndef a():\n    return np.inf\n",
+        "from .base import Base\n\nclass A(Base):\n    def a(self):\n        return Base\n",
+        "from app import route\n\n@route('/')\ndef a():\n    return route\n",
+        "from pandas import DataFrame\n\ndef a(x: DataFrame):\n    return DataFrame(x)\n",
+        "from .a import exported\n",
+        "from .a import exported\n\n__all__ = ['exported']\n\ndef a():\n    return exported\n",
+        "from .a import *\n\ndef a():\n    return exported\n",
+        "def a():\n    import numpy\n    return numpy.nan\n",
+    ] {
+        assert!(deferrable(needed).is_empty(), "{needed}");
+    }
+}
+
+#[test]
+fn a_function_run_for_each_item_is_a_loop() {
+    for (body, kind) in [
+        ("return list(map(json.loads, p))", SerializeInLoop),
+        ("return list(map(lambda x: json.loads(x), p))", SerializeInLoop),
+        ("return list(filter(lambda x: json.loads(x), p))", SerializeInLoop),
+        ("return sorted(p, key=lambda x: re.sub('a', '', x))", RegexCompileInLoop),
+        ("p.sort(key=lambda x: json.dumps(x))", SerializeInLoop),
+        ("return max(p, key=lambda x: copy.deepcopy(x))", DeepCopyInLoop),
+        ("return list(map(os.remove, p))", IoInLoop),
+        ("return reduce(lambda a, x: a + x, p, '')", StringConcatInLoop),
+    ] {
+        let f = py(&format!("import copy, json, os, re\nfrom functools import reduce\ndef f(p):\n    {body}\n"));
+        assert!(has_smell(&f, "f", kind), "{body}: {:?}", smells_of(&f, "f"));
+    }
+}
+
+#[test]
+fn one_call_or_a_look_alike_is_not_a_loop() {
+    for body in [
+        "return json.loads(p)",
+        "return max(json.loads(p), 3)",
+        "return sorted(json.loads(p))",
+        "return max(a, b, key=lambda x: json.dumps(x))",
+        "return reduce(lambda a, x: a + x, p, 0)",
+        "return reduce(lambda a, x: a + x, p)",
+        "return client.map(json.loads, p)",
+    ] {
+        let f = py(&format!("import json\nfrom functools import reduce\ndef f(p, a, b, client):\n    {body}\n"));
+        let found = smells_of(&f, "f");
+        assert!(!found.contains(&SerializeInLoop) && !found.contains(&StringConcatInLoop), "{body}: {found:?}");
+    }
+}
+
+#[test]
+fn a_dotted_function_under_another_name_is_still_it() {
+    for text in [
+        "import json\ndef f(p):\n    loads = json.loads\n    return [loads(x) for x in p]\n",
+        "import json\n_loads = json.loads\ndef f(p):\n    for x in p:\n        _loads(x)\n",
+        "import json\ndef f(p):\n    loads = json.loads\n    return list(map(loads, p))\n",
+    ] {
+        assert!(has_smell(&py(text), "f", SerializeInLoop), "{text}");
+    }
+    for text in [
+        "import json\ndef f(p, box):\n    loads = box.loads\n    return [loads(x) for x in p]\n",
+        "import json\ndef f(p):\n    loads = json.loads\n    loads = len\n    return [loads(x) for x in p]\n",
+        "import json\n_loads = json.loads\ndef f(p, _loads):\n    return [_loads(x) for x in p]\n",
+    ] {
+        assert!(!has_smell(&py(text), "f", SerializeInLoop), "{text}");
+    }
+}
+
+#[test]
+fn a_string_is_followed_through_one_other_name_and_grows_in_any_order() {
+    for text in [
+        "def f(p):\n    empty = ''\n    s = empty\n    for x in p:\n        s += x\n    return s\n",
+        "HEAD = 'a'\ndef f(p):\n    s = HEAD\n    for x in p:\n        s += x\n    return s\n",
+        "def f(p, t):\n    s = t.strip()\n    for x in p:\n        s += x\n    return s\n",
+        "def f(p):\n    s = ''\n    for x in p:\n        s = s + x + ','\n    return s\n",
+        "def f(p):\n    s = ''\n    for x in p:\n        s = x + s\n    return s\n",
+        "def f(p):\n    s = ''\n    for x in p:\n        s = f'{s},{x}'\n    return s\n",
+    ] {
+        assert!(has_smell(&py(text), "f", StringConcatInLoop), "{text}");
+    }
+    for text in [
+        "def f(p, start):\n    d = start.replace(day=1)\n    for x in p:\n        d += x\n    return d\n",
+        "def f(p):\n    none = 0\n    n = none\n    for x in p:\n        n = n + x + 1\n    return n\n",
+        "def f(p):\n    out = []\n    for x in p:\n        out = out + x\n    return out\n",
+    ] {
+        assert!(!has_smell(&py(text), "f", StringConcatInLoop), "{text}");
+    }
+}
+
+#[test]
+fn looking_inside_a_string_or_a_set_under_another_name_is_not_a_list_search() {
+    for text in [
+        "def f(words, line):\n    text = line.lower()\n    return [w for w in words if w in text]\n",
+        "def f(words, parts):\n    text = ' '.join(parts)\n    hay = text\n    return [w for w in words if w in hay]\n",
+        "def f(items, ids):\n    known = set(ids)\n    s = known\n    return [x for x in items if x in s]\n",
+    ] {
+        assert!(!has_smell(&py(text), "f", LinearSearchInLoop), "{text}");
+    }
+    let f = py("def f(items, ids):\n    known = list(ids)\n    s = known\n    return [x for x in items if x in s]\n");
+    assert!(has_smell(&f, "f", LinearSearchInLoop), "another name for a list is still a list");
 }

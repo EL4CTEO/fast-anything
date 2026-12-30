@@ -183,6 +183,18 @@ fn time_in_the_probe_is_subtracted_from_the_wall_time_but_never_below_the_clean_
     assert!((probed(2.0, Some(1.0), 0.4).sample.wall_s - 1.6).abs() < 1e-12);
     assert_eq!(probed(1.0, Some(1.2), 0.1).sample.wall_s, 1.0, "never raised above what was measured");
     assert_eq!(probed(0.3, None, 0.4).sample.wall_s, 0.0, "never negative");
+    // The probe also takes time before it starts to watch and after it stops.
+    let wall = |watched_s: f64, clean| {
+        let r = ProbeReport { watched_s, ..report(vec![pf("a.py", "f", 1, 0.1, 0.1)]) };
+        assemble(&[r], &[], None, meta(2.0, clean)).sample.wall_s
+    };
+    assert_eq!(wall(1.2, Some(1.0)), 1.2, "slower under the probe");
+    assert_eq!(wall(0.9, Some(1.0)), 1.0, "the rest is the start of the runtime");
+    assert_eq!(wall(1.2, Some(3.0)), 2.0, "a slow clean run adds nothing");
+    assert_eq!(wall(1.2, None), 2.0);
+    // The process that was started knows how long it ran, whatever another run took.
+    let r = ProbeReport { watched_s: 1.0, ran_s: Some(1.1), ..report(vec![pf("a.py", "f", 1, 1.0, 1.0)]) };
+    assert_eq!(assemble(&[r], &[], None, meta(2.0, Some(1.8))).sample.wall_s, 1.1);
     assert!(probed(2.0, None, 0.4).notes.iter().any(|n| n.contains("20%")), "{:?}", probed(2.0, None, 0.4).notes);
     assert!(probed(2.0, None, 0.05).notes.is_empty(), "a small cost is not worth a note");
 }
@@ -253,6 +265,7 @@ fn outside_calls_are_grouped_by_kind_key_and_the_line_that_made_them() {
             site_line: Some(line),
             sample: Some(format!("{key} /* {count} */")),
             distinct: Some(distinct),
+            ..ProbeIo::default()
         };
     let a = ProbeReport {
         io: vec![
@@ -276,6 +289,27 @@ fn outside_calls_are_grouped_by_kind_key_and_the_line_that_made_them() {
     assert_eq!(merged.site, Some(SymbolRef::new("app.py", "load", 10)));
     assert_eq!(merged.sample.as_deref(), Some("SELECT ? /* 100 */"), "the first example");
     assert_eq!(p.io.iter().find(|g| g.site_line == Some(14)).unwrap().count, 1);
+}
+
+#[test]
+fn child_pids_correlate_the_live_profile_without_entering_the_saved_profile() {
+    let launch = |child_pids| ProbeIo {
+        kind: IoKind::Subprocess,
+        key: "work.exe".into(),
+        count: 2,
+        total_s: 0.2,
+        child_pids,
+        ..Default::default()
+    };
+    let reports = [
+        ProbeReport { io: vec![launch(vec![0, 7, 7])], ..Default::default() },
+        ProbeReport { io: vec![launch(vec![7, 8])], ..Default::default() },
+    ];
+    let profile = assemble(&reports, &[], None, meta(1.0, None));
+    assert_eq!(profile.io.len(), 1);
+    assert_eq!(profile.io[0].child_pids, vec![7, 8]);
+    let archived = serde_json::to_value(&profile).unwrap();
+    assert!(archived["io"][0].get("child_pids").is_none());
 }
 
 #[test]
@@ -381,6 +415,28 @@ fn a_counting_run_only_adds_calls_and_distinct_arguments() {
 }
 
 #[test]
+fn incomplete_process_counts_are_not_recovered_by_merging_known_values() {
+    let report = |count: u64, distinct: Option<u64>| ProbeReport {
+        functions: vec![ProbeFunction {
+            calls: Some(count),
+            distinct_args: distinct,
+            ..pf("app.py", "load", 1, 0.1, 0.1)
+        }],
+        io: vec![ProbeIo { kind: IoKind::Sql, key: "SELECT ?".into(), count, distinct, ..ProbeIo::default() }],
+        ..ProbeReport::default()
+    };
+    for (count, distinct, expected) in [(0, None, Some(2)), (4, Some(3), Some(5)), (10_001, None, None)] {
+        for reports in [[report(3, Some(2)), report(count, distinct)], [report(count, distinct), report(3, Some(2))]] {
+            let p = assemble(&reports, &[], None, meta(1.0, None));
+            let f = &p.functions[0];
+            assert_eq!(p.io[0].count, 3 + count);
+            assert_eq!(p.io[0].distinct, expected);
+            assert_eq!((f.calls, f.distinct_args), (Some(3 + count), expected));
+        }
+    }
+}
+
+#[test]
 fn an_incomplete_census_must_not_suggest_cache_hits_from_other_processes() {
     let profile = ProbeReport { functions: vec![pf("app.ts", "read", 1, 0.8, 1.0)], ..ProbeReport::default() };
     let census = |calls: u64, distinct_args: Option<u64>| ProbeReport {
@@ -391,6 +447,40 @@ fn an_incomplete_census_must_not_suggest_cache_hits_from_other_processes() {
         let p = assemble(std::slice::from_ref(&profile), &runs, None, meta(1.0, None));
         assert_eq!((p.functions[0].calls, p.functions[0].distinct_args), (Some(103), None));
     }
+}
+
+#[test]
+fn input_prefix_requires_one_exact_census_and_preserves_real_calls() {
+    use fa_core::profile::InputPrefix;
+
+    let profile = [report(vec![pf("app.py", "read", 1, 0.8, 1.0)])];
+    let g = graph("app.py", &[("read", 1, 10)]);
+    let prefix = InputPrefix { calls: 64, distinct: 2 };
+    let hit = ProbeFunction { calls: Some(200), input_prefix: Some(prefix), ..pf("app.py", "read", 1, 0.0, 0.0) };
+    let run = |hits: Vec<ProbeFunction>| {
+        let census: Vec<_> = hits.into_iter().map(|f| report(vec![f])).collect();
+        assemble(&profile, &census, Some(&g), meta(1.0, None)).functions.remove(0)
+    };
+    let f = run(vec![hit.clone()]);
+    assert_eq!((f.calls, f.distinct_args, f.input_prefix), (Some(200), None, Some(prefix)));
+    assert_eq!((f.self_s, f.total_s), (0.8, 1.0));
+    for (calls, distinct) in [(63, 1), (64, 0), (64, 65), (200, 1), (201, 1)] {
+        let bad = ProbeFunction { input_prefix: Some(InputPrefix { calls, distinct }), ..hit.clone() };
+        let f = run(vec![bad]);
+        assert_eq!((f.calls, f.distinct_args, f.input_prefix), (Some(200), None, None));
+    }
+    let full = ProbeFunction { distinct_args: Some(4), input_prefix: None, ..hit.clone() };
+    for hits in [vec![hit.clone(), hit.clone()], vec![full.clone(), hit.clone()], vec![hit.clone(), full]] {
+        let f = run(hits);
+        assert_eq!((f.calls, f.distinct_args, f.input_prefix), (Some(400), None, None));
+    }
+    let inner = ProbeFunction { name: "read.inner".into(), line: 5, ..hit.clone() };
+    let f = run(vec![inner]);
+    assert_eq!((f.calls, f.input_prefix), (None, None));
+    assert!(run(vec![ProbeFunction { line: 2, ..hit.clone() }]).input_prefix.is_none());
+    let duplicate = graph("app.py", &[("read", 1, 10), ("read", 11, 20)]);
+    let p = assemble(&profile, &[report(vec![hit])], Some(&duplicate), meta(1.0, None));
+    assert!(p.functions[0].input_prefix.is_none());
 }
 
 #[test]
@@ -832,4 +922,17 @@ fn run_folders_are_claimed_by_making_them_so_two_measurements_never_share_one() 
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), 8, "eight measurements at the same millisecond, eight folders: {ids:?}");
+}
+
+#[test]
+fn a_function_another_process_watched_is_left_out_of_the_note() {
+    let watched = ["a.mjs::one", "b.mjs::two"].map(String::from).into();
+    let start = "not watched in this process (its module was not loaded, or it cannot be reached): ";
+    let read = |list: &str| without_watched(&format!("{start}{list}"), &watched);
+    assert_eq!(read("a.mjs::one, b.mjs::two"), None);
+    assert_eq!(read("a.mjs::one, c.mjs::three"), Some(format!("{start}c.mjs::three")));
+    // The names behind "and 2 more" are unknown.
+    let cut = "a.mjs::one, b.mjs::two, a.mjs::one and 2 more";
+    assert_eq!(read(cut), Some(format!("{start}{cut}")));
+    assert_eq!(without_watched("another note", &watched), Some("another note".to_string()));
 }

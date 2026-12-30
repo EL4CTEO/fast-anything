@@ -3,9 +3,9 @@
 Use `--calls` to require replay of a function reached by a trusted workload. Run the matching command from the project root. These examples assume the script is in that directory.
 
 ```sh
-fast-anything scan --calls --focus main.rb::unique -- ruby main.rb
-fast-anything scan --calls --focus main.php::unique_ids -- php main.php
-fast-anything scan --calls --focus main.ps1::Get-SquareSum -- pwsh -NoProfile -File main.ps1
+fast scan --calls --focus main.rb::unique -- ruby main.rb
+fast scan --calls --focus main.php::unique_ids -- php main.php
+fast scan --calls --focus main.ps1::Get-SquareSum -- pwsh -NoProfile -File main.ps1
 ```
 
 The scan runs the workload in a disposable copy with a probe at the selected function’s entry. Verification runs the original and candidate in separate copies. At the first call, each probe replays the input list in order, then in reverse, and exits. A guard lets recursive calls execute their usual bodies. Timed workload runs and delivered patches contain no probe code.

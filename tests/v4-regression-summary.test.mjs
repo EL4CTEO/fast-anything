@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { compact } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 
 const baseline = 'a'.repeat(40),
   candidate = 'b'.repeat(40);

@@ -1,11 +1,11 @@
 # Limits on resource use
 
-A fast run can still use too much memory. Set a limit on each resource you care about. V4 compares **every measured run** with the corresponding ceiling. These checks happen after execution. They do not restrict what the operating system lets a program consume.
+A fast run can still use too much memory. Set a limit on each resource you care about. Fast Anything compares **every measured run** with the corresponding ceiling. These checks happen after execution. They do not restrict what the operating system lets a program consume.
 
 ## Measure first
 
 ```sh
-fast-anything resources --runs 5 --max-memory 512MiB --max-time 2s -- node report.mjs
+fast resources --runs 5 --max-memory 512MiB --max-time 2s -- node report.mjs
 ```
 
 This requires repeatable output and checks five measured runs. One reading above 512 MiB or 2 seconds is enough to fail. Equality passes. The summary shows the maximum, your threshold and how many runs were over. The ordinary measurement table still shows medians.
@@ -15,9 +15,9 @@ Use a trusted project with disposable test data. Checking a local HTTP scenario 
 ## Apply the same limits to proposed code
 
 ```sh
-fast-anything optimize --goal speed --max-memory 512MiB --max-cpu 1.5s --script bench
-fast-anything optimize --goal memory --max-slowdown 3 --max-time 2s --script bench
-fast-anything status --details
+fast optimize --goal speed --max-memory 512MiB --max-cpu 1.5s --script bench
+fast optimize --goal memory --max-slowdown 3 --max-time 2s --script bench
+fast status --details
 ```
 
 The first command seeks a speedup within two absolute limits. The second seeks less memory with a relative slowdown allowance and an absolute elapsed-time limit. Checks apply to the proposed version. The original can be over budget. The existing output, replay, memory and statistical checks still apply.
@@ -38,7 +38,7 @@ In the guided menu choose **More tools → Set resource limits**. Select a metri
 
 Use `ms` or `s` for durations. Bytes accept `B`, `KB`, `MB`, `GB`, `TB` or the binary prefixes `KiB`, `MiB`, `GiB`, `TiB`. Use a decimal point, up to nine fractional digits and no spaces in the CLI or MCP argument. A fractional byte threshold rounds down. `1GB` is 1,000,000,000 bytes. `1GiB` is 1,073,741,824 bytes.
 
-Concurrent CPU threads and GPU engines can accumulate more time than the wall clock. OS counters have different scopes. Read the [process measurement notes](process-costs.md) and [graphics notes](gpu-counters.md). Short peaks can fall between samples. If a counter is unavailable for any run, V4 cannot confirm that limit. A GPU reading for only part of a process tree never satisfies a whole-workload limit.
+Concurrent CPU threads and GPU engines can accumulate more time than the wall clock. OS counters have different scopes. Read the [process measurement notes](process-costs.md) and [graphics notes](gpu-counters.md). Short peaks can fall between samples. If a counter is unavailable for any run, Fast Anything cannot confirm that limit. A GPU reading for only part of a process tree never satisfies a whole-workload limit.
 
 ## Scripts and agents
 

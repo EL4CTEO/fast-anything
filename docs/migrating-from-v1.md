@@ -39,11 +39,11 @@ New in V3: `inspect` lists workloads without running anything, `context` explain
 
 **`FAST_ANYTHING_DISABLE=1` still works for ports.** A V3 port loads behind a guard that falls back to the original when the variable is set or the library cannot load. A same-language fix is ordinary source and has no switch. Use `undo` or your version control.
 
-**CI.** V1's `check` replayed enabled ports on every build. In V3 an applied change is part of your source, so your own tests and benchmarks guard it. To gate a change before it lands, run `fast-anything verify --session ID --attempt a1 --json` where the session lives. Exit code 3 means it did not qualify.
+**CI.** V1's `check` replayed enabled ports on every build. In V3 an applied change is part of your source, so your own tests and benchmarks guard it. To gate a change before it lands, run `fast verify --session ID --attempt a1 --json` where the session lives. Exit code 3 means it did not qualify.
 
 **Exit codes.** 0 for a completed command, 1 for an error, 3 when `verify` or `go` ends without a verified winner, 130 when interrupted.
 
-**Agents.** The MCP server is still `fast-anything mcp`. The tools are new: 15 tools named `fast_*`, with four skills. Remove the V1 plugin before adding the V3 one. See the [agent guide](agents.md).
+**Agents.** The MCP server is still `fast-anything mcp`. 4.5 lists 15 `fast_*` tools and includes five skills. Remove the V1 plugin before adding Fast Anything 4.5. See the [agent guide](agents.md).
 
 **Speed of a scan.** A V3 scan takes longer than a V1 scan because it also snapshots the project, records calls and maps the source. On twelve public repositories the median was 0.74 s for V1 and 6.23 s for `scan --quick`. In exchange V3 named a project function in all twelve, against six for V1. See the [comparison](repositories.md).
 

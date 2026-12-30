@@ -206,7 +206,7 @@ impl Resources {
             let [base, trial, control] = values;
             let before = median_bytes(base);
             let after = median_bytes(trial);
-            let ratio = (before > 0.0).then(|| after / before);
+            let ratio = (before > 0.0).then_some(after / before);
             result[*name] = json!({"unit":"bytes","before":before,"after":after,"ratio":ratio,
                 "saving":ratio.map(|r|1.-r),"low":null,"high":null,"noise":null,
                 "samples":{"base":base,"trial":trial,"control":control}});

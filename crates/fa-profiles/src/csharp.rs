@@ -4,7 +4,8 @@
 //! with NativeLibrary. A small helper (src/csharp/Program.cs) is built once per machine.
 
 use crate::backend::{self, Profile, Recording};
-use crate::hotspot::{Hotspot, Param};
+use crate::called::Called;
+use crate::hotspot::{Hotspot, Param, credit};
 use crate::native::{self, Flavor, Patches};
 use crate::python::DISABLE_ENV;
 use crate::state::{Ctx, Port, Verify};
@@ -47,12 +48,11 @@ struct DotnetRun {
 
 impl DotnetRun {
     fn parse(args: &[String]) -> Result<DotnetRun> {
-        let usage =
-            "run the app as a project:  fast-anything scan -- dotnet run -c Release  (or --project path/App.csproj)";
+        let usage = "run the app as a project:  fast scan -- dotnet run -c Release  (or --project path/App.csproj)";
         ensure!(
             args.first().map(String::as_str) != Some("test"),
             "dotnet test runs your code in a separate testhost process, which isn't profiled. Scan the app itself, or a \
-             small console project that calls the code under test with real input:\n  fast-anything scan -- dotnet run -c Release --project path/App.csproj"
+             small console project that calls the code under test with real input:\n  fast scan -- dotnet run -c Release --project path/App.csproj"
         );
         ensure!(args.first().map(String::as_str) == Some("run"), "{usage}");
         let mut run = DotnetRun::default();
@@ -266,14 +266,82 @@ struct Stack {
     count: u64,
 }
 
-fn describe(ctx: &Ctx, dotnet: &str, dir: &Path) -> Result<Vec<Method>> {
+/// The project file and those of the projects it is built with, also through each other. In a real program
+/// most of the code is in them. One outside `root` is left out, like a path only MSBuild can work out.
+fn with_references(csproj: &Path, root: &Path) -> Vec<PathBuf> {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = real(root);
+    let mut found = vec![csproj.to_path_buf()];
+    let mut seen = HashSet::from([real(csproj)]);
+    let mut next = 0;
+    while let Some(file) = found.get(next).cloned() {
+        next += 1;
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        for item in text.split("<ProjectReference").skip(1) {
+            let tag = item.split('>').next().unwrap_or_default();
+            let Some(value) = tag.split_once("Include").and_then(|(_, rest)| rest.trim_start().strip_prefix('='))
+            else {
+                continue;
+            };
+            let value = value.trim_start();
+            let Some(quote) = value.chars().next().filter(|q| matches!(q, '"' | '\'')) else { continue };
+            for path in value[1..].split(quote).next().unwrap_or_default().split(';') {
+                let path = file.parent().unwrap_or(&root).join(path.trim().replace('\\', "/"));
+                let known = real(&path);
+                if path.is_file() && known.starts_with(&root) && seen.insert(known) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn describe(ctx: &Ctx, dotnet: &str, projects: &[PathBuf]) -> Result<Vec<Method>> {
     let list = ctx.fast.join("cs-files.txt");
-    let files = source_files(dir);
-    ensure!(!files.is_empty(), "no .cs files in {}", dir.display());
+    // A project in a folder above another one sees the same files.
+    let files: std::collections::BTreeSet<PathBuf> =
+        projects.iter().flat_map(|p| source_files(p.parent().unwrap_or(&ctx.root))).map(|p| tidy(&p)).collect();
+    ensure!(!files.is_empty(), "no .cs files in {}", ctx.root.display());
     fs::write(&list, files.iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n"))?;
     let out = ctx.fast.join("cs-methods.json");
     helper(ctx, dotnet, "describe", &list, &out)?;
     serde_json::from_str(&fs::read_to_string(&out)?).context("reading the method list")
+}
+
+/// The path without `.` and `..` parts, which references between projects are full of.
+fn tidy(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A frame without what the runtime adds for generics: "Ns.Map`2[System.__Canon,int32].Add(!0)" is
+/// "Ns.Map.Add(!0)" in the source.
+fn without_generics(frame: &str) -> String {
+    let (head, rest) = frame.split_at(frame.find('(').unwrap_or(frame.len()));
+    let mut out = String::with_capacity(frame.len());
+    let mut depth = 0usize;
+    let mut chars = head.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '`' => while chars.next_if(char::is_ascii_digit).is_some() {},
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out + rest
 }
 
 /// "Ns.Outer+Inner.Method(int32,class System.String)" -> ("Ns.Outer+Inner", "Method"). Code the compiler writes
@@ -281,7 +349,11 @@ fn describe(ctx: &Ctx, dotnet: &str, dir: &Path) -> Result<Vec<Method>> {
 /// its lambdas ("Ns.App+<>c.<Main>b__0_0()") and its local functions ("Ns.App.<Main>g__Step|0_0()").
 fn split_frame(frame: &str) -> Option<(&str, &str)> {
     let head = frame.split('(').next()?;
-    let (class, name) = head.rsplit_once('.')?;
+    // "Ns.C..ctor" and "Ns.C..cctor" are the constructor and the static one of "Ns.C".
+    let (class, name) = match head.rfind("..") {
+        Some(at) => (&head[..at], &head[at + 1..]),
+        None => head.rsplit_once('.')?,
+    };
     // "<Method>..." -> "Method"
     fn generated(s: &str) -> Option<&str> {
         s.strip_prefix('<')?.split_once('>').map(|(m, _)| m)
@@ -520,7 +592,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     let _ = fs::remove_dir_all(&trace_dir);
 
     let proj = run.csproj(&ctx.root)?;
-    let methods = describe(ctx, dotnet, proj.parent().unwrap_or(&ctx.root))?;
+    let methods = describe(ctx, dotnet, &with_references(&proj, &ctx.root))?;
     let mut by_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
     for (i, m) in methods.iter().enumerate() {
         by_name.entry((m.class.as_str(), m.name.as_str())).or_default().push(i);
@@ -529,8 +601,9 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     let mut frames = HashMap::<&str, Option<usize>>::new();
     for f in stacks.iter().flat_map(|s| &s.frames) {
         frames.entry(f.as_str()).or_insert_with(|| {
-            let same_name = split_frame(f).and_then(|k| by_name.get(&k))?;
-            overload(&methods, same_name, f)
+            let plain = without_generics(f);
+            let same_name = split_frame(&plain).and_then(|k| by_name.get(&k))?;
+            overload(&methods, same_name, &plain)
         });
     }
     let resolve = |f: &str| frames.get(f).copied().flatten();
@@ -548,16 +621,10 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         if resolve(&s.frames[0]).is_none() && !s.frames.iter().any(ported_from) {
             *libraries.entry(library(&s.frames[0])).or_default() += s.count;
         }
-        let mut seen = HashSet::new();
-        for (depth, f) in s.frames.iter().enumerate() {
-            let Some(i) = resolve(f) else { continue };
-            if depth == 0 {
-                *own.entry(i).or_default() += s.count;
-            }
-            if seen.insert(i) {
-                *incl.entry(i).or_default() += s.count;
-            }
-        }
+        // A sample that stopped inside a library (List.Contains, a LINQ operator) is the cost of the app's
+        // method that called it. Counting only samples that stopped in the method's own instructions ranked
+        // a loop over a list at under 1% of a run it filled.
+        credit(s.frames.iter().map(|f| resolve(f)), s.count, &mut own, &mut incl);
     }
     if total == 0 {
         // say where the time went instead
@@ -609,9 +676,9 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     keep.extend(helpers);
     keep.sort_unstable();
     keep.dedup();
-    let functions = keep
-        .into_iter()
-        .map(|i| {
+    let functions: Vec<Hotspot> = keep
+        .iter()
+        .map(|&i| {
             let m = &methods[i];
             let (o, n) = (own.get(&i).copied().unwrap_or(0), incl.get(&i).copied().unwrap_or(0));
             Hotspot {
@@ -636,7 +703,18 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             }
         })
         .collect();
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&out) })
+    let each = wall / total as f64;
+    let called = Some(Called::new(
+        stacks
+            .iter()
+            .filter(|s| app_threads.contains(&s.thread) && !idle(&s.frames))
+            .map(|s| (s.count as f64 * each, s.frames.iter().map(String::as_str).collect())),
+        &functions,
+        |frame| keep.binary_search(&resolve(frame)?).ok(),
+        // What everything is made of, texts and lists of the language itself, says nothing by its name.
+        |frame| Some(library(frame)).filter(|name| !matches!(name.as_str(), "" | "System" | "Interop")),
+    ));
+    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&out), called })
 }
 
 // ------------------------------------------------------------------ editing the source
@@ -977,6 +1055,47 @@ catch (JsonException) { Console.WriteLine("error"); }
         assert_ne!(canonical_type("int"), canonical_type("int?"));
         assert_ne!(canonical_type("int[]"), canonical_type("string"));
         assert_ne!(canonical_type("List<int>"), canonical_type("class System.Collections.Generic.List`1<float64>"));
+    }
+
+    #[test]
+    fn referenced_projects_are_part_of_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let put = |path: &str, text: &str| {
+            let p = dir.path().join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, text).unwrap();
+        };
+        put(
+            "root/app/App.csproj",
+            r#"<Project><ItemGroup><ProjectReference Include="..\lib\Lib.csproj" />
+            <ProjectReference Include='../../out/Out.csproj' /><ProjectReference Include="$(X)/Y.csproj" /></ItemGroup></Project>"#,
+        );
+        put(
+            "root/lib/Lib.csproj",
+            r#"<Project><ProjectReference
+            PrivateAssets="all" Include="../app/App.csproj;../core/Core.csproj" /></Project>"#,
+        );
+        put("root/core/Core.csproj", "<Project/>");
+        put("out/Out.csproj", "<Project/>");
+        let found = with_references(&root.join("app/App.csproj"), &root);
+        let names: Vec<_> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["App.csproj", "Lib.csproj", "Core.csproj"]);
+        assert_eq!(tidy(&root.join("app/../lib/./A.cs")), root.join("lib/A.cs"));
+    }
+
+    #[test]
+    fn frames_of_generic_types_and_constructors_are_found_in_the_source() {
+        let of = |frame: &str| {
+            let plain = without_generics(frame);
+            split_frame(&plain).map(|(c, n)| (c.to_owned(), n.to_owned()))
+        };
+        let is = |class: &str, name: &str| Some((class.to_owned(), name.to_owned()));
+        assert_eq!(of("Ns.Map`2[System.__Canon,int32].Add(!0,int32[])"), is("Ns.Map", "Add"));
+        assert_eq!(of("Ns.Map`2+Entry[System.__Canon].get_Key()"), is("Ns.Map+Entry", "get_Key"));
+        assert_eq!(of("Ns.C..ctor(int32)"), is("Ns.C", ".ctor"));
+        assert_eq!(of("Ns.C..cctor()"), is("Ns.C", ".cctor"));
+        assert_eq!(without_generics("Ns.C.M(int32[],class L`1<int32>)"), "Ns.C.M(int32[],class L`1<int32>)");
     }
 
     /// Overloads share a class and a name: the frame's own parameter list says which one ran.

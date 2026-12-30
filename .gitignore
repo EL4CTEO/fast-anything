@@ -11,4 +11,3 @@ __pycache__/
 *.tmp
 *.tsbuildinfo
 *.local
-/launcher/target/

@@ -226,7 +226,8 @@ test('delivery separates transfer from stored bytes, verifies SHA-256, preserves
   assert.match(out, /Estimated cost/);
   assert.match(out, /Stored with originals/);
   assert.deepEqual(
-    out.split('\n').filter((l) => columns(l) > 110),
+    // A path stays in one piece, so it can be copied.
+    out.split('\n').filter((l) => columns(l) > 110 && !l.startsWith('  Copies   ')),
     [],
   );
   const page = readFileSync(run('studio').studio.path, 'utf8');

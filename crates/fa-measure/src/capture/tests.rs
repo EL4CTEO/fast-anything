@@ -13,7 +13,7 @@ fn case(target: &str, arg: i64, origin: CaseOrigin) -> Case {
 fn raised(target: &str, arg: i64, origin: CaseOrigin) -> Case {
     Case {
         result: None,
-        raised: Some(fa_core::capture::Raised { type_name: "ValueError".into(), message: "no".into() }),
+        raised: Some(fa_core::capture::Raised { type_name: "ValueError".into(), message: "no".into(), detail: None }),
         ..case(target, arg, origin)
     }
 }

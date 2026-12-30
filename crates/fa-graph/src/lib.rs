@@ -34,11 +34,11 @@
 //! - The evidence strings in `Effects` are source text: a mutated parameter is listed as the
 //!   target was written (`items.append`, `cfg.depth`, `rows[i]`).
 
+mod component;
 mod facts;
 mod generic;
 mod heavy;
 mod js;
-mod component;
 mod kotlin;
 mod light;
 mod model;
@@ -46,6 +46,7 @@ mod mutate;
 mod php;
 mod powershell;
 mod py;
+mod python_lazy;
 mod r;
 mod ruby;
 mod smells;
@@ -60,8 +61,8 @@ mod discover;
 mod excerpt;
 mod resolve;
 
-pub use build::{Built, IndexReport, build, build_matching};
-pub use cache::{CacheStatus, Scope, build_cached};
+pub use build::{Built, Contents, IndexReport, build, build_matching};
+pub use cache::{CacheStatus, Scope, build_cached, build_cached_with};
 pub use discover::{IndexOptions, discover};
 pub use excerpt::excerpt;
 pub use facts::is_fact_import;
@@ -101,6 +102,7 @@ struct Parsers {
     scala: Option<Parser>,
     lua: Option<Parser>,
     shell: Option<Parser>,
+    blood: Option<Parser>,
 }
 
 thread_local! {
@@ -130,6 +132,7 @@ enum Grammar {
     Scala,
     Lua,
     Shell,
+    Blood,
     /// A Vue or Svelte file: TypeScript once all but its scripts is blanked.
     Component,
 }
@@ -154,6 +157,7 @@ fn grammar_for(path: &str, language: Language) -> Grammar {
         Language::Scala => Grammar::Scala,
         Language::Lua => Grammar::Lua,
         Language::Shell => Grammar::Shell,
+        Language::Blood => Grammar::Blood,
         // A component file is parsed as TypeScript once everything but its scripts is blanked.
         Language::Vue | Language::Svelte => Grammar::Component,
         Language::TypeScript => {
@@ -189,6 +193,7 @@ fn make_parser(g: Grammar) -> Option<Parser> {
         Grammar::Scala => tree_sitter_scala::LANGUAGE.into(),
         Grammar::Lua => tree_sitter_lua::LANGUAGE.into(),
         Grammar::Shell => tree_sitter_bash::LANGUAGE.into(),
+        Grammar::Blood => fa_tree_sitter_blood::LANGUAGE.into(),
         Grammar::Component => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
     };
     p.set_language(&lang).ok()?;
@@ -219,6 +224,7 @@ fn parse(text: &str, g: Grammar) -> Option<Tree> {
             Grammar::Scala => &mut parsers.scala,
             Grammar::Lua => &mut parsers.lua,
             Grammar::Shell => &mut parsers.shell,
+            Grammar::Blood => &mut parsers.blood,
             Grammar::Component => &mut parsers.typescript,
         };
         if slot.is_none() {
@@ -226,6 +232,14 @@ fn parse(text: &str, g: Grammar) -> Option<Tree> {
         }
         match g {
             Grammar::Component => slot.as_mut()?.parse(component::scripts_only(text), None),
+            Grammar::Python => {
+                let parser = slot.as_mut()?;
+                let tree = parser.parse(text, None)?;
+                if tree.root_node().has_error() && text.contains("lazy") {
+                    return python_lazy::retry(parser, text).or(Some(tree));
+                }
+                Some(tree)
+            }
             _ => slot.as_mut()?.parse(text, None),
         }
     })
@@ -286,7 +300,9 @@ fn extract(root: Node<'_>, text: &str, language: Language) -> Extracted {
         Language::Swift => swift::extract(root, text),
         Language::Kotlin => kotlin::extract(root, text),
         Language::Vue | Language::Svelte => js::extract(root, text),
-        Language::Dart | Language::Scala | Language::Lua | Language::Shell => light::extract(root, text, language),
+        Language::Dart | Language::Scala | Language::Lua | Language::Shell | Language::Blood => {
+            light::extract(root, text, language)
+        }
     }
 }
 

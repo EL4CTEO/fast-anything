@@ -1,15 +1,15 @@
 # Verify one function or one input at a time
 
-A matching aggregate can hide an incorrect individual answer. V4 can make the original and modified programs answer the same inputs before starting a full workload comparison.
+A matching aggregate can hide an incorrect individual answer. Fast Anything can make the original and modified programs answer the same inputs before starting a full workload comparison.
 
 ## Choose a verification path
 
 ```sh
-fast-anything scan --calls --focus main.go::unique -- go run .
-fast-anything go --calls --native --cwd examples/rust
-fast-anything scan --inputs cases.json --focus src/main.ml -- ./catalog
-fast-anything go --calls --native --cwd examples/v4-driver
-fast-anything scan --whole -- ./catalog
+fast scan --calls --focus main.go::unique -- go run .
+fast go --calls --native --cwd examples/rust
+fast scan --inputs cases.json --focus src/main.ml -- ./catalog
+fast go --calls --native --cwd examples/v4-driver
+fast scan --whole -- ./catalog
 ```
 
 - Python, Node.js JavaScript and TypeScript use the integrated replay engine by default. It can also check observed writes and test its coverage with planted changes.
@@ -42,7 +42,7 @@ Each timed run includes a fresh child process for each supplied input, in order,
 
 ## Bring a driver
 
-Put `fast-replay.json` in the project root and run `fast-anything scan --calls`. All scripts and build commands run with your permissions. Inspect them before use. The [SQL example](../examples/v4-driver) runs a real prepared statement using `node:sqlite`. The [WebAssembly example](calls-wasm.md) uses an existing export.
+Put `fast-replay.json` in the project root and run `fast scan --calls`. All scripts and build commands run with your permissions. Inspect them before use. The [SQL example](../examples/v4-driver) runs a real prepared statement using `node:sqlite`. The [WebAssembly example](calls-wasm.md) uses an existing export.
 
 ```json
 {

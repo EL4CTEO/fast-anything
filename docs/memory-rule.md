@@ -8,7 +8,7 @@ With Fast Anything installed, run the example from the repository root.
 cd examples/v4-memory
 node test.mjs
 node report.mjs
-fast-anything optimize --native --goal memory
+fast optimize --native --goal memory
 ```
 
 Open the report to compare peak memory and elapsed time. The optimizer works in a private copy and leaves the original files unchanged. Results depend on the machine, Node version and background activity.

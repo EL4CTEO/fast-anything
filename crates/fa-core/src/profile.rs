@@ -4,6 +4,7 @@
 use crate::graph::SymbolRef;
 use crate::lang::Language;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The plain facts of one process run (also what the timing comparisons sample).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -30,6 +31,23 @@ pub enum Origin {
     Runtime,
 }
 
+/// Argument fingerprints from the beginning of a single census. This is
+/// descriptive only and never estimates distinct inputs for the full run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputPrefix {
+    pub calls: u64,
+    pub distinct: u64,
+}
+
+impl InputPrefix {
+    pub fn valid_for(self, calls: Option<u64>, distinct_args: Option<u64>) -> bool {
+        distinct_args.is_none()
+            && self.calls >= 64
+            && calls.is_some_and(|total| self.calls < total)
+            && (1..=self.calls).contains(&self.distinct)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FunctionStat {
@@ -45,6 +63,11 @@ pub struct FunctionStat {
     /// How many of those calls had arguments never seen before (approximate): `calls` far above
     /// this means repeated work.
     pub distinct_args: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_prefix: Option<InputPrefix>,
+    /// Seconds at each line, for project code (see [`crate::protocol::ProbeFunction::lines`]).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub lines: BTreeMap<u32, f64>,
 }
 
 /// Caller to callee, as indices into [`Profile::functions`].
@@ -97,6 +120,30 @@ pub struct IoGroup {
     pub sample: Option<String>,
     /// How many different argument sets were seen (bound parameters, full URLs).
     pub distinct: Option<u64>,
+    /// Direct child identities from this sampled run, used to correlate OS observations.
+    #[serde(skip)]
+    pub child_pids: Vec<u32>,
+}
+
+/// A process observed inside the workload's own process tree.
+#[derive(Debug, Clone)]
+pub struct ChildProfile {
+    pub pid: u32,
+    /// A project-relative image or just its basename.
+    pub image: String,
+    pub cpu_s: Option<f64>,
+    pub wall_s: Option<f64>,
+    /// Busy instruction samples, including those outside the executable's own module.
+    pub samples: u64,
+    pub functions: Vec<ChildFunction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChildFunction {
+    pub name: String,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub samples: u64,
 }
 
 /// What importing or requiring one module cost at start-up.
@@ -109,6 +156,12 @@ pub struct ImportStat {
     pub total_s: f64,
     /// The project module that pulled it in first.
     pub imported_by: Option<String>,
+    /// The file it was loaded from, for a project module.
+    pub file: Option<String>,
+    /// The top-level line of a project file that loaded it, when the line itself did and not a
+    /// library behind it.
+    pub site_file: Option<String>,
+    pub site_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

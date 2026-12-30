@@ -12,7 +12,7 @@ Run the following command from a built checkout on a quiet machine. It downloads
 node scripts/qa/corpus/string-scan.mjs --lab target/qa/repositories --runs 11
 ```
 
-The [study script](../scripts/qa/corpus/string-scan.mjs) verifies commit `17baf841131aa23349f217ca7c570c76ee87b957`, copies the tracked common modules into a fresh project and uses a separate session store. A quick scan must attribute time to `isPatternInWord` in `src/vs/base/common/filters.ts` before the CLI tries the built-in rewrite. The source checkout stays unchanged.
+The [study script](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/corpus/string-scan.mjs) verifies commit `17baf841131aa23349f217ca7c570c76ee87b957`, copies the tracked common modules into a fresh project and uses a separate session store. A quick scan must attribute time to `isPatternInWord` in `src/vs/base/common/filters.ts` before the CLI tries the built-in rewrite. The source checkout stays unchanged.
 
 Each timed command runs 16 search terms against 4,367 TypeScript paths for 30 passes. That gives 2,096,160 calls to the exported helper. The reported duration includes process startup and loading the source with `tsx`. It measures this focused workload only. It cannot predict editor latency or the speed of the full fuzzy scorer.
 

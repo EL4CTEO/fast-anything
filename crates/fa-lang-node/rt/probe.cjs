@@ -6,6 +6,7 @@
 "use strict";
 
 if (!process.env.FAST_PROBE_SPEC || globalThis.__faProbeLoaded) return;
+const began = Date.now(); // loading the probe takes a while that is not the program's
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -60,15 +61,26 @@ function start() {
 
   const hr = process.hrtime.bigint;
   const startedAt = hr();
+  // From the start of the command to here, for the process fast-anything started itself.
+  const boot = spec.started_us && spec.starter === process.ppid && require("node:worker_threads").isMainThread
+    ? Math.max(0, began / 1e3 - spec.started_us / 1e6) : null;
+  let watchedFrom = null; // when the CPU profile began
   const project = new wrap.Project(spec.root, spec.exclude);
   const notes = [];
   const note = (text) => {
     if (notes.length < 200 && !notes.includes(text)) notes.push(text);
   };
   const pid = process.pid;
-  const suffix = isMainThread ? "" : `-w${threadId}`;
-  const reportFile = path.join(spec.out_dir, `probe-${pid}${suffix}.json`);
-  const casesFile = path.join(spec.out_dir, `cases-${pid}${suffix}.jsonl`);
+  // A later subprocess can reuse a PID in the same scan. Keep both files of
+  // a capture together even if only one file from the earlier run survived.
+  const stem = isMainThread ? String(pid) : `${pid}-w${threadId}`;
+  let reportFile, casesFile;
+  for (let attempt = 0; ; attempt++) {
+    const id = attempt === 0 ? stem : `${stem}-r${attempt}`;
+    reportFile = path.join(spec.out_dir, `probe-${id}.json`);
+    casesFile = path.join(spec.out_dir, `cases-${id}.jsonl`);
+    if (!io.existsSync(reportFile) && !io.existsSync(casesFile)) break;
+  }
 
   let session = null; // inspector, profile mode
   let recorder = null; // census and capture
@@ -84,9 +96,24 @@ function start() {
   // map. Only accept coordinates in this exact module. Emitted .js files
   // are handled separately by the coordinator after builds.
   const sourceMaps = new Map();
-  const sourceLine = (file, frame, fallback) => {
-    if (!/\.[cm]?tsx?$/i.test(file) || frame.columnNumber < 0 || frame.lineNumber < 0) return fallback;
+  const laidOut = new Map(); // modules that got their lines back (layout.cjs), by file
+  const layout = (file, text, lead) => {
     try {
+      const laid = require("./layout.cjs").relayout(file, text, lead, { codeOnly: wrap.codeOnly, fold: wrap.fold });
+      if (!laid) return null;
+      // the same file loaded twice (as two URLs, or as two kinds of module) has two texts: neither can be trusted
+      laidOut.set(wrap.fold(path.normalize(file)), laidOut.has(wrap.fold(path.normalize(file))) ? null : laid);
+      return laid.text;
+    } catch {
+      return null; // a map that cannot be read: the module stays as the loader made it
+    }
+  };
+  const laidOutOf = (file) => laidOut.get(wrap.fold(path.normalize(file)));
+  const sourceLine = (file, frame, fallback) => {
+    if (frame.columnNumber < 0 || frame.lineNumber < 0) return fallback;
+    try {
+      const laid = laidOutOf(file);
+      if (laid) return laid.find(frame.lineNumber + 1, frame.columnNumber) || fallback;
       if (!sourceMaps.has(file)) sourceMaps.set(file, require("node:module").findSourceMap?.(file));
       const loc = sourceMaps.get(file)?.findEntry(frame.lineNumber, frame.columnNumber);
       if (!loc?.originalSource || !Number.isSafeInteger(loc.originalLine) || loc.originalLine < 0 ||
@@ -105,6 +132,7 @@ function start() {
     session.post("Profiler.enable");
     session.post("Profiler.setSamplingInterval", { interval });
     session.post("Profiler.start");
+    watchedFrom = hr();
   }
 
   function stopProfiler() {
@@ -145,10 +173,52 @@ function start() {
     const samples = profile.samples || [];
     const deltas = profile.timeDeltas || [];
     const defaultUs = Math.max(50, Math.round((spec.interval_s || 0.002) * 1e6));
+    const weights = new Array(samples.length).fill(0);
+    const spacing = [];
     for (let i = 0; i < samples.length; i++) {
-      if (probeOwn.has(samples[i])) continue;
       const dt = i + 1 < deltas.length ? deltas[i + 1] : defaultUs;
-      selfUs.set(samples[i], (selfUs.get(samples[i]) || 0) + (dt > 0 ? dt : 0));
+      if (dt > 0 && i + 1 < deltas.length) spacing.push(dt);
+      if (probeOwn.has(samples[i])) continue;
+      weights[i] = dt > 0 ? dt : 0;
+      selfUs.set(samples[i], (selfUs.get(samples[i]) || 0) + weights[i]);
+    }
+    // How far apart the samples really were. A busy machine, or a timer coarser than the interval
+    // that was asked for, spaces them further apart, and a count of samples is only as good as this.
+    if (spacing.length >= 20) {
+      spacing.sort((a, b) => a - b);
+      const mean = spacing.reduce((a, b) => a + b, 0) / spacing.length;
+      into.interval_s = Math.max(mean, spacing[spacing.length >> 1]) / 1e6;
+    }
+    // Samples that V8 charged to the caller of the function they belong to go back to it (frames.cjs).
+    const lineChanges = new Map();
+    try {
+      const sources = new Map();
+      const linesOf = (url) => {
+        if (sources.has(url)) return sources.get(url);
+        let lines = null;
+        try {
+          const file = wrap.scriptPath(url);
+          const laid = file && laidOutOf(file);
+          if (laid) lines = laid.code.split("\n");
+          // a loader that rewrites the file moves its lines: the ticks would point at other text
+          else if (file && project.describe(file).project && !nodeModule.findSourceMap?.(file)) {
+            const st = io.statSync(file);
+            if (st.isFile() && st.size <= 4 * 1024 * 1024) {
+              // Ignore apparent calls in comments and literals. Blank across line
+              // boundaries to cover block comments without moving line ticks.
+              const source = io.readFileSync(file, "utf8");
+              lines = wrap.codeOnly(source, { jsx: /\.[cm]?[jt]sx$/i.test(file) }).split(/\r?\n/);
+            }
+          }
+        } catch {
+          lines = null;
+        }
+        sources.set(url, lines);
+        return lines;
+      };
+      require("./frames.cjs").recoverLostFrames(profile, selfUs, (i) => weights[i], linesOf, lineChanges);
+    } catch (error) {
+      if (process.env.FAST_PROBE_DEBUG) process.stderr.write(`fast-anything probe: ${error && error.stack}\n`);
     }
     // order: parents before children
     const root = nodes.find((n) => !parentOf.has(n.id)) || nodes[0];
@@ -189,6 +259,15 @@ function start() {
         if (file) {
           const d = project.describe(file);
           const top = !cf.functionName && cf.lineNumber === 0 && cf.columnNumber === 0;
+          const laid = d.project && !top && laidOutOf(file);
+          if (laid && !laid.find(cf.lineNumber + 1, cf.columnNumber)) {
+            // a helper the loader added (what an exported name is read through): its time goes to its callers
+            entry = { file: "<loader>", line: 0, name: cf.functionName || "(anonymous)", project: false, package: null };
+            idx = funcs.length;
+            funcs.push({ ...entry, self_s: 0, total_s: 0, calls: null, distinct_args: null });
+            funcIndex.set(key, idx);
+            return idx;
+          }
           if (d.project && !top) line = sourceLine(file, cf, line);
           const name = top ? "(module)" : d.project ? wrap.qualify(file, cf.functionName, line) : cf.functionName || "(anonymous)";
           entry = { file: d.file, line, name, project: d.project, package: d.package };
@@ -271,6 +350,54 @@ function start() {
       if ((subtree.get(id) || 0) > 0 && !isProbeOwn(n)) funcOfNode.set(id, functionFor(n));
     }
 
+    // The time of a frame, shared out over the lines V8 saw it at. A loader's map moves the lines.
+    const moved = new Map();
+    const lineMover = (url) => {
+      const file = wrap.scriptPath(url);
+      const laid = laidOutOf(file);
+      if (laid) return (line) => laid.lines[line - 1] || 0;
+      const map = nodeModule.findSourceMap?.(file);
+      if (!map && laid === undefined) return (line) => line;
+      if (!map) return () => 0;
+      // Without columns a line only says something when all of its code comes from one line of this file.
+      const from = new Map();
+      try {
+        const own = map.payload;
+        if (own.sources.length === 1 && path.relative(file, wrap.scriptPath(own.sources[0]) || path.resolve(path.dirname(file), own.sources[0])) === "")
+          require("./layout.cjs").decode(own.mappings).forEach((segments, i) => {
+            const lines = new Set(segments.filter((s) => s.length > 1).map((s) => s[2] + 1));
+            if (lines.size === 1) from.set(i + 1, [...lines][0]);
+          });
+      } catch {
+        from.clear();
+      }
+      return (line) => from.get(line) || 0;
+    };
+    const addLines = (n, f, us) => {
+      if (!funcs[f].project || !Array.isArray(n.positionTicks)) return;
+      // The worker counts calls separately. A recovered sample is no longer the caller's own
+      // work, and identifies the callee but no particular line inside it.
+      const change = lineChanges.get(n.id);
+      us -= change?.receivedUs || 0;
+      if (!(us > 0)) return;
+      const positions = change?.remaining
+        ? Array.from(change.remaining, ([line, ticks]) => ({ line, ticks }))
+        : n.positionTicks;
+      const url = n.callFrame.url;
+      if (!moved.has(url)) moved.set(url, lineMover(url));
+      const lineOf = moved.get(url);
+      let all = 0;
+      for (const t of positions) all += t.ticks;
+      if (!all) return;
+      for (const t of positions) {
+        if (!t.ticks) continue;
+        const line = lineOf(t.line);
+        if (!line) continue;
+        const lines = (funcs[f].lines ||= new Map());
+        lines.set(line, (lines.get(line) || 0) + (us * t.ticks) / all / 1e6);
+      }
+    };
+
     // self and total time per function (a recursive function counts its outermost frames once)
     const onPath = new Map();
     const edgeTotals = new Map();
@@ -288,6 +415,7 @@ function start() {
         if (f !== undefined) {
           const us = selfUs.get(top.id) || 0;
           funcs[f].self_s += us / 1e6;
+          if (us > 0) addLines(n, f, us);
           top.counted = !onPath.get(f);
           if (top.counted) funcs[f].total_s += (subtree.get(top.id) || 0) / 1e6;
           onPath.set(f, (onPath.get(f) || 0) + 1);
@@ -337,7 +465,10 @@ function start() {
     }
 
     // The two are sums of the same samples taken in a different order: rounding may leave the total a hair under.
-    for (const f of funcs) if (f.total_s < f.self_s) f.total_s = f.self_s;
+    for (const f of funcs) {
+      if (f.total_s < f.self_s) f.total_s = f.self_s;
+      if (f.lines) f.lines = [...f.lines].sort((a, b) => b[1] - a[1]).slice(0, 40);
+    }
     into.functions = funcs;
     into.edges = [...edgeTotals.entries()].map(([k, total]) => ({ caller: Math.floor(k / 1e7), callee: k % 1e7, total_s: total, calls: null }));
     const maxStacks = Math.max(1, spec.max_stacks | 0 || 2000);
@@ -396,12 +527,25 @@ function start() {
     return null;
   }
 
+  // Bound the total number of (site, input) pairs per operation. The last
+  // available slot is still exact until a different input arrives.
+  function countInput(e, values, fp) {
+    if (e.room < 0) return;
+    if (fp === undefined || (e.room === 0 && !values.has(fp))) {
+      e.room = -1;
+      return;
+    }
+    const before = values.size;
+    values.add(fp);
+    e.room -= values.size - before;
+  }
+
   const ioSink = {
     begin(kind, key) {
       const pk = `${kind}\u0000${key}`;
       let e = perKey.get(pk);
       if (!e) {
-        e = { kind, key, n: 0, count: 0, total_s: 0, sample: null, fps: new Set(), sites: new Map() };
+        e = { kind, key, n: 0, count: 0, total_s: 0, sample: null, fps: new Set(), room: 5000, missedSite: false, sites: new Map() };
         perKey.set(pk, e);
       }
       e.n++;
@@ -418,15 +562,19 @@ function start() {
       e.count++;
       e.total_s += durS;
       if (e.sample === null && sample !== undefined) e.sample = sample;
-      if (e.fps.size < 5000 && fp !== undefined) e.fps.add(fp);
-      if (!token.weight) return;
+      if (!token.weight) {
+        e.missedSite = true;
+        countInput(e, e.fps, fp);
+        return;
+      }
       const s = token.site;
       const sk = s ? `${s.file}\u0000${s.name}\u0000${s.line}` : "";
       let site = e.sites.get(sk);
       if (!site) {
-        site = { site: s, wc: 0, wt: 0 };
+        site = { site: s, wc: 0, wt: 0, fps: e.sites.size ? new Set() : e.fps };
         e.sites.set(sk, site);
       }
+      countInput(e, site.fps, fp);
       site.wc += token.weight; // each looked-up call stands for `weight` calls
       site.wt += token.weight * durS;
     },
@@ -439,7 +587,10 @@ function start() {
       const sites = [...e.sites.values()];
       const wc = sites.reduce((a, x) => a + x.wc, 0);
       const wt = sites.reduce((a, x) => a + x.wt, 0);
-      const make = (site, count, total) => ({
+      // When sampling missed a site, a later second caller makes the split
+      // unknowable. Never project the whole operation's count onto each site.
+      const known = e.room >= 0 && (!e.missedSite || sites.length <= 1);
+      const make = (site, count, total, values = e.fps) => ({
         kind: e.kind,
         key: e.key,
         count,
@@ -449,7 +600,7 @@ function start() {
         site_def_line: site && site.defLine > 0 ? site.defLine : null,
         site_line: site && site.line > 0 ? site.line : null,
         sample: e.sample,
-        distinct: e.fps.size || null,
+        distinct: known && values.size ? values.size : null,
       });
       if (!sites.length) {
         out.push(make(null, e.count, e.total_s));
@@ -461,7 +612,7 @@ function start() {
         const count = i === sites.length - 1 ? left : Math.min(left, Math.round((e.count * x.wc) / wc));
         left -= count;
         const share = wt > 0 ? x.wt / wt : x.wc / wc;
-        if (count > 0) out.push(make(x.site, count, e.total_s * share));
+        if (count > 0) out.push(make(x.site, count, e.total_s * share, x.fps));
       });
     }
     return out.sort((a, b) => b.total_s - a.total_s).slice(0, 2000);
@@ -500,11 +651,7 @@ function start() {
         if (builtin) {
           fresh = !builtinSeen.has(filename);
           builtinSeen.add(filename);
-        } else {
-          // an ES module importing a CommonJS file caches it (loaded=false) before _load runs, so that still counts as its first load
-          const cached = Module._cache[filename];
-          fresh = cached === undefined || (cached.loaded === false && !loadChain.includes(filename));
-        }
+        } else fresh = Module._cache[filename] === undefined;
       } catch {
         return original.apply(this, arguments); /*fa:real*/
       }
@@ -669,7 +816,8 @@ function start() {
       wall_s: Number(hr() - startedAt) / 1e9,
       cpu_s: cpu,
       peak_rss_bytes: rss,
-      interval_s: spec.interval_s || 0,
+      // convertProfile fills in the measured interval when it has enough samples.
+      interval_s: 0,
       functions: [],
       edges: [],
       stacks: [],
@@ -696,6 +844,10 @@ function start() {
     const report = baseReport();
     try {
       if (mode === "profile") {
+        if (watchedFrom !== null) {
+          report.watched_s = Number(hr() - watchedFrom) / 1e9;
+          if (boot !== null) report.ran_s = boot + report.watched_s;
+        }
         const profile = stopProfiler();
         report.wall_s = Number(hr() - startedAt) / 1e9;
         if (profile) convertProfile(profile, report);
@@ -891,7 +1043,7 @@ function start() {
       outside.patchBuiltins({ files: true, timers: !!spec.io, mutators: !!spec.writes, processes: true, displayPath: (p) => project.rel(path.resolve(p)) || wrap.posix(path.resolve(p)) });
     }
     installLoaderObservers({ timing: true, patch: hooked });
-    const rewriter = wrap.makeRewriter({ root: spec.root, exclude: spec.exclude, mode: "none", targets: [], timing: true });
+    const rewriter = wrap.makeRewriter({ root: spec.root, exclude: spec.exclude, mode: "none", targets: [], timing: true, layout });
     globalThis.__faImp = importsApi;
     wrap.installRewriter(rewriter, { root: spec.root, exclude: spec.exclude, mode: "none", targets: [], timing: true }, {
       onResolve(specifier, parentURL, url) {
@@ -911,12 +1063,12 @@ function start() {
     const capture = require("./capture.cjs");
     recorder = capture.createRecorder(spec, { note, tag: isMainThread ? String(pid) : `${pid}w${threadId}` });
     const targets = [...recorder.targets.values()].map((t) => ({ id: t.id, file: t.file, name: t.name }));
-    const unusable = [];
+    const unusable = new Map();
     for (const t of targets) {
       const why = wrap.unusableReason(t.name);
-      if (why) unusable.push(`${t.id} cannot be watched: ${why}`);
+      if (why) unusable.set(why, [...(unusable.get(why) || []), t.id]);
     }
-    for (const u of unusable) note(u);
+    for (const [why, ids] of unusable) note(`${capture.shortList(ids)} cannot be watched: ${why}`);
     globalThis.__faBind = recorder.hook;
     const cfg = { root: spec.root, exclude: spec.exclude, mode: "wrap", targets, timing: false };
     const rewriter = wrap.makeRewriter(cfg);

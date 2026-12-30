@@ -65,7 +65,7 @@ Fast Anything <strong>Studio</strong></div><div class="meta"><span class="versio
 <select id="type" aria-label="Run type"><option value="">All runs</option><option value="optimization">Scans</option><option value="size">Build size</option><option value="resources">Resources</option><option value="leaks">Memory checks</option><option value="service">HTTP</option><option value="guard">Guard</option><option value="investigate">History</option></select></div>
 <nav id="list" aria-label="Saved runs"></nav></aside>
 <section id="main" aria-live="polite"></section></div>
-<footer>Saved on this machine. Run <code>fast-anything studio</code> again to refresh. <span id="status"></span></footer></main>
+<footer>Saved on this machine. Run <code>fast studio</code> again to refresh. <span id="status"></span></footer></main>
 <script type="application/json" id="data">${json}</script>
 <script>
 'use strict';
@@ -101,9 +101,10 @@ function bar(parent,label,value,scale,hue,title){
  put(b,'output',value);
 }
 ${plotScript}
-function trialView(host,t){
+function trialView(host,t,winner){
  host.replaceChildren();
  put(host,'p',t.id+' · '+t.label+' · '+t.status,'selection');
+ if(t.state==='prepared'){put(host,'p','This draft has no verification result.','note');return}
  if(t.passing)put(host,'p','Passing tests · '+t.passing.before+' → '+(t.passing.after??'unconfirmed'),'note');
  if(t.suite)put(host,'p','Reviewed checks · '+t.suite.passed+' of '+t.suite.total+' passed · '+t.suite.status,'note');
  const x=t.timing;
@@ -111,7 +112,7 @@ function trialView(host,t){
  const goal=x.resources?.find(r=>r.selected);
  if(goal){
    put(host,'h3',goal.label,'line');
-   row(host,goal.change,goal.before+' → '+goal.after,t.state==='keep'?'verified':'observed only',tone(t.state));
+   row(host,goal.change,goal.before+' → '+goal.after,winner?'verified':'observed only',winner?'good':'');
  }
  if(x.slowdown!=null)put(host,'p','Maximum elapsed time increase '+pct(x.slowdown),'note');
  const metrics=put(host,'div','','metrics');
@@ -174,28 +175,33 @@ function show(item){
    return;
  }
  const m=put(hero,'div','','metrics');
- metric(m,'Scan run',time(item.seconds));metric(m,'Files mapped',item.files.toLocaleString());metric(m,'Trials',item.trials.length);
+ metric(m,'Scan run',time(item.seconds));metric(m,'Files mapped',item.files.toLocaleString());metric(m,'Trial results',item.resultCount.toLocaleString());
  let caption=item.level+' · '+item.id;
+ if(item.draftCount) caption+=' · '+item.draftCount.toLocaleString()+(item.draftCount===1?' unverified draft':' unverified drafts');
  if(item.index) caption+=' · '+item.index.reused+' files reused';
  put(hero,'div',caption,'meta line');
  if(item.decision)put(hero,'p',item.decision,'note');
  if(item.search){
-   const stop={running:'running',exhausted:'all choices tried',budget:'time budget reached',limit:'trial limit reached','needs-edit':'draft prepared',cancelled:'interrupted'};
-   put(hero,'p','Goal '+item.search.goal+' · '+item.search.elapsed.toFixed(1)+'s of '+item.search.budget+'s · '+(stop[item.search.stop]||item.search.stop),'note');
+   const stop={running:'running',exhausted:'search complete',budget:'time budget reached',limit:'trial limit reached','needs-edit':'draft prepared',cancelled:'interrupted'};
+   const tried=item.search.tried;
+   const count=Number.isSafeInteger(tried)?' · '+tried+(tried===1?' trial':' trials'):'';
+   put(hero,'p','Search · '+item.search.goal+count+' · '+item.search.elapsed.toFixed(1)+'s of '+item.search.budget+'s · '+(stop[item.search.stop]||item.search.stop),'note');
  }
  if(item.report && /^[a-z0-9-]+$/.test(item.id)){
    const link=put(hero,'a','Open full report and flame graph ↗');link.href='./'+item.id+'/report.html';
  }
  if(item.trials.length){
    const b=box(null),top=put(b,'div','','split');
-   put(top,'h3','Trial comparison');
-   const select=put(top,'select','','trial');select.setAttribute('aria-label','Select a trial');
+   put(top,'h3',item.draftCount?(item.resultCount?'Trials and drafts':'Drafts'):'Trial comparison');
+   const select=put(top,'select','','trial');select.setAttribute('aria-label','Select a trial or draft');
    for(const t of item.trials){
      const o=put(select,'option',t.id+' · '+t.label+' · '+(t.id===item.winner?'winner':t.status));o.value=t.id;
    }
+   const total=item.resultCount+item.draftCount;
+   if(item.trials.length<total)put(b,'p','Showing '+item.trials.length+' of '+total.toLocaleString()+' saved entries. Older entries are omitted.','note');
    const detail=put(b,'div');
    select.value=item.winner||item.currentAttempt||item.trials[item.trials.length-1].id;
-   const update=()=>{select.title=select.selectedOptions[0].textContent;trialView(detail,item.trials.find(t=>t.id===select.value))};
+   const update=()=>{select.title=select.selectedOptions[0].textContent;trialView(detail,item.trials.find(t=>t.id===select.value),select.value===item.winner)};
    select.onchange=update;update();
  }
  if(item.hot.length){

@@ -93,6 +93,53 @@ pub(crate) fn mark_heavy_imports_skipping(
     }
 }
 
+/// Tells the top-level imports of a Python file that nothing needs while the module loads. A name in
+/// an annotation counts as needed: most versions of Python look it up when they define the function.
+/// An import that nothing in the file uses, or that `__all__` lists, is there for other files.
+pub(crate) fn mark_deferrable(
+    root: Node<'_>,
+    src: &str,
+    imports: &mut [Import],
+    symbols: &[Symbol],
+    public: &[String],
+) {
+    let named: Vec<(usize, Vec<String>)> = imports
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.top_level && !NEVER_LAZY.contains(&i.module.as_str()))
+        .filter(|(_, i)| !i.names.iter().any(|n| n == "*"))
+        .map(|(at, i)| (at, bound_names(i, false)))
+        .collect();
+    let wanted: HashSet<&str> = named.iter().flat_map(|(_, names)| names.iter().map(String::as_str)).collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let mut uses: HashMap<String, Vec<u32>> = HashMap::new();
+    collect_uses(root, src, &wanted, &mut uses);
+    let mut typed = HashSet::new();
+    collect_annotated(root, src, false, &mut typed);
+    // The insides of a function start after its first line, unless it is a one-liner: its decorators are
+    // above it and its default values were told apart already.
+    let inside = |line: u32| symbols.iter().any(|s| s.is_callable() && s.line <= line && line <= s.end_line);
+    for (at, names) in named {
+        let used: Vec<u32> = names.iter().filter_map(|n| uses.get(n)).flatten().copied().collect();
+        imports[at].deferrable = !used.is_empty()
+            && used.iter().all(|&l| inside(l))
+            && !names.iter().any(|n| typed.contains(n.as_str()) || public.contains(n));
+    }
+}
+
+fn collect_annotated<'s>(n: Node<'_>, src: &'s str, typed: bool, out: &mut HashSet<&'s str>) {
+    let typed = typed || n.kind() == "type";
+    if typed && n.kind() == "identifier" {
+        out.insert(txt(n, src));
+    }
+    let mut c = n.walk();
+    for ch in n.named_children(&mut c) {
+        collect_annotated(ch, src, typed, out);
+    }
+}
+
 /// Where each wanted name is used: the line of the use, or 0 when the use runs when the module loads
 /// (a default value of a parameter). Type annotations are not uses: they never run.
 fn collect_uses(n: Node<'_>, src: &str, wanted: &HashSet<&str>, out: &mut HashMap<String, Vec<u32>>) {

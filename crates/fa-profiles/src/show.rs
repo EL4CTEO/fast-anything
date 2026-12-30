@@ -92,7 +92,7 @@ pub fn scan(s: &ScanOut) {
     }
     app_output(s);
     match s.hotspots.iter().find(|h| h.worth_it()) {
-        Some(h) => next(&format!("fast-anything port {}", h.id)),
+        Some(h) => next(&format!("fast port {}", h.id)),
         None => {
             let top = s.hotspots.iter().filter(|h| !h.in_callees()).map(|h| h.share).fold(0.0_f64, f64::max);
             ui::line(
@@ -114,7 +114,7 @@ pub fn explain(e: &crate::pipeline::Explain) {
         ui::line(format!("  {}", yellow(format!("! {n}"))));
     }
     if e.problem.is_none() {
-        next(&format!("fast-anything scan -- {}", e.command.join(" ")));
+        next(&format!("fast scan -- {}", e.command.join(" ")));
     }
 }
 
@@ -176,7 +176,7 @@ pub fn android_scan(s: &crate::device::ScanOut) {
         )
     ));
     ui::ok(format!("saved {} (raw: {})", s.report.display(), s.raw.display()));
-    next("fast-anything report");
+    next("fast report");
 }
 
 /// What the profiler did to the run's time (#142): measured with --calibrate, or a pointer to it.
@@ -215,7 +215,7 @@ pub fn port(p: &PortOut, show_next: bool) {
             bold("TASK.md"),
             bold(format!("src/{file}"))
         ));
-        next(&format!("fast-anything verify {}", p.id));
+        next(&format!("fast verify {}", p.id));
     }
 }
 
@@ -311,10 +311,10 @@ pub fn bench(b: &BenchResult) {
     ));
     match b.verdict {
         Some(Verdict::Noise) => ui::warn(format!(
-            "that's within run-to-run noise: the original alone varies by up to ±{noise:.1}% between runs. More rounds may settle it:  fast-anything bench --runs 15"
+            "that's within run-to-run noise: the original alone varies by up to ±{noise:.1}% between runs. More rounds may settle it:  fast bench --runs 15"
         )),
         Some(Verdict::Slower) => ui::warn(format!(
-            "the app is slower with the Rust ports, beyond its own run-to-run noise (±{noise:.1}%). See which port costs more than it saves:  fast-anything status"
+            "the app is slower with the Rust ports, beyond its own run-to-run noise (±{noise:.1}%). See which port costs more than it saves:  fast status"
         )),
         Some(Verdict::Faster) | None => {}
     }
@@ -331,7 +331,7 @@ pub fn report(r: &ReportOut) {
     ui::ok(format!("report: {}", r.markdown.display()));
     match &r.svg {
         Some(svg) => ui::ok(format!("share card: {}", svg.display())),
-        None => ui::line(format!("  {}", dim("no share card: it needs a saved bench (fast-anything bench)"))),
+        None => ui::line(format!("  {}", dim("no share card: it needs a saved bench (fast bench)"))),
     }
     if !r.android.is_empty() {
         ui::ok(format!(
@@ -356,14 +356,14 @@ pub fn import(out: &ImportOut) {
         ui::line(format!("  {}", dim(format!("symbolization not attempted: {why}"))));
     }
     ui::ok(format!("saved {} (raw input: {})", out.report.display(), out.raw.display()));
-    next("fast-anything report");
+    next("fast report");
 }
 
 pub fn status(ctx: &Ctx) {
     let s = &ctx.state;
     if s.command.is_empty() {
         ui::line("  No scan yet.");
-        next("fast-anything scan -- python your_app.py");
+        next("fast scan -- python your_app.py");
         return;
     }
     let alone = match s.unprofiled {
@@ -374,7 +374,7 @@ pub fn status(ctx: &Ctx) {
     if s.ports.is_empty() {
         ui::line("  Nothing ported yet.");
         if let Some(h) = s.hotspots.iter().find(|h| h.worth_it()) {
-            next(&format!("fast-anything port {}", h.id));
+            next(&format!("fast port {}", h.id));
         }
         return;
     }

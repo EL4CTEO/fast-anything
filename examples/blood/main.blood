@@ -1,0 +1,31 @@
+namespace tags
+
+/// The ids without repeats, in the order they first appear.
+pub fn unique(values: Vec<u64>) -> Vec<u64> {
+    let output: Vec<u64> = []
+    for value in values {
+        let found = false
+        for known in output {
+            if known == value {
+                found = true
+                break
+            }
+        }
+        if !found { output.push(value) }
+    }
+    output
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ids: Vec<u64> = []
+    for i: u64 in 0..8000 { ids.push(i * 193 % 4100) }
+    let total: u64 = 0
+    for _ in 0..50 { total += unique(ids).len() }
+    std.sys.Stdio.write_out("$total\n")?
+}
+
+test "repeats are dropped and order is kept" {
+    let ids = unique([3, 1, 3, 2, 1])
+    assert ids.len() == 3
+    assert ids[0] == 3 && ids[1] == 1 && ids[2] == 2
+}

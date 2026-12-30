@@ -2,13 +2,13 @@
 
 ## Pick the right command
 
-Start in the repository root. Run `fast-anything inspect` to read package names, workspaces, build scripts, test scripts and existing `fast.toml` workloads. This command never installs dependencies or runs a project script. Install the project's usual dependencies before measuring.
+Start in the repository root. Run `fast inspect` to read package names, workspaces, build scripts, test scripts and existing `fast.toml` workloads. This command never installs dependencies or runs a project script. Install the project's usual dependencies before measuring.
 
 ```sh
-fast-anything scan --script bench --workspace @store/report
-fast-anything scan --script bench --workspace apps/report
-fast-anything scan -- node --import tsx src/report.ts
-fast-anything scan -- node dist/report.js
+fast scan --script bench --workspace @store/report
+fast scan --script bench --workspace apps/report
+fast scan -- node --import tsx src/report.ts
+fast scan -- node dist/report.js
 ```
 
 These are four alternative invocations. The workspace options accept a manifest name or a relative directory. `inspect` recognizes npm, pnpm, Yarn and Bun layouts. npm and pnpm were exercised with live workspaces on Windows. The runtime inside a package script determines what can be recorded. Check `scan.level` and the profiling notes on each run. Some runtimes only support whole-command comparisons.
@@ -31,7 +31,7 @@ The example uses a linked local catalog package, a path alias, a TypeScript load
 
 ## Builds and checks
 
-Use `fast-anything init --script bench --workspace apps/report` to save a detected command and checks. Review the generated `fast.toml`. An existing file is preserved. The chosen package takes priority over root scripts. When there is no configuration, Fast Anything can infer a build for generated output, a type check and a test command. Check the planned commands in the menu or use `--no-infer` to disable inferred commands and Node loaders. A configured build runs outside the benchmark.
+Use `fast init --script bench --workspace apps/report` to save a detected command and checks. Review the generated `fast.toml`. An existing file is preserved. The chosen package takes priority over root scripts. When there is no configuration, Fast Anything can infer a build for generated output, a type check and a test command. Check the planned commands in the menu or use `--no-infer` to disable inferred commands and Node loaders. A configured build runs outside the benchmark.
 
 ```toml
 [[workload]]
@@ -52,7 +52,7 @@ Use local TypeScript source maps when possible. The profiler measures the execut
 
 ## Choose a change
 
-`--native` keeps the language. `--port` ranks other languages. `--auto` can consider both. For supported JS and TS functions the built-in editor looks for repeated membership checks, read-only first-match or grouped joins and repeated construction of formatters or stateless regular expressions. It conserves first-match order and handles cases like signed zero, duplicate keys and `NaN`. Dynamic code, unusual prototypes, proxies and hidden input mutation still require review. Consult `fast-anything plan --details` for the actual options.
+`--native` keeps the language. `--port` ranks other languages. `--auto` can consider both. For supported JS and TS functions the built-in editor looks for repeated membership checks, read-only first-match or grouped joins and repeated construction of formatters or stateless regular expressions. It conserves first-match order and handles cases like signed zero, duplicate keys and `NaN`. Dynamic code, unusual prototypes, proxies and hidden input mutation still require review. Consult `fast plan --details` for the actual options.
 
 Run a two-file example with no dependencies after building the CLI.
 
@@ -75,9 +75,9 @@ When a TypeScript loader emits several functions on the same line, the Node prob
 `--bundle` tests up to three functions with built-in changes. To edit an explicit set, run the following from the project root using an installed CLI.
 
 ```sh
-fast-anything scan
-fast-anything prepare --native --focus format.ts::formatTotals --also filter.ts::allowedAccounts
-fast-anything verify --attempt a1
+fast scan
+fast prepare --native --focus format.ts::formatTotals --also filter.ts::allowedAccounts
+fast verify --attempt a1
 ```
 
 Edit the returned trial copy before verification. Replace `a1` with the actual attempt ID. Repeat `--also` up to seven times. Every selected function must be measured and changed. A combined trial has one end-to-end speed result and separate checks for each function. Cross-language ports and whole-workload mode use a single focus.

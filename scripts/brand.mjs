@@ -48,18 +48,11 @@ const art = {
   small: sixel(raster('wordmark-gap', 260)),
   mark: sixel(raster('mark', 58)),
 };
-const fallback = raster('mark', 16);
-const cells = Array.from(fallback.bytes, (n) => '0123456789ABCDEFG'[n])
-  .join('')
-  .match(/.{16}/g);
 const source = [
   '// Generated from docs/assets by npm run brand. Do not edit by hand.',
   'export const graphics = {',
   ...Object.entries(art).map(([k, v]) => `  ${k}: { size: '${v.size}', data: '${v.data}' },`),
   '} as const;',
-  'export const mark = [',
-  ...cells.map((row) => `  '${row}',`),
-  '] as const;',
   '',
 ].join('\n');
 writeFileSync(new URL('../src/brand.generated.ts', import.meta.url), source);

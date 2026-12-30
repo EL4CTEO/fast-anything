@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-    JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject,
+    JobObjectBasicAndIoAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, INFINITE, ResumeThread, WaitForSingleObject};
@@ -96,6 +96,37 @@ impl Tree {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    pub fn process_ids(&self) -> Vec<u32> {
+        #[repr(C)]
+        struct Ids {
+            assigned: u32,
+            listed: u32,
+            ids: [usize; 128],
+        }
+        let mut ids = Ids { assigned: 0, listed: 0, ids: [0; 128] };
+        // SAFETY: this layout extends the trailing ProcessIdList array and the buffer is writable.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job.0,
+                JobObjectBasicProcessIdList,
+                (&raw mut ids).cast(),
+                size_of_u32::<Ids>(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Vec::new();
+        }
+        ids.ids.iter().take(ids.listed as usize).filter_map(|&id| u32::try_from(id).ok()).collect()
+    }
+
+    pub fn contains_process(&self, process: std::os::windows::io::BorrowedHandle<'_>) -> bool {
+        let mut belongs = 0;
+        // SAFETY: both handles are borrowed and the result is writable.
+        let ok = unsafe { IsProcessInJob(process.as_raw_handle(), self.job.0, &raw mut belongs) };
+        ok != 0 && belongs != 0
     }
 
     /// Waits up to `limit` (forever for `None`) for the program to exit.
@@ -179,6 +210,22 @@ impl Tree {
             usage.peak_rss_bytes = Some(limits.PeakJobMemoryUsed as u64).filter(|&peak| peak > 0);
         }
         usage
+    }
+
+    /// Whether anything the program started is still running. `None` when Windows cannot say.
+    pub fn busy(&self) -> Option<bool> {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the buffer and its size match JobObjectBasicAccountingInformation.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job.0,
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut accounting).cast(),
+                size_of_u32::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(accounting.ActiveProcesses > 0)
     }
 
     /// Terminates every process in the job. Windows has no gentle signal for a console program,

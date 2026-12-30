@@ -69,8 +69,14 @@ const DEFAULT_TAIL: usize = 1 << 20;
 /// descendant is assumed to hold them open and the tree is killed.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 
+/// The same wait when no process of the tree is left.
+const PIPE_GRACE_ALONE: Duration = Duration::from_secs(20);
+
 /// How long to wait for the pipes once the tree has been killed, before giving up on them.
 const PIPE_GRACE_AFTER_KILL: Duration = Duration::from_secs(1);
+
+/// How long what a program started may outlive it before it counts as work left running.
+const LEFTOVER_GRACE: Duration = Duration::from_millis(150);
 
 /// How long a program gets to stop on its own (Unix: after SIGTERM) before it is killed for good.
 const KILL_GRACE: Duration = Duration::from_secs(1);
@@ -459,6 +465,10 @@ pub struct Completed {
     /// Process count including the program itself. Windows counts all processes assigned to
     /// the job. Linux reports a lower bound when a child was seen. None means unknown.
     pub processes: Option<u32>,
+    /// How long the program's output or something it had started went on after it ended, which
+    /// `sample.wall_s` does not include. A few milliseconds are normal. `None` when that work was
+    /// still going when it was stopped. On Unix a process in a session of its own is not seen.
+    pub outlived: Option<Duration>,
 }
 
 impl Completed {
@@ -518,6 +528,16 @@ impl Running {
     /// The process id of the program (the root of the tree).
     pub fn pid(&self) -> u32 {
         self.tree.pid()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn process_ids(&self) -> Vec<u32> {
+        self.tree.process_ids()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn contains_process(&self, process: std::os::windows::io::BorrowedHandle<'_>) -> bool {
+        self.tree.contains_process(process)
     }
 
     /// The program's standard input, when it was asked for with [`Command::pipe_stdin`].
@@ -610,7 +630,13 @@ impl Running {
         // open, take the tree down and keep what has arrived.
         let readers = [self.out.as_ref(), self.err.as_ref()];
         let until = Instant::now() + PIPE_GRACE;
-        let drained = readers.iter().flatten().all(|reader| reader.wait_until(until));
+        let mut drained = readers.iter().flatten().all(|reader| reader.wait_until(until));
+        // Nothing of the program runs any more, so nobody holds the pipes: on a busy machine what it
+        // wrote is only late.
+        if !drained && self.tree.busy() == Some(false) {
+            let until = Instant::now() + PIPE_GRACE_ALONE;
+            drained = readers.iter().flatten().all(|reader| reader.wait_until(until));
+        }
         if !drained {
             if let Some(guard) = &self.output_guard {
                 guard.fail(OutputIssue::Unclosed);
@@ -621,6 +647,14 @@ impl Running {
                 reader.wait_until(until);
             }
         }
+        // A console host or a helper that is closing down ends by itself within this grace.
+        let until = Instant::now() + LEFTOVER_GRACE;
+        let mut busy = self.tree.busy() == Some(true);
+        while busy && Instant::now() < until {
+            thread::sleep(Duration::from_millis(2));
+            busy = self.tree.busy() == Some(true);
+        }
+        let outlived = (drained && !busy).then(|| exit.at.elapsed());
         self.tree.kill(None);
         // Descendants may keep working after the leader exits. Read the job's cumulative
         // counters after draining the pipes, while we still hold the job handle.
@@ -649,6 +683,7 @@ impl Running {
             peak_resident_bytes: usage.peak_resident_bytes,
             io: usage.io,
             processes: usage.processes,
+            outlived,
         }
     }
 

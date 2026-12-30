@@ -1,0 +1,5 @@
+Package {
+    name: "tags"
+    version: "0.1.0"
+    entry: "tags.main"
+}

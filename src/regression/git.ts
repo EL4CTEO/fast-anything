@@ -1,9 +1,11 @@
+import { toolPath } from '../tool-path.js';
 import { privateComponent } from '../private-files.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { clean } from '../system.js';
+import { sealCopy } from '../workspace.js';
 import { dependencyFolders, mountDependencies } from '../ts/dependencies.js';
 
 const sha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -49,7 +51,7 @@ async function local(
   ].flatMap((c) => ['-c', c]);
   return new Promise<string>((resolve, reject) => {
     const child = execFile(
-      'git',
+      toolPath('git'),
       [...settings, ...args],
       {
         cwd,
@@ -62,6 +64,10 @@ async function local(
       },
       (error, stdout, stderr) => {
         if (signal?.aborted) return reject(new Error('Operation cancelled.'));
+        if (error && /not a git repository/i.test(stderr.toString()))
+          return reject(
+            new Error('This folder is not inside a Git repository. Comparing commits needs one: ' + cwd),
+          );
         if (error)
           return reject(
             new Error(
@@ -89,7 +95,19 @@ export function validateRevision(name: string) {
 export async function resolveCommit(root: string, name: string, signal?: AbortSignal) {
   validateRevision(name);
   const commit = (
-    await local(root, ['rev-parse', '--verify', '--end-of-options', name + '^{commit}'], signal)
+    await local(root, ['rev-parse', '--verify', '--end-of-options', name + '^{commit}'], signal).catch(
+      (error: Error) => {
+        if (!/^Git rev-parse failed/.test(error.message)) throw error;
+        throw new Error(
+          'Git does not know the revision ' +
+            name +
+            '. ' +
+            (name === 'HEAD'
+              ? 'Commit the version you want to compare with first.'
+              : 'Use a local branch, tag or commit.'),
+        );
+      },
+    )
   ).trim();
   if (!sha.test(commit)) throw new Error('Invalid Git commit.');
   return commit;
@@ -243,7 +261,8 @@ export async function checkout(
   await local(dest, ['update-index', '-z', '--index-info'], signal, records.join('\0') + '\0', sources);
   await local(dest, ['commit', '--no-verify', '-qm', 'Snapshot'], signal, undefined, sources);
   await local(dest, ['repack', '-aq'], signal, undefined, sources);
-  await local(dest, ['checkout-index', '-a', '-u'], signal);
+  await local(dest, ['-c', 'checkout.workers=8', 'checkout-index', '-a', '-u'], signal);
+  sealCopy(dest);
   return { files, mirrored };
 }
 

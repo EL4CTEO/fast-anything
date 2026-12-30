@@ -3,6 +3,7 @@
 //! (the user's own data) is never walked into. A pattern may not leave the tree.
 
 use fa_sys::fs::glob_match;
+use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -123,21 +124,49 @@ fn walk_pattern(tree: &Path, base: &str, pattern: &str, skip: &[String], found: 
 /// Calls `each` with the relative path of every file below `dir` (itself at `rel`), not following
 /// links to folders and not entering `.git`, `.fast` (at the top) or the `skip` folders.
 pub(crate) fn walk(dir: &Path, rel: &str, skip: &[String], each: &mut dyn FnMut(&str)) {
+    let mut folders = Vec::new();
+    level(dir, rel, skip, each, &mut folders);
+    for (path, child) in folders {
+        walk(&path, &child, skip, each);
+    }
+}
+
+/// The files [`walk`] finds that `keep` accepts, in no order, with several folders read at once.
+pub(crate) fn walk_wide(dir: &Path, rel: &str, skip: &[String], keep: &(dyn Fn(&str) -> bool + Sync)) -> Vec<String> {
+    let (mut files, mut folders) = (Vec::new(), Vec::new());
+    let mut each = |file: &str| {
+        if keep(file) {
+            files.push(file.to_string());
+        }
+    };
+    level(dir, rel, skip, &mut each, &mut folders);
+    files.par_extend(folders.into_par_iter().flat_map_iter(|(path, child)| walk_wide(&path, &child, skip, keep)));
+    files
+}
+
+/// One folder of a walk: its files go to `each`, the folders to go into to `folders`.
+fn level(
+    dir: &Path,
+    rel: &str,
+    skip: &[String],
+    each: &mut dyn FnMut(&str),
+    folders: &mut Vec<(std::path::PathBuf, String)>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         let Ok(kind) = entry.file_type() else { continue };
-        let path = entry.path();
         if kind.is_symlink() {
             // A link to a file is a file; a link to a folder is not followed.
+            let path = entry.path();
             if !path.is_dir() && path.is_file() {
                 each(&child);
             }
         } else if kind.is_dir() {
             let skipped = name == ".git" || (child == ".fast") || skip.iter().any(|s| s == &child);
             if !skipped {
-                walk(&path, &child, skip, each);
+                folders.push((entry.path(), child));
             }
         } else if kind.is_file() {
             each(&child);
@@ -190,6 +219,23 @@ mod tests {
         assert_eq!(names(&found(&["out/"], &mut problems)).len(), 3);
         assert_eq!(names(&found(&["**/config"], &mut problems)), Vec::<&str>::new(), ".git is never walked");
         assert!(problems.is_empty());
+    }
+
+    #[test]
+    fn the_wide_walk_finds_the_files_of_the_plain_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a", "b/c", "b/d/e", "b/.git/x", ".git/y", ".fast/z", "b/.fast/k", "skip/me", "b/skip/n"] {
+            write(dir.path(), f);
+        }
+        let skip = ["skip".to_string()];
+        let mut plain = Vec::new();
+        walk(dir.path(), "", &skip, &mut |f| plain.push(f.to_string()));
+        let mut wide = walk_wide(dir.path(), "", &skip, &|_| true);
+        plain.sort();
+        wide.sort();
+        assert_eq!(wide, plain);
+        assert_eq!(wide, ["a", "b/.fast/k", "b/c", "b/d/e", "b/skip/n"]);
+        assert_eq!(walk_wide(dir.path(), "", &skip, &|f| f == "a"), ["a"]);
     }
 
     #[test]

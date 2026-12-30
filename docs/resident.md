@@ -1,9 +1,9 @@
 # Watch a service's current memory use
 
-Run the [example service](../examples/v4-service) from the repository root with Fast Anything V4.
+Run the [example service](../examples/v4-service) from the repository root with Fast Anything.
 
 ```sh
-fast-anything leaks --cwd examples/v4-service --scenario fast-service.json --resident
+fast leaks --cwd examples/v4-service --scenario fast-service.json --resident
 ```
 
 Fast Anything samples one service process between batches of requests. Node and Python services normally use their runtime probes. Add `--resident` to select process counters instead. Other service runtimes use process counters automatically. This option applies only to service scenarios.

@@ -1,119 +1,181 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { probeTool, tools } from '../dist/system.js';
-import { git } from '../dist/workspace.js';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import test from 'node:test';
+import { plan } from '../dist/planner.js';
+import { commandPrompt } from '../dist/tool-path.js';
 import { executableLookup } from '../dist/toolchains.js';
+import { git } from '../dist/workspace.js';
 
-const temp = mkdtempSync(join(tmpdir(), 'FA v3 system-'));
-test.after(() => rmSync(temp, { recursive: true, force: true, maxRetries: 4 }));
-const dir = (name) => (mkdirSync(join(temp, name), { recursive: true }), join(temp, name));
-const win = (name, env, spawn) => probeTool(name, { platform: 'win32', env, spawn });
-
-test('port plans check built-in compilers and only look up project-defined tools', () => {
-  const folder = dir('port-tools');
-  const prev = process.env.PATH;
-  const windows = process.platform === 'win32';
-  for (const name of ['javac', 'custom-compiler']) {
-    const file = join(folder, name + (windows ? '.cmd' : ''));
-    writeFileSync(file, windows ? '@exit /b 1\r\n' : '#!/bin/sh\nexit 1\n');
-    chmodSync(file, 0o755);
-  }
-  try {
-    process.env.PATH = folder;
-    assert.equal(executableLookup()('javac'), true);
-    const checked = executableLookup(undefined, true);
-    assert.equal(checked('javac'), false);
-    assert.equal(checked('custom-compiler'), true);
-    process.env.PATH = '.';
-    assert.equal(executableLookup()('javac'), false);
-  } finally {
-    if (prev === undefined) delete process.env.PATH;
-    else process.env.PATH = prev;
-  }
-});
-
-test('Windows probeTool runs .cmd/.bat shims via cmd.exe and respects PATH/PATHEXT order', () => {
-  const [shims, later] = [dir('shims (x86) & FA v3 è'), dir('later')];
-  const [juliaCmd, luaBat, goCmd] = ['julia.cmd', 'lua.bat', 'go.cmd'].map((f) => join(shims, f));
-  const rubyExe = join(later, 'ruby.exe');
-  for (const f of [juliaCmd, luaBat, goCmd, join(later, 'julia.exe'), rubyExe, join(later, 'ruby.cmd')])
-    writeFileSync(f, '@echo ok\r\n');
+const windows = process.platform === 'win32';
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'fa compiler '));
+  const bin = join(root, 'tools & helpers');
+  mkdirSync(bin);
+  mkdirSync(join(root, 'relative'));
+  const cwd = process.cwd();
+  const { PATH, PATHEXT } = process.env;
+  const spawn = childProcess.spawnSync;
+  const execute = childProcess.execFileSync;
   const calls = [];
-  const spawn = (c, a, o) => {
-    calls.push([c, a, o.windowsVerbatimArguments, o.shell]);
-    if (a.at(-1)?.includes(luaBat)) return { status: 0, stdout: '\r\n', stderr: 'Lua 5.4.7\r\n' };
-    return c === 'nvcc'
-      ? { status: null, error: new Error('ENOENT') }
-      : { status: 0, stdout: 'ok 1.0\r\n' };
+  const failures = new Set();
+  // Only inspect launch requests. All the files below are empty fixtures.
+  childProcess.spawnSync = (file, args, options) => {
+    calls.push({ file, args, options });
+    return { status: failures.has(file) ? 1 : 0 };
   };
-  const cmd = 'C:\\Windows\\cmd.exe';
-  const env = { Path: `"${shims}";;${later}`, PATHEXT: '.COM;.EXE;.BAT;.CMD', ComSpec: cmd };
-  // a tool that is not on PATH is never started by name: Windows would look in the project first
-  const got = ['julia', 'lua', 'go', 'ruby', 'nvcc'].map((t) => win(t, env, spawn));
-  assert.deepEqual(got, ['ok 1.0', 'Lua 5.4.7', 'ok 1.0', 'ok 1.0', null]);
-  const cArgs = (p, f) => ['/d', '/v:off', '/s', '/c', `""${p}" ${f}"`];
-  assert.deepEqual(calls, [
-    [cmd, cArgs(juliaCmd, '--version'), true, undefined],
-    [cmd, cArgs(luaBat, '-v'), true, undefined],
-    [cmd, cArgs(goCmd, 'version'), true, undefined],
-    [rubyExe, ['--version'], undefined, undefined],
-  ]);
-});
-
-test('probeTool blocks unsafe input, handles errors/ComSpec fallback, and avoids cmd.exe on POSIX', () => {
-  const hits = [];
-  const track = (c, _a, o) => (hits.push(c + ':' + String(o.shell)), { status: 0, stdout: 'ok\n' });
-  const bad = 'julia & calc,julia|whoami,../julia,a;b,foo%TEMP%,-v,a..b,julia.,'.split(',');
-  assert.ok(bad.every((b) => win(b, { PATH: temp }, track) === null));
-  const pct = dir('bad%TEMP%dir');
-  writeFileSync(join(pct, 'julia.cmd'), '@echo no\r\n');
-  assert.equal(win('julia', { PATH: pct }, track), null);
-  assert.equal(hits.length, 0);
-  const ok = dir('ok-shim');
-  writeFileSync(join(ok, 'julia.cmd'), '@echo julia 1.11.0\r\n');
-  assert.equal(win('julia', { PATH: ok, ComSpec: 'C:\\powershell.exe' }, track), 'ok');
-  const failWith = (res) => win('julia', { PATH: ok }, () => res);
-  assert.equal(failWith({ status: 1 }), null);
-  assert.equal(failWith({ status: null, error: new Error('ETIMEDOUT') }), null);
-  assert.equal(probeTool('julia', { platform: 'darwin', env: { PATH: ok }, spawn: track }), 'ok');
-  assert.deepEqual(hits, ['cmd.exe:undefined', 'julia:undefined']);
-});
-
-test('tools(true) detects a real tool placed on PATH on the current platform', () => {
-  const [binDir, prev, isWin] = [dir('real-path (x86)'), process.env.PATH, process.platform === 'win32'];
-  try {
-    if (isWin) {
-      writeFileSync(join(binDir, 'julia.cmd'), '@echo julia version 1.11.0\r\n');
-      writeFileSync(join(binDir, 'lua.bat'), '@echo Lua 5.4.7\r\n');
-    } else {
-      writeFileSync(join(binDir, 'julia'), '#!/bin/sh\necho "julia version 1.11.0"\n');
-      chmodSync(join(binDir, 'julia'), 0o755);
+  childProcess.execFileSync = (file, args, options) => {
+    calls.push({ file, args, options });
+    return 'fixture';
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    childProcess.spawnSync = spawn;
+    childProcess.execFileSync = execute;
+    syncBuiltinESMExports();
+    process.chdir(cwd);
+    for (const [k, v] of Object.entries({ PATH, PATHEXT })) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
     }
-    process.env.PATH = `${binDir}${isWin ? ';' : ':'}${prev ?? ''}`;
-    const found = tools(true);
-    assert.equal(found.julia, 'julia version 1.11.0');
-    if (isWin) assert.equal(found.lua, 'Lua 5.4.7');
-  } finally {
-    if (prev === undefined) delete process.env.PATH;
-    else process.env.PATH = prev;
-  }
-});
+    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+  });
+  process.chdir(root);
+  process.env.PATH = ['.', 'relative', '"' + bin + '"'].join(delimiter);
+  const place = (name, dir = bin, ext = windows ? '.exe' : '') => {
+    const file = join(dir, name + ext);
+    writeFileSync(file, '', { mode: 0o755 });
+    return file;
+  };
+  return { root, bin, calls, failures, place };
+}
 
 test(
-  'a git.exe inside the project is never the git that runs',
-  { skip: process.platform !== 'win32' },
-  () => {
-    const project = dir('planted');
-    copyFileSync(process.execPath, join(project, 'git.exe'));
-    const before = process.env.NoDefaultCurrentDirectoryInExePath;
-    delete process.env.NoDefaultCurrentDirectoryInExePath;
-    try {
-      assert.match(git(project, ['--version']), /^git version/);
-    } finally {
-      if (before !== undefined) process.env.NoDefaultCurrentDirectoryInExePath = before;
-    }
+  'Windows Git operations resolve outside the project, even without a PATH match',
+  { skip: !windows },
+  (t) => {
+    const { root, place, calls } = fixture(t);
+    place('git', root);
+    const installed = place('git');
+    git(root, ['--version']);
+    assert.equal(calls[0].file, installed);
+    process.env.PATH = '.';
+    git(root, ['--version']);
+    assert.ok(isAbsolute(calls[1].file));
+    assert.notEqual(dirname(calls[1].file), root);
+    assert.notEqual(calls[1].file, installed);
   },
 );
+
+test('lookups skip relative directories and cache successful and failed checks per plan', (t) => {
+  const { root, bin, calls, failures, place } = fixture(t);
+  place('rustc', root);
+  place('go', join(root, 'relative'));
+  place('compiler-from-project');
+  const javac = place('javac');
+  const zig = place('zig');
+  failures.add(javac);
+  assert.equal(executableLookup()('javac'), true);
+  assert.equal(executableLookup()('rustc'), false);
+  assert.equal(executableLookup({ javac: 'installed' }, true)('javac'), true);
+  const checked = executableLookup(undefined, true);
+  assert.equal(checked('compiler-from-project'), true);
+  assert.equal(checked('rustc'), false);
+  assert.equal(checked('go'), false);
+  assert.equal(calls.length, 0);
+  assert.equal(checked('javac'), false);
+  failures.clear();
+  assert.equal(checked('javac'), false);
+  assert.equal(checked('zig'), true);
+  assert.equal(checked('zig'), true);
+  assert.deepEqual(
+    calls.map(({ file, args }) => [file, args]),
+    [
+      [javac, ['--version']],
+      [zig, ['version']],
+    ],
+  );
+  for (const { options } of calls) {
+    assert.equal(options.cwd, dirname(process.execPath));
+    if (windows)
+      assert.deepEqual(
+        Object.keys(options.env).filter((k) => k.toUpperCase() === 'PATH'),
+        ['PATH'],
+      );
+    assert.equal(options.env.PATH, bin);
+    assert.ok(!options.shell && options.timeout > 0);
+  }
+  assert.equal(executableLookup(undefined, true)('javac'), true);
+  assert.equal(calls.length, 3);
+});
+
+test('explicit ports validate built-ins, use a working C++ fallback and never run custom tools', (t) => {
+  const { root, calls, failures, place } = fixture(t);
+  const clang = place('clang++');
+  const gcc = place('g++');
+  const go = place('go');
+  const kotlinc = place('kotlinc');
+  place('custom-compiler');
+  failures.add(clang);
+  const symbol = { file: 'lib.py', name: 'calc', line: 1 };
+  const scan = {
+    hot: [{ symbol, share: 0.7, self: 0.7, total: 0.7, calls: 3, known: true, pure: true }],
+    issues: [],
+    ports: true,
+  };
+  writeFileSync(join(root, symbol.file), 'def calc(n): return sum(range(n))');
+  writeFileSync(
+    join(root, 'fast-targets.json'),
+    JSON.stringify([
+      { language: 'custom', tool: 'custom-compiler', extension: 'src', reason: 'Custom target' },
+    ]),
+  );
+  const auto = plan(scan, root, { mode: 'auto' });
+  assert.ok(auto.choices.some((c) => c.tool === 'clang++' && c.available));
+  assert.equal(plan(scan, root, { target: 'custom' }).choices[0].available, true);
+  assert.equal(calls.length, 0);
+  const selected = plan(scan, root, { target: 'cpp' }).choices[0];
+  assert.equal(selected.tool, 'g++');
+  assert.equal(selected.available, true);
+  assert.deepEqual(
+    calls.map((entry) => entry.file),
+    [clang, gcc],
+  );
+  calls.length = 0;
+  plan(scan, root, { mode: 'port' });
+  assert.deepEqual(
+    calls.map(({ file, args }) => [file, args]),
+    [
+      [clang, ['--version']],
+      [gcc, ['--version']],
+      [go, ['version']],
+      [kotlinc, ['-version']],
+    ],
+  );
+});
+
+test('Windows compiler shims use PATHEXT, absolute paths and fixed arguments', { skip: !windows }, (t) => {
+  const { root, bin, calls, place } = fixture(t);
+  const script = place('javac', bin, '.cmd');
+  const executable = place('javac');
+  process.env.PATHEXT = '.CMD;.EXE';
+  assert.equal(executableLookup(undefined, true)('javac'), true);
+  assert.equal(calls.length, 1);
+  const [{ file, args, options }] = calls;
+  assert.equal(file, commandPrompt());
+  assert.deepEqual(args, ['/d', '/v:off', '/s', '/c', '""' + script + '" --version"']);
+  assert.equal(options.windowsVerbatimArguments, true);
+  assert.equal(options.env.NoDefaultCurrentDirectoryInExePath, '1');
+  process.env.PATHEXT = '.EXE;.CMD';
+  assert.equal(executableLookup(undefined, true)('javac'), true);
+  assert.equal(calls[1].file, executable);
+  const literal = join(root, 'literal%name');
+  mkdirSync(literal);
+  place('javac', literal, '.bat');
+  process.env.PATH = literal;
+  assert.equal(executableLookup(undefined, true)('javac'), false);
+  assert.equal(calls.length, 2);
+});

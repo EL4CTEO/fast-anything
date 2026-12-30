@@ -12,6 +12,8 @@ export const coral = paint(light ? '38;2;184;65;13' : '38;2;255;106;43'),
   ivory = paint(light ? '38;2;18;18;18' : '38;2;243;240;231'),
   mint = paint(light ? '38;2;5;112;88' : '38;2;83;217;174'),
   muted = paint(light ? '38;2;79;87;93' : '38;2;161;165;169'),
+  // Rules and the empty part of a bar: there to guide the eye, never to be read.
+  faint = paint(light ? '38;2;196;200;204' : '38;2;74;78;83'),
   bold = paint('1'),
   amber = paint(light ? '38;2;150;83;0' : '38;2;255;196;101');
 export const selected = paint(
@@ -71,6 +73,10 @@ export function wrap(text: string, size = width() - 4) {
         part += c;
       }
       if (!part) break;
+      // A path breaks after a separator when one sits in the second half of the line, so a file name
+      // is not cut in two.
+      const at = Math.max(part.lastIndexOf('\\'), part.lastIndexOf('/'));
+      if (at >= part.length / 2 && at < part.length - 1) part = part.slice(0, at + 1);
       lines.push(part);
       word = word.slice(part.length);
     }
@@ -86,7 +92,7 @@ export function bar(share: number, w = 16, color = coral) {
   const value = Math.min(1, Math.max(0, share));
   const filled = Math.min(w, Math.max(value > 0 ? 1 : 0, Math.round(value * w)));
   return ansi
-    ? color('━'.repeat(filled)) + muted('─'.repeat(w - filled))
+    ? color('━'.repeat(filled)) + faint('─'.repeat(w - filled))
     : '█'.repeat(filled) + '░'.repeat(w - filled);
 }
 
@@ -106,26 +112,32 @@ export function sampleBar(share: number, w: number) {
     const units = Math.round(Math.max(0, Math.min(1, share)) * w * 2);
     const mark =
       units === 0 && share > 0 ? '·' : '━'.repeat(Math.floor(units / 2)) + (units % 2 ? '╸' : '');
-    return coral(mark) + muted('─'.repeat(w - mark.length));
+    return coral(mark) + faint('─'.repeat(w - mark.length));
   }
   const n = Math.min(w * 8, Math.max(share > 0 ? 1 : 0, Math.round(share * w * 8)));
   const mark = '█'.repeat(Math.floor(n / 8)) + (n % 8 ? '▏▎▍▌▋▊▉'[(n % 8) - 1] : '');
   return mark + '░'.repeat(w - Math.ceil(n / 8));
 }
-export function logo(context?: string, large = false) {
+export function logo(context?: string, large = false, path?: string) {
   const w = width();
-  const mode = logoMode(process.env, ansi);
+  const mode = logoMode(process.env, ansi, path !== undefined);
   const label = context ?? 'Measure, optimize and verify';
   const versionLabel = 'v' + version;
+  const location = path ? '  ' + muted(clip(path, w - 4)) + '\n' : '';
   const caption = muted(versionLabel) + '   ' + ivory(clip(label, w - versionLabel.length - 7));
   if (mode === 'sixel' && w >= 41) {
     const variant = w >= 80 && large ? 'large' : w >= 58 ? 'normal' : 'small';
-    return '\n  ' + graphic(variant, light) + '\n  ' + caption + '\n';
+    return '\n  ' + graphic(variant, light) + '\n  ' + caption + '\n' + location;
   }
   const title = ivory('FAST ') + coral('ANYTHING');
-  if (mode !== 'plain' && w >= 59 && (process.stdout.rows ?? 30) >= 24) {
+  if (mode === 'blocks' && w >= 44 && (process.stdout.rows ?? 30) >= 20) {
     const lines = blockIcon(light);
-    const side = ['', title, muted(versionLabel), '', ivory(clip(label, w - 24))];
+    const space = w - 19;
+    const side = [
+      bold(ivory('FAST ')) + bold(coral('ANYTHING')) + '  ' + muted(versionLabel),
+      ivory(clip(label, space)),
+      path ? muted(clip(path, space)) : '',
+    ];
     return '\n' + lines.map((s, i) => '  ' + s + (side[i] ? '    ' + side[i] : '')).join('\n') + '\n';
   }
   return (
@@ -134,6 +146,7 @@ export function logo(context?: string, large = false) {
     (w >= 41 ? '   ' + muted(versionLabel) : '') +
     '\n  ' +
     muted(clip(label, w - 4)) +
-    '\n'
+    '\n' +
+    location
   );
 }

@@ -37,6 +37,7 @@ MAX_WRITES = 20000  # fa_core::protocol::MAX_WRITES: the most outside writes one
 perf = fast_pin.REAL.perf_counter
 _sleep = fast_pin.REAL.sleep
 _process_time = fast_pin.REAL.process_time
+_thread_time = getattr(time, "thread_time", None)
 _real_time = fast_pin.REAL.time
 _NO_KWARGS = {}
 _Lock = threading.Lock
@@ -64,11 +65,18 @@ FLUSH_EVERY = 1.0
 FLUSH_DEBOUNCE = 0.2
 STOP_EVERY = 0.1  # how often the stop file is looked for, in seconds
 
+_DEF = re.compile(rb"(?:async[ \t]+def|def|class)[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*[(\[:]")
 _FOLDED = frozenset(["<listcomp>", "<dictcomp>", "<setcomp>", "<genexpr>"])
 _MAX_CODES = 300000
 _MAX_STACKS_KEPT = 200000
 _DISTINCT_CAP = 10000
+# Distinct inputs beyond that, for all the functions of a census together: about 70 bytes each.
+_DISTINCT_SPARE = 400000
+# Calls after which a function that is given objects must have shown that some of them come back, and the
+# values read by then: small objects get more calls to show it.
+_FP_TRIALS = {200: 10_000, 1000: 10_000, 2000: 1}
 _MAX_IO_GROUPS = 5000
+_IO_DISTINCT_OVERFLOW = object()
 
 _IDLE = frozenset(
     [
@@ -130,6 +138,7 @@ class Classifier:
         self.cache = {}
         self._venv = {}
         self.dists = None
+        self.named = {}  # top-level package -> its distribution, for those found without ``dists``
 
     def info(self, filename):
         """(is project code, file as reported, top-level package name for library code or None)."""
@@ -193,10 +202,21 @@ class Classifier:
         """The installed distribution that provides the top-level package ``top`` (or ``top``)."""
         if top is None:
             return None
+        if top in self.named:
+            return self.named[top]
         if self.dists is None:
             try:
-                from importlib.metadata import packages_distributions
+                from importlib.metadata import distribution, packages_distributions
 
+                # Most packages carry the name of their distribution. That is one folder to read, not
+                # the file list of everything installed.
+                try:
+                    dist = distribution(top)
+                    listed = "\n" + (dist.read_text("RECORD") or "").replace("\\", "/")
+                    if "\n%s/" % top in listed or "\n%s.py," % top in listed:
+                        return self.named.setdefault(top, dist.metadata["Name"] or top)
+                except Exception:
+                    pass
                 self.dists = packages_distributions()
             except Exception:
                 self.dists = {}
@@ -219,6 +239,7 @@ class Funcs:
         # id(code) -> slot. Negative: code that is never reported. -1 is a comprehension (or too many codes),
         # -2 is the probe's own code, -3 is ``fast_hooks.passthrough``: a sample whose innermost frames are
         # the probe's own is the probe's time, unless one of them is ``passthrough`` (the program's time).
+        # -4 is bookkeeping, including any library calls the probe makes to attribute an import or I/O.
         self.by_code = {}
         # Slot 0 is the probe itself: the one pseudo function every sample of its own work goes to.
         self.refs = [Funcs.__init__.__code__]  # slot -> code object, kept alive so ids are not reused
@@ -226,7 +247,9 @@ class Funcs:
         self.items = [{"file": _PROBE_FILE, "line": 0, "name": _PROBE_NAME, "project": False, "package": None}]
         self.self_t = [0.0]
         self.total_t = [0.0]
+        self.at = {}  # (slot, instruction) -> seconds
         self.ast_maps = {}
+        self.texts = {}  # file -> its lines, as bytes
         self.ranges = {}
         self.new_lock = _Lock()  # held for a few instructions only
         self.resolve_lock = threading.RLock()  # held while files are read
@@ -249,6 +272,8 @@ class Funcs:
             fn = code.co_filename
             if _normcase(_dirname(fn)) in _OWN_DIRS:
                 own = -3 if code is _PASSTHROUGH_CODE else -2
+                if code is IoTable.hit.__code__ or code is ImportWatch._record.__code__:
+                    own = -4
                 self.by_code[id(code)] = own
                 self.skipped.append(code)  # the id must not be reused by another code object
                 return own
@@ -290,7 +315,7 @@ class Funcs:
                 line = code.co_firstlineno
                 qual = getattr(code, "co_qualname", None) or name
                 if project:
-                    entry = self.lookup(code.co_filename, line, name)
+                    entry = self.lookup(code.co_filename, line, name, getattr(code, "co_qualname", None))
                     if entry is not None:
                         line, qual = entry
                 item = {"file": file, "line": line, "name": qual, "project": project, "package": pkg}
@@ -303,10 +328,69 @@ class Funcs:
         for i in range(n):
             if self.items[i] is None:
                 self.resolve(i)
+        self.texts.clear()
         return n
 
-    def lookup(self, filename, first_line, name):
+    def lines(self):
+        """Seconds at each line of the project's functions: slot -> {line: seconds}."""
+        spent = {}
+        for (i, lasti), t in list(self.at.items()):
+            if self.items[i] and self.items[i]["project"]:
+                spent.setdefault(i, []).append((lasti, t))
+        found = {}
+        for i, places in spent.items():
+            # Nothing is imported for this: it would count as something the program loads.
+            co_lines = getattr(self.refs[i], "co_lines", None)
+            if co_lines is None:  # Python 3.9 and older
+                continue
+            rows = {}
+            places.sort()
+            at = 0
+            for _, end, line in co_lines():
+                while at < len(places) and places[at][0] < end:
+                    if line:
+                        rows[line] = rows.get(line, 0.0) + places[at][1]
+                    at += 1
+            if rows:
+                found[i] = rows
+        return found
+
+    def _def_line(self, filename, first_line, name):
+        """The line of ``def name`` or ``class name`` for the code that starts at ``first_line``, which is
+        that of the first decorator. None when the text does not say it plainly: then the file is parsed."""
+        text = self.texts.get(filename)
+        if text is None:
+            try:
+                with _orig_open(filename, "rb") as fh:
+                    text = fh.read().splitlines()
+            except Exception:
+                text = []
+            self.texts[filename] = text
+        if not 0 < first_line <= len(text) or not name.isascii():
+            return None
+        start = text[first_line - 1]
+        indent = start[: len(start) - len(start.lstrip())]
+        m = _DEF.match(start[len(indent) :])
+        if m is not None:
+            return first_line if m.group(1) == name.encode() else None
+        if start[len(indent) : len(indent) + 1] != b"@":
+            return None
+        for n in range(first_line, len(text)):
+            line = text[n]
+            if line[: len(indent)] == indent:
+                m = _DEF.match(line[len(indent) :])
+                if m is not None:
+                    return n + 1 if m.group(1) == name.encode() else None
+        return None
+
+    def lookup(self, filename, first_line, name, qual=None):
         """(def line, qualified name) of the def or class that starts at ``first_line`` and is called ``name``."""
+        if name[:1] == "<":  # a module, a lambda: nothing with a def line
+            return None
+        if qual is not None:
+            found = self._def_line(filename, first_line, name)
+            if found:
+                return found, qual
         for entry in self._ast_map(filename).get(first_line, ()):
             if entry[1].rsplit(".", 1)[-1] == name:
                 return entry
@@ -374,6 +458,19 @@ class Funcs:
 
 
 # --------------------------------------------------------------------------------------- imports
+
+
+def _import_path(filename):
+    """Keep a relative loader origin tied to the directory at import time, even after a chdir."""
+    if not isinstance(filename, str):
+        return None
+    # A custom loader may use a str subclass that is not even hashable. Keep plain cache keys.
+    filename = str.__str__(filename)
+    if not filename:
+        return None
+    if filename.startswith(("<", "frozen ")) or os.path.isabs(filename):
+        return filename
+    return os.path.abspath(filename)
 
 
 class ImportWatch:
@@ -471,34 +568,36 @@ class ImportWatch:
 
     def _record(self, module, self_s, total_s, stack):
         name = getattr(module, "__name__", None)
-        if not name or name in self.records:
+        if not isinstance(name, str) or not name or name in self.records:
+            return
+        # What the probe loads for itself is not something the program loads.
+        if self.probe.starting or self.probe.finalized or threading.get_ident() in self.probe.skip_threads:
             return
         spec = getattr(module, "__spec__", None)
         filename = getattr(spec, "origin", None) or getattr(module, "__file__", None)
-        project, file, pkg = self.probe.classifier.info(filename) if filename else (False, None, None)
-        importer = None
+        # realpath and virtual environment checks can be slower than loading the module. Doing them
+        # here puts them in the parent's import time and on the program's sampled stack. Keep just
+        # names and paths until the flusher or exit, never the frames or modules themselves.
+        candidates = {}
         for parent in reversed(stack):
             pm = sys.modules.get(parent[0])
             pf = getattr(getattr(pm, "__spec__", None), "origin", None) or getattr(pm, "__file__", None)
-            if pf and self.probe.classifier.info(pf)[0]:
-                importer = parent[0]
-                break
-        if importer is None:
-            f = _getframe(2)
-            while f is not None:
-                if self.probe.classifier.info(f.f_code.co_filename)[0]:
-                    importer = f.f_globals.get("__name__")
-                    break
-                f = f.f_back
-        self.records[name] = {
-            "module": name,
-            "file": file,
-            "project": project,
-            "package": pkg,
-            "self_s": max(self_s, 0.0),
-            "total_s": total_s,
-            "imported_by": importer,
-        }
+            if pf:
+                candidates.setdefault(_import_path(pf), parent[0])
+        site = None
+        f = _getframe(2)
+        while f is not None and f.f_code.co_filename.startswith("<frozen importlib"):
+            f = f.f_back
+        if f is not None and f.f_code.co_name == "<module>":
+            site = (_import_path(f.f_code.co_filename), f.f_lineno)
+        # If none of the importing modules are project code, fall back to the nearest project frame.
+        while f is not None:
+            path = f.f_code.co_filename
+            if not path.startswith("<") and path not in candidates:
+                mod = f.f_globals.get("__name__")
+                candidates.setdefault(_import_path(path), mod if isinstance(mod, str) else None)
+            f = f.f_back
+        self.records[name] = (_import_path(filename), max(self_s, 0.0), total_s, candidates, site)
 
     def _after(self, module):
         name = getattr(module, "__name__", None)
@@ -548,7 +647,7 @@ class IoTable:
         self.groups = {}
         self.lock = _Lock()
 
-    def hit(self, kind, key, dt, frame, token, sample_args):
+    def hit(self, kind, key, dt, frame, token, sample_args, child_pid=None):
         """Note one call that took ``dt`` seconds. ``frame`` is where to start looking for the project line
         that made it. ``token`` (hashable, or None) stands for the call's arguments: the number of different
         ones is counted. ``sample_args`` is ``(text, params or None)``: the first call of a group keeps it as
@@ -563,18 +662,29 @@ class IoTable:
             if g is None:
                 if len(self.groups) >= _MAX_IO_GROUPS:
                     return None
-                g = self.groups[gk] = [0, 0.0, _sample_text(sample_args), None]
+                g = self.groups[gk] = [0, 0.0, _sample_text(sample_args), None, None]
             g[0] += 1
             g[1] += dt
-            if token is not None:
+            if token is not None and g[3] is not _IO_DISTINCT_OVERFLOW:
                 seen = g[3]
                 if seen is None:
                     seen = g[3] = set()
+                try:
+                    value = hash(token)
+                except TypeError:
+                    value = hash(repr(token))
                 if len(seen) < _DISTINCT_CAP:
-                    try:
-                        seen.add(hash(token))
-                    except TypeError:
-                        seen.add(hash(repr(token)))
+                    seen.add(value)
+                elif value not in seen:
+                    # At capacity duplicates still count exactly. Release the full set
+                    # only when another distinct value makes that count incomplete.
+                    g[3] = _IO_DISTINCT_OVERFLOW
+            if child_pid is not None:
+                children = g[4]
+                if children is None:
+                    children = g[4] = set()
+                if len(children) < 32:
+                    children.add(child_pid)
         return g
 
     def add_time(self, group, dt):
@@ -584,7 +694,11 @@ class IoTable:
     def report(self):
         out = []
         with self.lock:
-            groups = list(self.groups.items())
+            # Snapshot count and cardinality together while the group is locked.
+            groups = [
+                (key, (count, total, sample, len(seen) if isinstance(seen, set) else None, sorted(children) if children else ()))
+                for key, (count, total, sample, seen, children) in self.groups.items()
+            ]
         for (kind, key, site), g in groups:
             out.append(
                 {
@@ -597,9 +711,11 @@ class IoTable:
                     "site_def_line": site[2] if site else None,
                     "site_line": site[3] if site else None,
                     "sample": g[2],
-                    "distinct": len(g[3]) if g[3] is not None else None,
+                    "distinct": g[3],
                 }
             )
+            if g[4]:
+                out[-1]["child_pids"] = g[4]
         out.sort(key=lambda x: -x["total_s"])
         return out
 
@@ -893,7 +1009,17 @@ def _patch_subprocess(module):
 
     def command_of(args):
         if isinstance(args, (list, tuple)):
-            return " ".join(str(os.fspath(x)) if isinstance(x, (str, bytes, os.PathLike)) else str(x) for x in args)[:300]
+            parts = []
+            left = 300
+            for value in args:
+                word = os.fsdecode(value) if isinstance(value, (str, bytes, os.PathLike)) else str(value)
+                if not parts and '"' not in word and any(ch.isspace() for ch in word):
+                    word = '"' + word[:left] + '"'
+                parts.append(word[:left])
+                left -= len(parts[-1]) + 1
+                if left <= 0:
+                    break
+            return " ".join(parts)
         return str(args)[:300]
 
     @functools.wraps(orig_init)
@@ -904,14 +1030,18 @@ def _patch_subprocess(module):
             return passthrough(orig_init, (self,) + a, k)
         tls.busy = True
         t0 = perf()
+        started = False
         try:
-            return passthrough(orig_init, (self,) + a, k)
+            result = passthrough(orig_init, (self,) + a, k)
+            started = True
+            return result
         finally:
             dt = perf() - t0
             tls.busy = False
             try:
-                cmd = command_of(a[0] if a else k.get("args", ""))
-                self._fa_grp = sink.hit("subprocess", cmd, dt, _getframe(1), cmd, (cmd, None))
+                if started:
+                    cmd = command_of(a[0] if a else k.get("args", ""))
+                    self._fa_grp = sink.hit("subprocess", cmd, dt, _getframe(1), cmd, (cmd, None), self.pid)
             except Exception:
                 pass
 
@@ -1086,6 +1216,7 @@ def _install_touch_hooks(watch):
         mode = a[1] if len(a) > 1 else k.get("mode", "r")
         return not isinstance(file, int) and isinstance(mode, str) and bool(writes.intersection(mode))
 
+    before = fast_outside.pathlib_ops()
     opener = _touching(builtins.open, "file-write", open_writes)
     builtins.open = opener
     io.open = opener
@@ -1095,6 +1226,7 @@ def _install_touch_hooks(watch):
         orig = getattr(os, name, None)
         if orig is not None and not getattr(orig, "_fa_touch", False):
             setattr(os, name, _touching(orig, "process" if name.startswith(("sys", "spawn", "start")) else "file-write"))
+    fast_outside.refresh_pathlib(before)
 
     def patch_subprocess(module):
         _touch_methods(module.Popen, ("__init__",), "process")
@@ -1244,16 +1376,8 @@ def _read_rss():
             return None
         import resource
 
-        def _peak_rss_bytes(who):
-            peak = resource.getrusage(who).ru_maxrss
-            return int(peak) if sys.platform == "darwin" else int(peak) * 1024
-
-        peaks = [_peak_rss_bytes(resource.RUSAGE_SELF)]
-        try:
-            peaks.append(_peak_rss_bytes(resource.RUSAGE_CHILDREN))
-        except Exception:
-            pass
-        return max(peaks)
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(peak) if sys.platform == "darwin" else int(peak) * 1024
     except Exception:
         return None
 
@@ -1282,6 +1406,41 @@ def _main_module_name(root):
     return ".".join(parts) or None
 
 
+def _legacy_sample_timer():
+    """On Windows before Python 3.11, sleep(0.002) can take a full 16 ms tick.
+    Use a private, one-shot waitable timer. Never change system timer resolution.
+    """
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateWaitableTimerExW
+    create.argtypes = [w.LPVOID, w.LPCWSTR, w.DWORD, w.DWORD]
+    create.restype = w.HANDLE
+    arm = kernel.SetWaitableTimer
+    arm.argtypes = [w.HANDLE, ctypes.POINTER(ctypes.c_longlong), w.LONG, w.LPVOID, w.LPVOID, w.BOOL]
+    arm.restype = w.BOOL
+    wait = kernel.WaitForSingleObject
+    wait.argtypes = [w.HANDLE, w.DWORD]
+    wait.restype = w.DWORD
+    close = kernel.CloseHandle
+    close.argtypes = [w.HANDLE]
+    close.restype = w.BOOL
+
+    def pause(seconds):
+        due = ctypes.c_longlong(-max(1, round(seconds * 10000000)))
+        if not arm(handle, ctypes.byref(due), 0, None, None, False):
+            return _sleep(seconds)
+        if wait(handle, min(0xfffffffe, int(seconds * 1000) + 100)) != 0:
+            return _sleep(seconds)
+
+    # CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZE | TIMER_MODIFY_STATE
+    handle = create(None, None, 2, 0x100002)
+    if not handle:
+        return None
+    return pause, lambda: close(handle)
+
+
 class Probe:
     """One probe per process."""
 
@@ -1297,6 +1456,7 @@ class Probe:
         self.tests = []
         self.edges = {}
         self.stacks = {}
+        self._stack_plans = {}
         self.samples = 0
         self.sampled_s = 0.0
         self.io = None
@@ -1310,6 +1470,16 @@ class Probe:
         self.finalized = False
         self.report_path = None
         self.start_wall = perf()
+        # From the start of the command to here, for the process fast-anything started itself.
+        self.boot = None
+        try:
+            if self.spec.get("started_us") and self.spec.get("starter") == os.getppid():
+                began = getattr(sys.modules.get("sitecustomize"), "FAST_PROBE_BEGAN", None) or _real_time()
+                self.boot = max(0.0, began - self.spec["started_us"] / 1e6)
+        except Exception:
+            pass
+        self.watch_start = None  # when the sampler started
+        self.watch_end = None  # when the program was over
         self.lock = _Lock()
         self.write_lock = threading.RLock()  # the flusher and the exit path write the same files
         self.wake = threading.Event()
@@ -1319,6 +1489,7 @@ class Probe:
         self.suffix = ""  # makes case ids unique across the processes of one run
         self.idle_cache = {}
         self.wlog = None  # the list of outside writes, when the spec asks for it
+        self.starting = True  # until the program has its turn
         self.stop_path = spec.get("stop_file") or None
         self.stop_thread = None
 
@@ -1355,6 +1526,7 @@ class Probe:
         self._start_stop_watch()
         if hasattr(os, "register_at_fork"):
             os.register_at_fork(after_in_child=self._after_fork)
+        self.starting = False
 
     def _seed_randomness(self):
         """A seeded run: every source of random numbers of this process is one stream from the seed (and
@@ -1416,6 +1588,8 @@ class Probe:
                 sys.setswitchinterval(SWITCH_INTERVAL)
         except Exception:
             pass
+        self.watch_start = perf()
+        self.watch_end = None
         t = threading.Thread(target=self._sample_loop, name="fast-anything-sampler", daemon=True)
         self.thread = t
         t.start()
@@ -1457,6 +1631,7 @@ class Probe:
         self.wake = threading.Event()
         self.edges = {}
         self.stacks = {}
+        self._stack_plans = {}
         self.samples = 0
         self.sampled_s = 0.0
         funcs = self.funcs
@@ -1468,6 +1643,7 @@ class Probe:
         self.report_path = None
         self.finalized = False
         self.start_wall = perf()
+        self.boot = None
         self.main_id = threading.get_ident()
         self.skip_threads = set()
         self.suffix = "p%d" % os.getpid()
@@ -1598,14 +1774,41 @@ class Probe:
 
     # -- sampling ------------------------------------------------------------------------------
 
+    @staticmethod
+    def _budgeted_interval(cpu_seconds, samples):
+        # Windows accounts thread CPU in coarse ticks. Average across the
+        # entire run, target 3% of one core and never sleep beyond 6 ms.
+        return min(0.006, max(0.002, cpu_seconds / (0.03 * samples)))
+
     def _sample_loop(self):
         self.skip_threads.add(threading.get_ident())
+        timer = None
+        if sys.platform == "win32" and sys.version_info < (3, 11):
+            try:
+                timer = _legacy_sample_timer()
+            except Exception:
+                pass  # Older Windows, or an interpreter without ctypes.
+        try:
+            self._sample_until_stopped(timer[0] if timer else _sleep)
+        finally:
+            if timer:
+                timer[1]()
+
+    def _sample_until_stopped(self, pause):
         interval = self.interval
+        # Leave dense scans, custom periods and short workloads alone. Only
+        # charge this observer thread, never the application's own CPU.
+        clock = _thread_time if sys.platform == "win32" and interval == 0.002 else None
+        try:
+            started = clock() if clock else None
+        except Exception:
+            started = None
+        ticks = 0
         last = perf()
         stop_path = self.stop_path
         next_look = last + STOP_EVERY
         while not self.stop:
-            _sleep(interval)
+            pause(interval)
             now = perf()
             dt = now - last
             last = now
@@ -1615,6 +1818,13 @@ class Probe:
                 self._sample(dt)
             except Exception:
                 pass
+            ticks += 1
+            if started is not None and ticks % 64 == 0:
+                try:
+                    interval = self._budgeted_interval(clock() - started, ticks)
+                except Exception:
+                    started = None
+                    interval = self.interval
             if stop_path is not None and now >= next_look:
                 next_look = now + STOP_EVERY
                 try:
@@ -1640,12 +1850,16 @@ class Probe:
         main_id = self.main_id
         skip = self.skip_threads
         frames = _current_frames()
+        # This very frame owns the snapshot. Keeping it in the dict makes
+        # a cycle that pins every sampled thread's locals until a cyclic GC.
+        frames.pop(threading.get_ident(), None)
         for tid, frame in frames.items():
             if tid in skip:
                 continue
             if tid != main_id and self._idle(frame.f_code):
                 continue
             chain = []
+            places = {}  # slot -> the instruction it is at, for its innermost frame
             lead = True  # still in the innermost frames, where the probe's own code may be
             ours = False  # the thread is in the probe's own code...
             theirs = False  # ... but called by it for the program (``passthrough``): the program's time
@@ -1657,7 +1871,13 @@ class Probe:
                     i = funcs.slot(code)
                 if i >= 0:
                     chain.append(i)
+                    if i not in places:
+                        places[i] = f.f_lasti
                     lead = False
+                elif i == -4:
+                    # The innermost frame can be a library function such as os.path.realpath.
+                    ours, theirs = True, False
+                    break
                 elif lead:
                     if i == -1:
                         lead = False
@@ -1666,18 +1886,39 @@ class Probe:
                         if i == -3:
                             theirs = True
                 f = f.f_back
-            if not chain:
-                continue
             if ours and not theirs:
-                chain.insert(0, 0)  # the probe's own work: one pseudo function, "(probe)"
+                # The observer's samples count towards its own time only. Leaving the callers on
+                # the stack would still charge their inclusive times, lines and edges.
+                chain = [0]
+                places.clear()
+            elif not chain:
+                continue
+            # Hot loops often have the same callers for thousands of samples.
+            # Keep bounded plans of integer slots, never frames or instruction
+            # positions. Recursion charges each inclusive slot and edge once.
+            key = tuple(reversed(chain[:500]))
+            # A truncated stack can have different callers beyond the cutoff.
+            cache = self._stack_plans if len(chain) <= 500 else None
+            plan = cache.get(key) if cache is not None else None
+            if plan is not None:
+                slots, pairs = plan
+            else:
+                slots = set(chain)
+                pairs = set(zip(chain[1:], chain))
+                if cache is not None:
+                    if len(cache) >= 32:
+                        cache.clear()
+                    cache[key] = (slots, pairs)
             self_t, total_t = funcs.self_t, funcs.total_t
             self_t[chain[0]] += dt
-            for i in set(chain):
+            for i in slots:
                 total_t[i] += dt
+            at = funcs.at
+            for place in places.items():
+                at[place] = at.get(place, 0.0) + dt
             edges = self.edges
-            for a, b in {(chain[j + 1], chain[j]) for j in range(len(chain) - 1)}:
-                edges[(a, b)] = edges.get((a, b), 0.0) + dt
-            key = tuple(reversed(chain[:500]))
+            for pair in pairs:
+                edges[pair] = edges.get(pair, 0.0) + dt
             stacks = self.stacks
             stacks[key] = stacks.get(key, 0.0) + dt
             if len(stacks) > _MAX_STACKS_KEPT:
@@ -1705,6 +1946,7 @@ class Probe:
                     return
                 self.finalized = True
                 self.stop = True
+                self.watch_end = perf()
             self.wake.set()
             t = self.thread
             if t is not None and t is not threading.current_thread():
@@ -1745,7 +1987,8 @@ class Probe:
                 self.report_path = self._pick("probe", ".json")
             tmp = self.report_path + ".tmp"
             with _orig_open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(report, fh, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+                # In one piece: writing to a file as it goes, the encoder runs in Python and takes ten times as long.
+                fh.write(json.dumps(report, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
             _os_replace(tmp, self.report_path)
 
     def build_report(self, final=True):
@@ -1753,6 +1996,10 @@ class Probe:
         n = funcs.resolve_all()
         self_t, total_t = list(funcs.self_t), list(funcs.total_t)
         n = min(n, len(self_t), len(total_t))
+        try:
+            lines = funcs.lines()
+        except Exception:
+            lines = {}
         # Slots that turn out to be the same function (same file, line and name) become one entry.
         entry = {}  # slot -> index into functions
         by_key = {}
@@ -1782,6 +2029,13 @@ class Probe:
             entry[i] = j
             functions[j]["self_s"] += self_t[i]
             functions[j]["total_s"] += total_t[i]
+            if i in lines:
+                rows = functions[j].setdefault("lines", {})
+                for line, t in lines[i].items():
+                    rows[line] = rows.get(line, 0.0) + t
+        for f in functions:
+            if "lines" in f:
+                f["lines"] = sorted(f["lines"].items(), key=lambda row: -row[1])[:40]
         edge_sum = {}
         for (a, b), t in list(self.edges.items()):
             if a in entry and b in entry:
@@ -1804,6 +2058,10 @@ class Probe:
             "pid": os.getpid(),
             "argv": list(getattr(sys, "orig_argv", None) or [sys.executable] + list(sys.argv)),
             "wall_s": perf() - self.start_wall,
+            "watched_s": 0.0 if self.watch_start is None else (self.watch_end or perf()) - self.watch_start,
+            "ran_s": None
+            if self.boot is None or self.watch_start is None
+            else self.boot + (self.watch_end or perf()) - self.watch_start,
             "cpu_s": _process_time(),
             "peak_rss_bytes": _read_rss(),
             "interval_s": interval,
@@ -1831,10 +2089,26 @@ class Probe:
         if self.imports is None or not self.imports.timed:
             return []
         out = []
-        for r in list(self.imports.records.values()):
-            r = dict(r)
-            r["package"] = None if r["project"] else (self.classifier.dist_name(r["package"]) if final else r["package"])
-            out.append(r)
+        info = self.classifier.info
+        for name, (filename, self_s, total_s, candidates, site) in list(self.imports.records.items()):
+            project, file, pkg = info(filename) if filename else (False, None, None)
+            importer = next((mod for path, mod in candidates.items() if path and info(path)[0]), None)
+            if site:
+                ours, path, _ = info(site[0])
+                site = (path, site[1]) if ours else None
+            out.append(
+                {
+                    "module": name,
+                    "file": file,
+                    "project": project,
+                    "package": None if project else (self.classifier.dist_name(pkg) if final else pkg),
+                    "self_s": self_s,
+                    "total_s": total_s,
+                    "imported_by": importer,
+                    "site_file": site and site[0],
+                    "site_line": site and site[1],
+                }
+            )
         out.sort(key=lambda r: -r["total_s"])
         return out
 
@@ -1872,14 +2146,44 @@ class Probe:
 # ----------------------------------------------------------------------------------------- census
 
 
-_FP_PRIMITIVES = (type(None), bool, int, float, str, bytes)
 _FP_WIDTH = 64
+# Values read to tell the inputs of one function apart. Telling them apart costs about a microsecond
+# a value, and an object graph has millions: the count is worth a moment of a scan, not minutes.
+_FP_BUDGET = 200_000
+_MIN_INPUT_PREFIX = 64
 
 
-def _fingerprint(v, depth):
-    """Bounded structural estimate. Never call custom len, repr, hash or iteration."""
+def _type_reader(name):
+    # Even type.__getattribute__(cls, name) can run a property of the metaclass.
+    # Use type's own descriptors on runtimes that expose them.
+    get = getattr(type.__dict__.get(name), "__get__", None)
+    if get is None:
+        return lambda cls: type.__getattribute__(cls, name)
+    return get
+
+
+_type_name = _type_reader("__name__")
+_type_mro = _type_reader("__mro__")
+_type_namespace = _type_reader("__dict__")
+
+
+class _InputsTooLarge(Exception):
+    """The values left to read for one function ran out."""
+
+
+def _fingerprint(v, depth, left):
+    """Bounded structural estimate. Never call custom len, repr, hash or iteration.
+
+    `left` is a list of one number, the values that may still be read. A plain argument is not counted:
+    reading it costs no more than counting the call."""
     t = type(v)
-    if t in _FP_PRIMITIVES:
+    # Membership tests on types can call a user-defined metaclass's __eq__ or __hash__.
+    primitive = t is str or t is int or t is float or t is bool or t is bytes or v is None
+    if depth or not primitive:
+        left[0] -= 1
+        if left[0] < 0:
+            raise _InputsTooLarge
+    if primitive:
         # Python gives -1 and -2 the same hash and folds both signed zeros.
         if t is float:
             return ("float", v.hex())
@@ -1887,21 +2191,26 @@ def _fingerprint(v, depth):
             return ("int", "-1")
         return (t.__name__, hash(v))
     d = depth + 1
-    name = type.__getattribute__(t, "__name__")
+    name = _type_name(t)
+    if type(name) is not str:
+        # A dynamically created class can have a str subclass with a custom hash.
+        name = str.__str__(name)
     if issubclass(t, (list, tuple, dict, set, frozenset)):
         # Take a prefix from the built-in storage. Do not copy the full container
         # or run overridden methods when inspecting a subclass.
-        base = next(c for c in (list, tuple, dict, set, frozenset) if issubclass(t, c))
+        base = t
+        if t is not list and t is not tuple and t is not dict and t is not set and t is not frozenset:
+            base = next(c for c in (list, tuple, dict, set, frozenset) if issubclass(t, c))
         n = base.__len__(v)
         if depth >= 3 and not (base is tuple and n <= 4 and depth < 8):
             return (name, n)
         if base is dict:
             items = islice(dict.items(v), _FP_WIDTH)
-            return (name, n, tuple((_fingerprint(k, d), _fingerprint(x, d)) for k, x in items))
+            return (name, n, tuple((_fingerprint(k, d, left), _fingerprint(x, d, left)) for k, x in items))
         items = islice(base.__iter__(v), _FP_WIDTH)
         if base is set or base is frozenset:
-            return (name, n, tuple(sorted(hash(_fingerprint(x, d)) for x in items)))
-        return (name, n, tuple(_fingerprint(x, d) for x in items))
+            return (name, n, tuple(sorted(hash(_fingerprint(x, d, left)) for x in items)))
+        return (name, n, tuple(_fingerprint(x, d, left) for x in items))
     if depth >= 3:
         return (name,)
     np = sys.modules.get("numpy")
@@ -1910,12 +2219,12 @@ def _fingerprint(v, depth):
             raise ValueError("object array")
         stride = max((v.size + 4095) // 4096, 1)
         return (name, str(v.dtype), v.shape, hash(v.flat[::stride].tobytes()))
-    if t in (types.FunctionType, types.BuiltinFunctionType, type):
+    if t is types.FunctionType or t is types.BuiltinFunctionType or t is type:
         return (name, id(v))
     dt = sys.modules.get("datetime")
-    if dt is not None and t in (dt.date, dt.datetime, dt.time, dt.timedelta):
+    if dt is not None and (t is dt.date or t is dt.datetime or t is dt.time or t is dt.timedelta):
         # datetime.__hash__ can call a user-defined tzinfo method.
-        if t in (dt.datetime, dt.time) and v.tzinfo is not None:
+        if (t is dt.datetime or t is dt.time) and v.tzinfo is not None:
             raise ValueError("custom time zone")
         return (name, hash(v))
     # Read only actual instance storage, including dataclass slots. Descriptors
@@ -1923,8 +2232,8 @@ def _fingerprint(v, depth):
     fields = []
     count = 0
     known = False
-    for cls in type.__getattribute__(t, "__mro__")[:-1]:
-        info = type.__getattribute__(cls, "__dict__")
+    for cls in _type_mro(t)[:-1]:
+        info = _type_namespace(cls)
         data = info.get("__dict__")
         if type(data) is types.GetSetDescriptorType:
             values = data.__get__(v, t)
@@ -1934,7 +2243,7 @@ def _fingerprint(v, depth):
                 for k, x in islice(values.items(), _FP_WIDTH - len(fields)):
                     if type(k) is not str:
                         raise ValueError("non-string field")
-                    fields.append((k, _fingerprint(x, d)))
+                    fields.append((k, _fingerprint(x, d, left)))
         if "__slots__" in info:
             for k, field in info.items():
                 if type(field) is not types.MemberDescriptorType:
@@ -1946,7 +2255,7 @@ def _fingerprint(v, depth):
                 known = True
                 count += 1
                 if len(fields) < _FP_WIDTH:
-                    fields.append((k, _fingerprint(x, d)))
+                    fields.append((k, _fingerprint(x, d, left)))
     if not known:
         raise ValueError("opaque argument")
     return (name, count, tuple(fields))
@@ -1970,6 +2279,10 @@ class Census:
         self.calls = [0] * len(self.targets)
         self.seen = [set() for _ in self.targets]
         self.incomplete = [None] * len(self.targets)
+        self.left = [[_FP_BUDGET] for _ in self.targets]
+        self.spare = _DISTINCT_SPARE
+        self.partial = set()
+        self.input_prefix = {}
 
     def start(self):
         mon = getattr(sys, "monitoring", None)
@@ -1990,9 +2303,9 @@ class Census:
 
     def _target_of(self, code):
         key = id(code)
-        i = self.codes.get(key)
-        if i is None:
-            i = -1
+        entry = self.codes.get(key)
+        if entry is None:
+            entry = (-1, ())
             try:
                 project, file, _ = self.probe.classifier.info(code.co_filename)
                 if project:
@@ -2001,52 +2314,91 @@ class Census:
                         entry = self.probe.funcs.lookup(code.co_filename, code.co_firstlineno, code.co_name)
                         qual = entry[1] if entry else code.co_name
                     i = self.by_key.get((file, qual), -1)
+                    if i >= 0:
+                        # The same qualified name can have several definitions. Only the code
+                        # object fixes the parameter names, including *args and **kwargs.
+                        flags = code.co_flags
+                        n = code.co_argcount + code.co_kwonlyargcount + bool(flags & 0x04) + bool(flags & 0x08)
+                        entry = (i, code.co_varnames[:n])
             except Exception:
-                i = -1
-            self.codes[key] = i
+                pass
+            self.codes[key] = entry
             self.refs.append(code)
-        return i
+        return entry
 
-    def _args_of(self, frame):
-        code = frame.f_code
-        n = code.co_argcount + code.co_kwonlyargcount
-        flags = code.co_flags
-        names = list(code.co_varnames[:n])
-        if flags & 0x04:
-            names.append(code.co_varnames[n])
-            n += 1
-        if flags & 0x08:
-            names.append(code.co_varnames[n])
-        loc = frame.f_locals
-        return [loc.get(x) for x in names if x in loc]
-
-    def _count(self, i, frame):
-        self.calls[i] += 1
-        seen = self.seen[i]
+    def _limit(self, i, reason):
         if self.incomplete[i]:
             return
-        if len(seen) >= _DISTINCT_CAP:
-            self.incomplete[i] = "the sample reached its limit"
+        calls, distinct = self.calls[i], len(self.seen[i])
+        self.incomplete[i] = reason
+        if calls >= _MIN_INPUT_PREFIX and 0 < distinct <= calls and i not in self.partial:
+            self.input_prefix[i] = {"calls": calls, "distinct": distinct}
+
+    def _count(self, i, frame, names):
+        seen = self.seen[i]
+        if self.incomplete[i]:
+            self.calls[i] += 1
+            return
+        if len(seen) >= _DISTINCT_CAP and self.spare <= 0:
+            self._limit(i, "the sample reached its limit")
         else:
             try:
-                seen.add(hash(tuple(_fingerprint(a, 0) for a in self._args_of(frame))))
+                left = self.left[i]
+                before = len(seen)
+                loc = frame.f_locals
+                parts = []
+                for name in names:
+                    try:
+                        value = loc[name]
+                    except KeyError:
+                        # The profile hook can see a resumed generator after it deleted a parameter.
+                        # Keep the existing estimate but never present a partial argument set as a prefix.
+                        self.partial.add(i)
+                        continue
+                    parts.append(_fingerprint(value, 0, left))
+                seen.add(hash(tuple(parts)))
+            except _InputsTooLarge:
+                self._limit(i, "its inputs are too large to compare")
             except Exception:
                 self.incomplete[i] = "an input could not be inspected"
-        if self.incomplete[i]:
-            seen.clear()
+                self.input_prefix.pop(i, None)
+            else:
+                # The trial that stops sampling contributed a complete hash.
+                self.calls[i] += 1
+                if before >= _DISTINCT_CAP:
+                    self.spare -= len(seen) - before
+                elif (
+                    self.calls[i] in _FP_TRIALS
+                    and _FP_BUDGET - left[0] >= _FP_TRIALS[self.calls[i]]
+                    and len(seen) > self.calls[i] * 0.75
+                ):
+                    # Reading objects costs far more than counting, and these hardly ever come back.
+                    self._limit(i, "nearly every one of the first was new")
+                if self.incomplete[i]:
+                    seen.clear()
+                return
+        # A failed or skipped fingerprint counts as a call only after saving the prefix.
+        self.calls[i] += 1
+        seen.clear()
 
     def _on_start(self, code, offset):
-        i = self._target_of(code)
+        entry = self.codes.get(id(code))
+        if entry is None:
+            entry = self._target_of(code)
+        i, names = entry
         if i < 0:
             return sys.monitoring.DISABLE
-        self._count(i, _getframe(1))
+        if self.incomplete[i]:
+            self.calls[i] += 1
+        else:
+            self._count(i, _getframe(1), names)
         return None
 
     def _on_profile(self, frame, event, arg):
         if event == "call":
-            i = self._target_of(frame.f_code)
+            i, names = self._target_of(frame.f_code)
             if i >= 0:
-                self._count(i, frame)
+                self._count(i, frame, names)
 
     def fill(self, report):
         for i, t in enumerate(self.targets):
@@ -2063,11 +2415,15 @@ class Census:
                     "distinct_args": None if self.incomplete[i] else len(self.seen[i]),
                 }
             )
-            if self.incomplete[i]:
-                report["notes"].append(
-                    "%s::%s: distinct input count unavailable because %s"
-                    % (t.get("file", ""), t.get("name", ""), self.incomplete[i])
-                )
+            if i in self.input_prefix:
+                report["functions"][-1]["input_prefix"] = self.input_prefix[i]
+        # One line for each reason, not one for each function.
+        for why in sorted(set(filter(None, self.incomplete))):
+            names = [t.get("name", "") for t, reason in zip(self.targets, self.incomplete) if reason == why]
+            more = " and %d more" % (len(names) - 3) if len(names) > 3 else ""
+            report["notes"].append(
+                "distinct inputs not counted for %s%s because %s" % (", ".join(names[:3]), more, why)
+            )
 
 
 # ---------------------------------------------------------------------------------------- capture

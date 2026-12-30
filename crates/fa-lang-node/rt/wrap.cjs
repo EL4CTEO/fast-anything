@@ -97,16 +97,30 @@ function isJsxCloseTag(src, slashIdx) {
 
 /** The source with string/regex contents and comments blanked out (same length, same lines). */
 function codeOnly(src, { jsx = false } = {}) {
-  const out = src.split("");
-  const blank = (a, b) => {
-    for (let k = a; k < b && k < out.length; k++) if (out[k] !== "\n") out[k] = " ";
+  // Copy untouched spans in one go. Search for newlines only inside the span being
+  // blanked: looking for a CR past every block comment rescans the rest of an LF file.
+  const out = [];
+  let kept = 0;
+  let sawNewline = true;
+  const blank = (a, b, blockComment = false) => {
+    const end = Math.min(b, src.length);
+    if (a === end) return;
+    out.push(src.slice(kept, a));
+    for (let k = a; k < end; k++) {
+      if (src[k] === "\n") {
+        out.push(" ".repeat(k - a), "\n");
+        a = k + 1;
+        if (blockComment) sawNewline = true;
+      } else if (blockComment && src[k] === "\r") sawNewline = true;
+    }
+    out.push(" ".repeat(end - a));
+    kept = end;
   };
   let i = 0;
   let regexAllowed = true;
   let blockBraceNext = true;
   let afterDot = false;
   let afterLt = false;
-  let sawNewline = true;
   let noRegexBefore = -1;
   const braceStack = [];
   while (i < src.length) {
@@ -118,10 +132,7 @@ function codeOnly(src, { jsx = false } = {}) {
     } else if (c === "/" && src[i + 1] === "*") {
       const end = src.indexOf("*/", i + 2);
       const stop = end < 0 ? src.length : end + 2;
-      const nl = src.indexOf("\n", i + 2);
-      const cr = src.indexOf("\r", i + 2);
-      if ((nl >= 0 && nl < stop) || (cr >= 0 && cr < stop)) sawNewline = true;
-      blank(i, stop);
+      blank(i, stop, true);
       i = stop;
     } else if (c === '"' || c === "'" || c === "`") {
       let j = i + 1;
@@ -261,6 +272,8 @@ function codeOnly(src, { jsx = false } = {}) {
       }
     }
   }
+  if (!kept) return src;
+  out.push(src.slice(kept));
   return out.join("");
 }
 
@@ -397,7 +410,8 @@ const IDENT_RE = "[A-Za-z_$][\\w$]*";
 
 /**
  * For a source file: a Map from `name@line` to `Class.name`, for every method of every class
- * (both the line of the method's name and the line of its opening parenthesis are keys).
+ * (both the line of the method's name and the line of its opening parenthesis are keys). The name
+ * is the one V8 gives the frame, which for a constructor is the name of its class.
  */
 function classMethodIndex(file) {
   if (classIndexCache.has(file)) return classIndexCache.get(file);
@@ -477,8 +491,10 @@ function indexClasses(src, jsx) {
       if (/^(?:if|for|while|switch|catch|function|return|constructor)$/.test(method) && method !== "constructor") continue;
       const nameLine = lineOf(open + 1 + mm.index + mm[0].indexOf(method));
       const full = `${name}.${method}`;
-      out.set(`${method}@${nameLine}`, full);
-      if (mm[2].startsWith("(")) out.set(`${method}@${lineOf(open + 1 + mm.index + mm[0].length - 1)}`, full);
+      // V8 calls the frame of a constructor after its class.
+      const called = method === "constructor" ? name : method;
+      out.set(`${called}@${nameLine}`, full);
+      if (mm[2].startsWith("(")) out.set(`${called}@${lineOf(open + 1 + mm.index + mm[0].length - 1)}`, full);
     }
   }
   return out;
@@ -705,6 +721,18 @@ function insertBinders(text, targets, jsx, esm) {
   return tail ? text + "\n;" + tail : text;
 }
 
+/**
+ * Whether `name` names a member of `holder` itself. Every class has a `length` and a `name` of its own, which
+ * say nothing about a method `length()` of its objects.
+ */
+function ownsMember(holder, name) {
+  if (holder === undefined || holder === null) return false;
+  const own = Object.getOwnPropertyDescriptor(holder, name);
+  if (!own) return false;
+  if (typeof holder !== "function" || typeof own.value === "function" || typeof own.get === "function") return true;
+  return !(holder.prototype && Object.prototype.hasOwnProperty.call(holder.prototype, name));
+}
+
 /** Why a target cannot be reached by rewriting, or null. */
 function unusableReason(name) {
   if (/<locals>|<anonymous>|\(anonymous\)/.test(name)) return "a function inside another function cannot be reached from outside";
@@ -717,7 +745,8 @@ function unusableReason(name) {
 /**
  * Builds the rewriter. `cfg`: { root, exclude, mode: "wrap" | "expose" | "none", targets: [{id, file, name}],
  * timing: boolean }. `wrap` appends binders for the targets of their files; `expose` appends a registry of every
- * top-level name of every project file; `timing` brackets ES modules with enter/exit calls for load timing.
+ * top-level name of every project file; `timing` brackets ES modules with enter/exit calls for load timing;
+ * `layout(file, text, lead)` may answer with the text of a project module laid out again (see layout.cjs).
  */
 function makeRewriter(cfg) {
   const project = new Project(cfg.root, cfg.exclude);
@@ -745,6 +774,11 @@ function makeRewriter(cfg) {
     targetsOf(file) {
       return byFile.get(fold(path.normalize(file))) || [];
     },
+    /** The text of a project module laid out again, with `lead` in front, or null. */
+    layout(file, source, lead) {
+      if (!cfg.layout || source == null || !project.describe(file).project) return null;
+      return cfg.layout(path.normalize(file), typeof source === "string" ? source : Buffer.from(source).toString("utf8"), lead);
+    },
     /** The new text of a module, or null when it stays as it is. */
     transform(file, source, esm) {
       if (typeof file !== "string") return null;
@@ -752,6 +786,10 @@ function makeRewriter(cfg) {
       file = path.normalize(file);
       const targets = cfg.mode === "wrap" ? byFile.get(fold(file)) : null;
       const exposes = cfg.mode === "expose" && project.describe(file).project;
+      const enter = wantsTiming ? `try{globalThis.__faImp.enter(${q(file)})}catch{}` : "";
+      const exit = wantsTiming ? `\n;try{globalThis.__faImp.exit(${q(file)})}catch{}\n` : "";
+      const laid = this.layout(file, source, enter && enter + ";");
+      if (laid !== null) return laid + exit;
       if (!wantsTiming && !(targets && targets.length) && !exposes) return null;
       let text = typeof source === "string" ? source : Buffer.from(source).toString("utf8");
       const jsx = /\.[cm]?[jt]sx$/i.test(file);
@@ -782,10 +820,8 @@ function makeRewriter(cfg) {
         }
       }
       if (wantsTiming) {
-        const enter = `try{globalThis.__faImp.enter(${q(file)})}catch{}`;
-        const exit = `try{globalThis.__faImp.exit(${q(file)})}catch{}`;
         const bang = text.startsWith("#!") ? text.indexOf("\n") + 1 || text.length : 0;
-        text = text.slice(0, bang) + enter + ";" + text.slice(bang) + "\n;" + exit + "\n";
+        text = text.slice(0, bang) + enter + ";" + text.slice(bang) + exit;
       }
       return prefix + text + suffix;
     },
@@ -823,6 +859,15 @@ function installRewriter(rewriter, cfg, extra) {
         // keep the original source
       }
       return result;
+    };
+    // our hook saw the source before the program's loader compiled it: only the lines are left to do
+    const laidOut = (url, result) => {
+      try {
+        const text = ESM_FORMATS.has(result.format) && url.startsWith("file:") ? rewriter.layout(fileURLToPath(url), result.source, "") : null;
+        return text === null ? result : { ...result, source: text };
+      } catch {
+        return result;
+      }
     };
     const reached = new Set();
     const register = nodeModule.registerHooks.bind(nodeModule);
@@ -863,7 +908,7 @@ function installRewriter(rewriter, cfg, extra) {
         load(url, context, nextLoad) {
           reached.delete(url);
           const result = nextLoad(url, context);
-          return reached.has(url) ? result : rewritten(url, result);
+          return reached.has(url) ? laidOut(url, result) : rewritten(url, result);
         },
       });
       return handle;
@@ -900,6 +945,7 @@ module.exports = {
   qualify,
   makeRewriter,
   installRewriter,
+  ownsMember,
   unusableReason,
   topLevelNames,
   fold,

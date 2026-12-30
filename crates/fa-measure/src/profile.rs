@@ -34,8 +34,12 @@ pub struct MeasureOptions {
     pub interval_s: Option<f64>,
     /// Also attribute memory allocations to functions (slower).
     pub alloc: bool,
+    /// Watch child processes during the same sampled run, on supported platforms.
+    pub monitor_children: bool,
     /// What is done to the tree before each run.
     pub hygiene: Hygiene,
+    /// Ask git for the commit of the tree and whether it has changes, to note them in the profile.
+    pub commit: bool,
 }
 
 impl Default for MeasureOptions {
@@ -49,7 +53,9 @@ impl Default for MeasureOptions {
             memory_census: false,
             interval_s: None,
             alloc: false,
+            monitor_children: false,
             hygiene: Hygiene::checkout(),
+            commit: true,
         }
     }
 }
@@ -101,10 +107,22 @@ pub fn measure_with_index<'g>(
     opts: &MeasureOptions,
     progress: &dyn Progress,
 ) -> anyhow::Result<Profile> {
+    measure_with_observation(project, workload, tree, |run| index(&run.reports), opts, progress)
+}
+
+/// The indexing hook also receives any OS observations from this same sampled run.
+pub fn measure_with_observation<'g>(
+    project: &Project,
+    workload: &Workload,
+    tree: &Path,
+    index: impl FnOnce(&run::Run) -> Option<&'g Graph>,
+    opts: &MeasureOptions,
+    progress: &dyn Progress,
+) -> anyhow::Result<Profile> {
     progress.step(&format!("measuring {}", workload.name));
     let started_ms = fa_core::now_ms();
     let (id, dir) = fresh_run_dir(project, started_ms)?;
-    let (commit, dirty) = git_state(tree);
+    let (commit, dirty) = if opts.commit { git_state(tree) } else { (None, false) };
 
     for n in 1..=workload.warmup {
         progress.detail(&format!("warm-up run {n} of {}", workload.warmup));
@@ -118,7 +136,8 @@ pub fn measure_with_index<'g>(
         progress.detail(&format!("clean run {n} of {}", opts.clean_runs));
         progress.tick(u64::from(n - 1), u64::from(opts.clean_runs));
         let out = dir.join(format!("clean-{n}"));
-        let result = run::run(project, &RunSpec::new(tree, workload, opts.hygiene, &out), progress)?;
+        let spec = RunSpec::new(tree, workload, opts.hygiene, &out);
+        let result = run::settled(project, &spec, run::TOLD, progress)?;
         if !result.ok {
             return Err(run::workload_failed(&result, workload).into());
         }
@@ -144,6 +163,7 @@ pub fn measure_with_index<'g>(
     let out = dir.join("profile");
     let mut spec = RunSpec::new(tree, workload, opts.hygiene, &out);
     spec.probe = Some(probe);
+    spec.monitor_children = opts.monitor_children;
     let profiled = run::run(project, &spec, progress)?;
     if !profiled.ok {
         return Err(run::workload_failed(&profiled, workload).into());
@@ -161,7 +181,7 @@ pub fn measure_with_index<'g>(
     if clean.is_some() {
         stdout_checks.insert("profile".to_owned(), profiled.compared_stdout(workload)? == clean);
     }
-    let graph = index(&profiled.reports);
+    let graph = index(&profiled);
     let mut profile = assemble(&profiled.reports, &[], graph, meta.clone());
 
     if opts.census && opts.census_top > 0 {
@@ -185,16 +205,17 @@ pub fn measure_with_index<'g>(
             let mut spec = RunSpec::new(tree, workload, opts.hygiene, &out);
             spec.probe = Some(probe);
             let counted = run::run(project, &spec, progress)?;
+            // Counting changes the program more than sampling does. The profile is good either way.
             if !counted.ok {
-                return Err(run::workload_failed(&counted, workload).into());
-            }
-            problems.extend(counted.problems.iter().cloned());
-            if clean.is_some() {
+                problems
+                    .push("Calls were not counted: the command failed while its functions were watched.".to_owned());
+            } else if clean.is_some() {
                 stdout_checks.insert("census".to_owned(), counted.compared_stdout(workload)? == clean);
             }
+            problems.extend(counted.problems.iter().cloned());
             // A different result can mean a different code path. Do not mix
             // counts from that run into the sampled call graph.
-            if stdout_checks.values().all(|ok| *ok) {
+            if counted.ok && stdout_checks.values().all(|ok| *ok) {
                 profile = assemble(&profiled.reports, &counted.reports, graph, meta);
                 include_confirmed_calls(&mut profile, &counted.reports, extra);
             }
@@ -489,13 +510,16 @@ impl Merge<'_> {
             if let Some((at, borrowed)) = found {
                 let stat = &mut self.functions[at];
                 stat.self_s += f.self_s;
+                for (line, spent) in &f.lines {
+                    *stat.lines.entry(*line).or_default() += spent;
+                }
                 if borrowed {
                     let longest = borrowed_total.entry(at).or_default();
                     *longest = longest.max(f.total_s);
                 } else {
                     *own_total.entry(at).or_default() += f.total_s;
+                    stat.distinct_args = distinct_sum(stat.calls, stat.distinct_args, f.calls, f.distinct_args);
                     stat.calls = sum(stat.calls, f.calls);
-                    stat.distinct_args = sum(stat.distinct_args, f.distinct_args);
                 }
             }
             map.push(found.map(|(at, _)| at));
@@ -577,13 +601,24 @@ impl Merge<'_> {
                 self.io.len() - 1
             });
             let group = &mut self.io[at];
-            group.count += io.count;
+            let distinct = distinct_sum(Some(group.count), group.distinct, Some(io.count), io.distinct);
+            group.count = group.count.saturating_add(io.count);
             group.total_s += io.total_s;
             if group.sample.is_none() {
                 group.sample.clone_from(&io.sample);
             }
             // Different processes may have seen the same sets: never more than the calls made.
-            group.distinct = sum(group.distinct, io.distinct).map(|d| d.min(group.count));
+            group.distinct = distinct.map(|d| d.min(group.count));
+            if io.kind == IoKind::Subprocess {
+                for &pid in &io.child_pids {
+                    if group.child_pids.len() >= 32 {
+                        break;
+                    }
+                    if pid > 0 && !group.child_pids.contains(&pid) {
+                        group.child_pids.push(pid);
+                    }
+                }
+            }
         }
 
         for import in &report.imports {
@@ -603,6 +638,13 @@ impl Merge<'_> {
             stat.total_s += import.total_s;
             if stat.imported_by.is_none() {
                 stat.imported_by.clone_from(&import.imported_by);
+            }
+            if stat.file.is_none() && import.project {
+                stat.file = import.file.as_deref().map(fa_core::norm_path);
+            }
+            if stat.site_file.is_none() {
+                stat.site_file = import.site_file.as_deref().map(fa_core::norm_path);
+                stat.site_line = import.site_line;
             }
         }
 
@@ -646,12 +688,23 @@ impl Merge<'_> {
             // The calls of a function that only took another's name are not the other's calls.
             if let Some((at, false)) = found {
                 let slot = self.counted.entry(at).or_default();
-                // Retain every call, but never infer repetition from a partial
-                // input count when another process could not inspect its arguments.
-                let partial = (slot.0.unwrap_or(0) > 0 && slot.1.is_none())
-                    || (f.calls.unwrap_or(0) > 0 && f.distinct_args.is_none());
+                // There is no ordering or shared fingerprint set across processes.
+                // A second positive contribution invalidates even identical prefixes.
+                if f.calls.is_some_and(|n| n > 0) {
+                    let stat = &mut self.functions[at];
+                    stat.input_prefix = f.input_prefix.filter(|prefix| {
+                        f.project
+                            && slot.0.unwrap_or(0) == 0
+                            && f.line == stat.symbol.line
+                            && prefix.valid_for(f.calls, f.distinct_args)
+                            && self
+                                .graph
+                                .and_then(|g| g.file(&stat.symbol.file))
+                                .is_none_or(|file| file.symbols.iter().filter(|s| s.name == f.name).count() == 1)
+                    });
+                }
+                slot.1 = distinct_sum(slot.0, slot.1, f.calls, f.distinct_args);
                 slot.0 = sum(slot.0, f.calls);
-                slot.1 = if partial { None } else { sum(slot.1, f.distinct_args) };
             }
             map.push(found.map(|(at, _)| at));
         }
@@ -698,14 +751,35 @@ impl Merge<'_> {
                 notes.push(text.to_string());
             }
         };
+        // One program of many loads a function: that the others did not is no news.
+        let watched: std::collections::HashSet<String> = census
+            .iter()
+            .flat_map(|r| &r.functions)
+            .filter(|f| f.calls.is_some_and(|calls| calls > 0))
+            .map(|f| format!("{}::{}", f.file, f.name))
+            .collect();
         for text in reports.iter().chain(census).flat_map(|r| r.notes.iter()) {
-            note(text);
+            if let Some(text) = without_watched(text, &watched) {
+                note(&text);
+            }
         }
 
         // The probes' own work is not the program's: take it out of the run's time.
         let mut sample = meta.sample.clone();
+        // Setting a probe up and writing its report happen outside the time it watched. What is left
+        // besides is the start of the runtime, which the clean run knows.
+        let watched = reports.iter().map(|r| r.watched_s).fold(0.0, f64::max);
+        let ran = reports.iter().filter_map(|r| r.ran_s).fold(0.0, f64::max);
+        if ran > 0.0 {
+            sample.wall_s = sample.wall_s.min(ran);
+        } else if watched > 0.0
+            && let Some(clean) = meta.clean_wall_s
+        {
+            sample.wall_s = sample.wall_s.min(watched.max(clean));
+        }
         if self.probe_self_s > 0.0 {
-            let floor = meta.clean_wall_s.map_or(0.0, |clean| clean.min(sample.wall_s));
+            // A clean run says little about this one when this one's own length is known.
+            let floor = meta.clean_wall_s.filter(|_| ran <= 0.0).map_or(0.0, |clean| clean.min(sample.wall_s));
             sample.wall_s = (sample.wall_s - self.probe_self_s).max(floor).max(0.0);
             if meta.sample.wall_s > 0.0 && self.probe_self_s / meta.sample.wall_s > PROBE_NOTE_SHARE {
                 note(&format!(
@@ -744,6 +818,15 @@ impl Merge<'_> {
     }
 }
 
+/// A process that observed calls but lost its input count makes the combined
+/// count unknown. Counting its calls alone would suggest spurious cache hits.
+fn distinct_sum(calls: Option<u64>, known: Option<u64>, more: Option<u64>, next: Option<u64>) -> Option<u64> {
+    if (calls.unwrap_or(0) > 0 && known.is_none()) || (more.unwrap_or(0) > 0 && next.is_none()) {
+        return None;
+    }
+    sum(known, next)
+}
+
 /// Two optional counts added: nothing only when both are nothing.
 fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
@@ -754,6 +837,21 @@ fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 
 fn to_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// A note about functions one process did not watch, without the ones another process did. `None` when
+/// none is left. A list cut short with "and 4 more" stays as it is: the rest of its names are unknown.
+fn without_watched(text: &str, watched: &std::collections::HashSet<String>) -> Option<String> {
+    let cut_short = |list: &str| list.ends_with(" more");
+    let Some((start, list)) = text
+        .strip_prefix("not watched in this process (")
+        .and_then(|_| text.split_once("): "))
+        .filter(|x| !cut_short(x.1))
+    else {
+        return Some(text.to_string());
+    };
+    let left: Vec<&str> = list.split(", ").filter(|id| !watched.contains(*id)).collect();
+    (!left.is_empty()).then(|| format!("{start}): {}", left.join(", ")))
 }
 
 #[cfg(test)]

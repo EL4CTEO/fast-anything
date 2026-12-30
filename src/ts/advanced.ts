@@ -17,7 +17,7 @@ type Bucket = {
   own: t.Node[];
 };
 type Growth =
-  | { kind: 'array'; items: (t.Expression | t.SpreadElement)[]; own: t.Node[] }
+  | { kind: 'array'; items: (t.Expression | t.SpreadElement)[]; concat?: t.Expression[]; own: t.Node[] }
   | { kind: 'object'; key: string; value: t.Expression; own: t.Node[] }
   | Bucket;
 type Step = { path: NodePath; growth: Growth };
@@ -119,6 +119,18 @@ function read(ref: NodePath, owner: t.Node, methods: string[]) {
   return !node.computed && t.isIdentifier(node.property) && methods.includes(node.property.name);
 }
 
+const pushed = (ref: NodePath) => {
+  const call = ref.parentPath!.parentPath!;
+  return (
+    call.isCallExpression() &&
+    t.isMemberExpression(call.node.callee) &&
+    call.node.callee.object === ref.node &&
+    !call.node.callee.computed &&
+    t.isIdentifier(call.node.callee.property, { name: 'push' }) &&
+    call.parentPath.isExpressionStatement()
+  );
+};
+
 // Bucket references may only be probed or reset. Reading a bucket can expose it.
 function probe(ref: NodePath, map: boolean) {
   let use: NodePath = ref.parentPath!;
@@ -199,7 +211,7 @@ function bucketValue(unit: Unit, node: t.Node, slot: (n: t.Node) => boolean) {
   return { items: items as t.Expression[], own };
 }
 
-function growth(unit: Unit, node: t.Node, name: string): Growth | undefined {
+function growth(unit: Unit, node: t.Node, name: string, any = false): Growth | undefined {
   const spread = (n: t.Node | null | undefined) =>
     t.isSpreadElement(n) && t.isIdentifier(n.argument, { name }) ? n.argument : undefined;
   if (t.isArrayExpression(node)) {
@@ -215,8 +227,17 @@ function growth(unit: Unit, node: t.Node, name: string): Growth | undefined {
   }
   if (t.isCallExpression(node)) {
     const list = node.arguments[0];
-    if (!on(node.callee, name, 'concat') || node.arguments.length !== 1) return;
-    if (!t.isArrayExpression(list) || !list.elements.length || !list.elements.every(plain)) return;
+    if (!on(node.callee, name, 'concat') || !list) return;
+    const listed =
+      node.arguments.length === 1 &&
+      t.isArrayExpression(list) &&
+      list.elements.length > 0 &&
+      list.elements.every(plain);
+    // concat(x) adds one item or many: only the value can tell which.
+    if (!listed) {
+      if (!any || !node.arguments.every((x) => t.isExpression(x))) return;
+      return { kind: 'array', items: [], concat: node.arguments, own: [holderOf(node)] };
+    }
     return { kind: 'array', items: list.elements as t.Expression[], own: [holderOf(node)] };
   }
   if (!t.isObjectExpression(node) || node.properties.length !== 2) return;
@@ -536,12 +557,36 @@ function reductions(unit: Unit, fn: NamedFunction) {
   return out;
 }
 
+// list.concat(...values), but on the list itself. The values are arguments, so
+// they are worked out after the list is read and before it grows; the small
+// concat decides which of them are lists, keeps holes and fails before any write.
+// Copying a short list costs less than that, so short lists are still copied.
+function concatHelper(unit: Unit, name: string, single: boolean) {
+  const typed = typedFile.test(unit.file);
+  const values = single ? 'value' : '...values';
+  const type = single ? 'T | ConcatArray<T>' : '(T | ConcatArray<T>)[]';
+  return [
+    typed
+      ? `const ${name} = <T,>(list: T[], ${values}: ${type}): T[] => {`
+      : `const ${name} = (list, ${values}) => {`,
+    `  if (list.length < 64) return list.concat(${values});`,
+    `  const added = ${typed ? '([] as T[])' : '[]'}.concat(${values});`,
+    '  const size = list.length;',
+    '  for (let i = 0; i < added.length; i++) {',
+    `    if (added[i] !== undefined || i in added) list[size + i] = added[i]${typed ? '!' : ''};`,
+    '  }',
+    '  if (list.length !== size + added.length) list.length = size + added.length;',
+    '  return list;',
+    '};',
+  ].join('\n');
+}
+
 // Find the statement surrounding a synchronous loop in the declaring block.
-function loopRegion(step: NodePath, block: NodePath, forEach: boolean): NodePath | undefined {
+function loopRegion(step: NodePath, block: NodePath, forEach: boolean) {
   let looped = false;
   for (let node = step; node.parentPath; node = node.parentPath) {
     const parent: NodePath = node.parentPath;
-    if (parent === block) return looped ? node : undefined;
+    if (parent === block) return { node: node.node, looped };
     if (parent.isLoop()) looped = true;
     else if (parent.isFunction()) {
       const call = parent.parentPath;
@@ -573,17 +618,21 @@ function loops(unit: Unit, fn: NamedFunction) {
       if (!kind || frozenType(unit, id.typeAnnotation, init)) return;
       const reassigned = binding.constantViolations.length > 0;
       const steps: Step[] = [];
+      // A callback that replaces the list keeps doing so: it may run at any time.
+      const copies: Growth[] = [];
       if (reassigned) {
         if (decl.node.kind !== 'let') return;
         for (const write of binding.constantViolations) {
           const node = write.node;
           if (!t.isAssignmentExpression(node, { operator: '=' }) || !t.isIdentifier(node.left, { name }))
             return;
-          const found = growth(unit, node.right, name);
+          const found = growth(unit, node.right, name, true);
           const statement = write.parentPath;
           if (!found || !statement?.isExpressionStatement()) return;
           if (kind !== (found.kind === 'array' ? 'array' : 'object')) return;
-          steps.push({ path: statement, growth: found });
+          if (found.kind === 'array' && write.getFunctionParent() !== p.getFunctionParent())
+            copies.push(found);
+          else steps.push({ path: statement, growth: found });
         }
       } else if (kind !== 'array') {
         block.traverse({
@@ -596,34 +645,44 @@ function loops(unit: Unit, fn: NamedFunction) {
       }
       if (!steps.length || !steps.every((s) => unshadowed(s.path, 'Object', 'Array'))) return;
       const regions = steps.map((s) => loopRegion(s.path, block, !reassigned));
-      const region = regions[0];
-      if (!region || regions.some((r) => r?.node !== region.node)) return;
+      if (!regions.every((r) => !!r) || !regions.some((r) => r.looped)) return;
+      const from = Math.min(...regions.map((r) => r.node.start!));
+      const to = Math.max(...regions.map((r) => r.node.end!));
       const bucket = steps.some((s) => s.growth.kind === 'bucket');
       // Another assignment could have installed an externally owned array.
       if (bucket && steps.some((s) => s.growth.kind !== 'bucket')) return;
-      const own = new Set(steps.flatMap((s) => s.growth.own));
+      const own = new Set([...steps.map((s) => s.growth), ...copies].flatMap((g) => g.own));
       const safe = binding.referencePaths.every((ref) => {
         if (own.has(ref.node)) return true;
         // Hoisted declarations after the loop can still be called within it.
-        if (ref.node.start! >= region.node.end!)
+        if (ref.node.start! >= to)
           return !ref.findParent((x) => x.isFunctionDeclaration() && x.node.start! > block.node.start!);
-        if (ref.node.start! < region.node.start!) return false;
+        if (ref.node.start! < from) return false;
         const home = ref.getFunctionParent()?.node;
         if (ref.parentPath!.isReturnStatement()) return home === p.getFunctionParent()?.node;
         if (bucket) return probe(ref, kind === 'map');
+        // The list may also grow by plain pushes of the function itself.
+        if (kind === 'array' && home === p.getFunctionParent()?.node && pushed(ref)) return true;
         return (
           steps.some((s) => s.path.getFunctionParent()?.node === home) &&
           read(ref, home!, kind === 'array' ? arrayReads : [])
         );
       });
       if (!safe) return;
-      const changes = steps.map(({ path, growth: g }) =>
-        change(
-          path.node,
-          extend(unit, g, name, code(unit, path.node)).join(nl + indent(unit, path.node.start!)),
-        ),
-      );
-      const source = edit(unit, fn, changes);
+      const whole = copies.length > 0 || steps.some((s) => s.growth.kind === 'array' && s.growth.concat);
+      const append = localName(unit, 'append');
+      const single = steps.every((s) => s.growth.kind !== 'array' || (s.growth.concat ?? [0]).length === 1);
+      const changes = steps.map(({ path, growth: g }) => {
+        if (whole && g.kind === 'array') {
+          const text = (g.concat ?? g.items).map((x) => code(unit, x)).join(', ');
+          return change(path.node, `${name} = ${append}(${name}, ${g.concat ? text : `[${text}]`});`);
+        }
+        const text = extend(unit, g, name, code(unit, path.node));
+        return change(path.node, text.join(nl + indent(unit, path.node.start!)));
+      });
+      const source = whole
+        ? localEdit(unit, fn, concatHelper(unit, append, single), changes)
+        : edit(unit, fn, changes);
       const type = bucket ? 'bucket' : steps[0]!.growth.kind;
       if (source)
         out.push({

@@ -18,13 +18,15 @@
 //! never deleted (they may be the project's own new source files or a warmed-up cache); a run
 //! reports them in [`Run::problems`] so they can be declared in `outputs`.
 
-use crate::{exec, outputs, testcount};
+use crate::{bytecode, exec, outputs, testcount};
 use anyhow::Context as _;
 use fa_core::config::{Cmd, Workload, WorkloadKind};
-use fa_core::profile::RunSample;
+use fa_core::profile::{ChildProfile, RunSample};
 use fa_core::protocol::{ProbeReport, ProbeSpec};
 use fa_core::{Fault, Progress, Project};
+use fa_sys::fs::Stamp;
 use fa_sys::proc::{Command, End, OutputGuard, OutputIssue, Running};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -99,6 +101,11 @@ pub struct RunSpec<'a> {
     pub run_state: bool,
     /// Sample only the direct process on hosts with per-process GPU counters.
     pub monitor_gpu: bool,
+    /// Gather child process evidence only for the sampled run.
+    pub monitor_children: bool,
+    /// The folder the workload gets as the system's temporary one, unless its own environment
+    /// names another. What stays in it after the run is reported in [`Run::kept`].
+    pub temp: Option<PathBuf>,
 }
 
 impl<'a> RunSpec<'a> {
@@ -114,6 +121,8 @@ impl<'a> RunSpec<'a> {
             save_outputs: false,
             run_state: false,
             monitor_gpu: false,
+            monitor_children: false,
+            temp: None,
         }
     }
 }
@@ -171,6 +180,9 @@ pub struct Run {
     /// Wall time, CPU time, peak memory, exit code. For a server: the drive's wall time and the
     /// server tree's CPU and memory.
     pub sample: RunSample,
+    /// The share of the machine, 0.0 to 1.0, that other programs used while the workload ran. `None`
+    /// for a server, and where the system does not say.
+    pub load: Option<f64>,
     /// Exit code 0 (or any exit code when the workload allows failure), within the time limit.
     pub ok: bool,
     /// `out_dir/stdout.txt`.
@@ -183,11 +195,21 @@ pub struct Run {
     pub state: Vec<StateDump>,
     /// Every `probe-*.json` the probes wrote, in file name order.
     pub reports: Vec<ProbeReport>,
+    pub children: Vec<ChildProfile>,
     /// Every `cases-*.jsonl` the probes wrote.
     pub case_files: Vec<PathBuf>,
     /// Things that went wrong without stopping the run, in plain words (a report that could not
     /// be read, a server that had to be killed).
     pub problems: Vec<String>,
+    /// Where the run left scratch files that a later run can read back: a known cache folder of
+    /// the tree, or the temporary folder of [`RunSpec::temp`]. Names are cut to what stays the same
+    /// from one run to the next.
+    pub kept: std::collections::BTreeSet<String>,
+    /// How long what the command had started went on after it ended (see `Completed::outlived`).
+    /// `None` when it was still going when it was stopped. Zero for a server.
+    pub outlived: Option<Duration>,
+    /// Whether Python could keep its byte code. Runs with and without cannot be compared.
+    pub bytecode: bool,
 }
 
 struct Outcome {
@@ -196,6 +218,7 @@ struct Outcome {
     io: Option<fa_sys::proc::Io>,
     processes: Option<u32>,
     peak_resident_bytes: Option<u64>,
+    outlived: Option<Duration>,
 }
 
 /// Compile explicit line exclusions before running a command. No varying
@@ -281,21 +304,35 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
     let mut plain_env = crate::copies::env(project, &tree);
     plain_env.extend(workload.env.iter().map(|(k, v)| (k.clone(), v.clone())));
     plain_env.extend(spec.env.iter().cloned());
+    let temp = spec.temp.as_ref().filter(|_| !TEMP_NAMES.iter().any(|n| workload.env.contains_key(*n)));
+    if let Some(folder) = temp {
+        std::fs::create_dir_all(folder).with_context(|| format!("could not create {}", folder.display()))?;
+        plain_env.extend(TEMP_NAMES.map(|n| (n.to_string(), folder.to_string_lossy().into_owned())));
+    }
     let timeout = workload.timeout.map_or(DEFAULT_TIMEOUT, |s| s.duration());
     let links = project.links();
     let skip = skip_folders(&links);
     let (cwd, base) = workload_cwd(&tree, workload)?;
 
-    // On ordinary runs all three preflight queries are independent reads.
-    // A restore, a reset or output removal invalidates an earlier inventory.
+    // Take the inventory after anything that may change it: restore, reset or output removal.
     let untracked_before = if spec.hygiene.restore_tracked && workload.outputs.is_empty() && workload.reset.is_empty() {
-        restore_tracked(&tree, Some(&skip), progress)?
+        restore_tracked(&tree, Some(&skip), project.bytecode.as_deref(), progress)?
     } else {
-        prepare(&tree, &cwd, workload, spec.hygiene, &plain_env, &skip, timeout, &mut problems, progress)?;
+        prepare(project, &tree, &cwd, workload, spec.hygiene, &plain_env, &skip, timeout, &mut problems, progress)?;
         if spec.hygiene.restore_tracked { untracked_files(&tree, &skip) } else { None }
     };
 
+    let linked_before = linked_caches(&tree, &skip);
     let mut main_env = plain_env.clone();
+    // Only for a tree that is known to be as its commit says.
+    let mut keeps_bytecode = false;
+    if spec.hygiene.restore_tracked
+        && let Some(folder) = &project.bytecode
+        && recorded_state(&tree).is_some()
+    {
+        keeps_bytecode =
+            bytecode::allow(&mut main_env, folder, &|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()));
+    }
     if let Some(probe) = &spec.probe {
         let server = workload.kind == WorkloadKind::Server;
         main_env.extend(write_probe(project, &tree, probe, &out_dir, server)?);
@@ -305,7 +342,13 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
     let mut gpu = None;
     let probed = spec.probe.is_some();
 
-    let Outcome { sample, ok, io, processes, peak_resident_bytes } = if workload.kind == WorkloadKind::Server {
+    let mut load = None;
+    #[cfg(windows)]
+    let mut children = Vec::new();
+    #[cfg(not(windows))]
+    let children = Vec::new();
+    let Outcome { sample, ok, io, processes, peak_resident_bytes, outlived } = if workload.kind == WorkloadKind::Server
+    {
         let setup = ServerSetup {
             workload,
             cwd: &cwd,
@@ -319,6 +362,7 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
         run_server(&setup, &mut problems, progress)?
     } else {
         let output = OutputGuard::new(limits.output_cap);
+        let machine = fa_sys::load::Processors::now();
         let running = exec::command(&workload.run, &cwd, &main_env)
             .timeout(timeout)
             .keep_tail(64 * 1024)
@@ -327,7 +371,17 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
             .watch_output(&output)
             .spawn()?;
         let mut monitor = spec.monitor_gpu.then(|| fa_sys::gpu::Monitor::start(running.pid())).flatten();
-        let done = supervise(running, &output, monitor.as_mut(), None);
+        #[cfg(windows)]
+        let mut child_monitor = spec.monitor_children.then(|| fa_sys::sample::ChildMonitor::new(&tree)).flatten();
+        let done = supervise(
+            running,
+            &output,
+            monitor.as_mut(),
+            None,
+            #[cfg(windows)]
+            child_monitor.as_mut(),
+        );
+        load = machine.zip(done.sample.cpu_s).and_then(|(before, own)| before.others_since(own));
         gpu = monitor.and_then(fa_sys::gpu::Monitor::finish);
         if let Some(issue) = output.issue() {
             problems.push(output_problem("the workload", issue));
@@ -339,12 +393,17 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
             ));
         }
         let ok = output.issue().is_none() && exit_ok(&done.sample, workload.allow_failure);
+        #[cfg(windows)]
+        if ok && let Some(observer) = child_monitor {
+            children = observer.finish();
+        }
         Outcome {
             sample: done.sample,
             ok,
             io: done.io,
             processes: done.processes,
             peak_resident_bytes: done.peak_resident_bytes,
+            outlived: done.outlived,
         }
     };
 
@@ -361,8 +420,15 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
     } else {
         Vec::new()
     };
+    let mut kept: std::collections::BTreeSet<String> =
+        linked_caches(&tree, &skip).difference(&linked_before).filter_map(|f| cache_of(f)).collect();
     if let Some(before) = untracked_before {
-        report_leftovers(&tree, &base, workload, &skip, &before, &mut problems);
+        report_leftovers(&tree, &base, workload, &skip, &before, &mut problems, &mut kept);
+    }
+    if let Some(folder) = temp {
+        outputs::walk(folder, "", &[], &mut |rel| {
+            kept.insert(format!("the temporary folder, {}", stem_of(rel)));
+        });
     }
     let (reports, case_files) =
         if probed { read_probe_files(&out_dir, &mut problems)? } else { (Vec::new(), Vec::new()) };
@@ -373,20 +439,25 @@ fn run_with(project: &Project, spec: &RunSpec<'_>, progress: &dyn Progress, limi
         io,
         gpu,
         sample,
+        load,
         ok,
         stdout,
         stderr,
         outputs,
         state,
         reports,
+        children,
         case_files,
         problems,
+        kept,
+        outlived,
+        bytecode: keeps_bytecode,
     })
 }
 
 /// The folder a workload runs in (the tree, or a folder of it that `cwd` names) and that folder
 /// relative to the tree (empty for the tree itself).
-fn workload_cwd(tree: &Path, workload: &Workload) -> anyhow::Result<(PathBuf, String)> {
+pub fn workload_cwd(tree: &Path, workload: &Workload) -> anyhow::Result<(PathBuf, String)> {
     let Some(dir) = workload.cwd.as_deref().map(str::trim).filter(|d| !d.is_empty() && *d != ".") else {
         return Ok((tree.to_path_buf(), String::new()));
     };
@@ -418,12 +489,22 @@ fn supervise(
     output: &OutputGuard,
     mut gpu: Option<&mut fa_sys::gpu::Monitor>,
     mut server: Option<&mut Running>,
+    #[cfg(windows)] mut children: Option<&mut fa_sys::sample::ChildMonitor>,
 ) -> fa_sys::proc::Completed {
     let interval = if gpu.is_some() { fa_sys::gpu::POLL_INTERVAL } else { Duration::from_millis(50) };
-    while let Ok(None) = running.wait_timeout(interval) {
+    loop {
+        #[cfg(windows)]
+        let interval = children.as_ref().map_or(interval, |observer| interval.min(observer.interval()));
+        if !matches!(running.wait_timeout(interval), Ok(None)) {
+            break;
+        }
         if output.issue().is_some() || server.as_mut().is_some_and(|s| !matches!(s.try_wait(), Ok(None))) {
             running.kill_tree();
             break;
+        }
+        #[cfg(windows)]
+        if let Some(observer) = &mut children {
+            observer.sample(&running);
         }
         if let Some(monitor) = &mut gpu {
             monitor.sample();
@@ -447,6 +528,24 @@ pub fn exit_ok(sample: &RunSample, allow_failure: bool) -> bool {
         }
 }
 
+/// Most of a run that may go into compiling Python modules before the run is taken again: where runs are
+/// compared with each other, and where one only says how long the program takes.
+pub const COMPARED: f64 = 0.01;
+pub const TOLD: f64 = 0.1;
+
+/// A plain run whose time counts. The first run in a new copy compiles every Python module it imports.
+/// No later run does, and neither does the program where it is installed: such a run is taken again.
+pub fn settled(project: &Project, spec: &RunSpec<'_>, share: f64, progress: &dyn Progress) -> anyhow::Result<Run> {
+    let started = std::time::SystemTime::now();
+    let first = run(project, spec, progress)?;
+    let compiled = project.bytecode.as_deref().map_or(0.0, |folder| bytecode::compile_s(folder, started));
+    if !first.ok || compiled <= first.sample.wall_s * share {
+        return Ok(first);
+    }
+    progress.detail("running again, with the modules compiled");
+    run(project, spec, progress)
+}
+
 /// One run thrown away: caches fill, a JIT warms up. A workload that fails here is not an error
 /// (the runs that count will say so); a reset that cannot run is.
 pub fn warm(project: &Project, tree: &Path, workload: &Workload, hygiene: Hygiene) -> anyhow::Result<()> {
@@ -466,7 +565,7 @@ fn scratch_dir(what: &str) -> PathBuf {
 
 /// The fault for a workload that did not run clean: its exit code, the end of what it printed and
 /// what to do first.
-pub(crate) fn workload_failed(run: &Run, workload: &Workload) -> Fault {
+pub fn workload_failed(run: &Run, workload: &Workload) -> Fault {
     let how = if run.sample.timed_out {
         format!("ran out of time after {}", fa_core::Seconds(run.sample.wall_s).human())
     } else {
@@ -479,7 +578,10 @@ pub(crate) fn workload_failed(run: &Run, workload: &Workload) -> Fault {
     let end = run.output_end(12);
     let end = if end.is_empty() { "it printed nothing".to_string() } else { end };
     let extra = run.problems.first().map(|p| format!(" ({p})")).unwrap_or_default();
-    Fault::new("workload-failed", format!("the workload `{}` {how}{extra}: {end}", workload.name))
+    // A command typed after `--` has no name of its own; the one it is filed under means nothing to a person.
+    let who =
+        if workload.name == "adhoc" { "the command".to_string() } else { format!("the workload `{}`", workload.name) };
+    Fault::new("workload-failed", format!("{who} {how}{extra}: {end}"))
         .hint(format!("run  {}  by hand first, and fix what it reports", workload.run.display()))
 }
 
@@ -521,6 +623,53 @@ pub fn run_counted_tests(
     run_check_inner(project, tree, cmd, timeout, None, true)
 }
 
+/// End of Cargo's options when this check builds into the copy's own target/.
+/// A separate --target-dir argument is equivalent to --target-dir=target.
+/// A program's arguments never select a build directory.
+fn private_cargo_options(args: &[String]) -> Option<usize> {
+    if !Path::new(args.first()?).file_stem()?.to_str()?.eq_ignore_ascii_case("cargo") {
+        return None;
+    }
+    let mut end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let mut options = args[..end].iter().enumerate().skip(1);
+    let mut command = None;
+    let mut private = false;
+    while let Some((at, arg)) = options.next() {
+        let path = match arg.as_str() {
+            "--target-dir" => options.next()?.1.as_str(),
+            "--config" | "--color" | "-Z" | "--manifest-path" | "-m" | "--package" | "-p" | "--exclude"
+            | "--features" | "-F" | "--jobs" | "-j" | "--message-format" | "--profile" | "--target" | "--bin"
+            | "--example" | "--test" | "--bench" | "--artifact-dir" => {
+                options.next()?;
+                continue;
+            }
+            _ if arg.starts_with("--target-dir=") => arg.strip_prefix("--target-dir=")?,
+            _ if arg.starts_with('-') && arg != "-" => continue,
+            _ if at == 1 && arg.starts_with('+') => continue,
+            name if command.is_none() => {
+                command = Some(name);
+                continue;
+            }
+            _ if matches!(command, Some("run" | "r")) => {
+                end = at;
+                break;
+            }
+            _ => continue,
+        };
+        use std::path::Component;
+        if private
+            || !Path::new(path)
+                .components()
+                .filter(|c| *c != Component::CurDir)
+                .eq([Component::Normal("target".as_ref())])
+        {
+            return None;
+        }
+        private = true;
+    }
+    private.then_some(end)
+}
+
 fn run_check_inner(
     project: &Project,
     tree: &Path,
@@ -532,6 +681,24 @@ fn run_check_inner(
     let tree = std::path::absolute(tree).with_context(|| format!("could not resolve {}", tree.display()))?;
     let mut env = crate::copies::env(project, &tree);
     env.push(("CI".to_string(), "1".to_string()));
+    // Recent Cargo can redirect intermediate outputs separately from final
+    // executables. Keep inferred builds private on both sides of a comparison.
+    let mut scoped = None;
+    if let Cmd::Argv(args) = cmd
+        && let Some(end) = private_cargo_options(args)
+    {
+        // Cargo interprets braces in build.build-dir as templates. Checks
+        // run from tree, whose absolute path may contain a sandbox GUID.
+        env.push(("CARGO_BUILD_BUILD_DIR".into(), "target".into()));
+        // A command-line --config outranks the environment. Keep this final
+        // override on the Cargo side of any argument separator.
+        if args[..end].iter().any(|a| a == "--config" || a.starts_with("--config=")) {
+            let mut args = args.clone();
+            args.splice(end..end, ["--config".into(), "build.build-dir=\"target\"".into()]);
+            scoped = Some(Cmd::Argv(args));
+        }
+    }
+    let cmd = scoped.as_ref().unwrap_or(cmd);
     if let Some((spec, out_dir)) = probe {
         let out_dir =
             std::path::absolute(out_dir).with_context(|| format!("could not resolve {}", out_dir.display()))?;
@@ -577,6 +744,7 @@ pub fn probe_command(
     if !workload.reset.is_empty() || !workload.outputs.is_empty() {
         let mut problems = Vec::new();
         prepare(
+            project,
             tree,
             &cwd,
             workload,
@@ -599,7 +767,7 @@ pub fn probe_command(
 
 /// Does to a tree what `hygiene` says, before something is run in it: the same steps a run of
 /// `workload` begins with. Returns what could not be done cleanly, in plain words.
-pub(crate) fn tidy(
+pub fn tidy(
     project: &Project,
     tree: &Path,
     workload: &Workload,
@@ -613,12 +781,13 @@ pub(crate) fn tidy(
     let timeout = workload.timeout.map_or(DEFAULT_TIMEOUT, |s| s.duration());
     let mut problems = Vec::new();
     let skip = skip_folders(&project.links());
-    prepare(&tree, &cwd, workload, hygiene, &env, &skip, timeout, &mut problems, progress)?;
+    prepare(project, &tree, &cwd, workload, hygiene, &env, &skip, timeout, &mut problems, progress)?;
     Ok(problems)
 }
 
 #[allow(clippy::too_many_arguments, reason = "one private helper that keeps run_with readable")]
 fn prepare(
+    project: &Project,
     tree: &Path,
     cwd: &Path,
     workload: &Workload,
@@ -630,7 +799,7 @@ fn prepare(
     progress: &dyn Progress,
 ) -> anyhow::Result<()> {
     if hygiene.restore_tracked {
-        restore_tracked(tree, None, progress)?;
+        restore_tracked(tree, None, project.bytecode.as_deref(), progress)?;
     }
     if hygiene.remove_outputs && !workload.outputs.is_empty() {
         let base = rel_to(tree, cwd);
@@ -697,16 +866,40 @@ fn git_in(tree: &Path) -> anyhow::Result<impl Fn(&[&str]) -> Command + use<>> {
 /// The list comes from what git sees by file stat (`diff-files`) and by the index (`diff-index`),
 /// not from `git diff`: that one reads files through the line-ending rules and says nothing when
 /// only the line endings changed. A file that was only touched is put back too, which is harmless.
+/// The byte code in the folder `bytecode` that came from a file that is put back goes with it.
 fn restore_tracked(
     tree: &Path,
     inventory: Option<&[String]>,
+    bytecode: Option<&Path>,
     progress: &dyn Progress,
 ) -> anyhow::Result<Option<std::collections::BTreeSet<String>>> {
+    if let Some(state) = indexed_state(tree) {
+        let changes = tracked_changes(tree, &state);
+        if changes.is_empty() && state.same_commit() {
+            return Ok(inventory.and_then(|skip| untracked_files(tree, skip)));
+        }
+        // Even when the branch moved, Git needs to be told about rewrites hidden by the index.
+        for change in changes {
+            if let Change::Hidden(name) = change {
+                reveal(tree, name)?;
+            }
+        }
+    } else if let Some(sealed) = fa_sys::git::Sealed::of(tree) {
+        // The first run in a private copy: Git need not check its own untouched checkout.
+        if !sealed.complete {
+            for name in &sealed.hidden {
+                reveal(tree, name)?;
+            }
+        } else if let Some(state) = sealed_state(tree, sealed) {
+            remember(tree, Some(state));
+            return Ok(inventory.and_then(|skip| untracked_files(tree, skip)));
+        }
+    }
+    forget_clean(tree);
     let git = git_in(tree)?;
     let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let worktree = git(&["diff-files", "--name-only", "-z", "--no-renames", "--relative"]).spawn()?;
     let index = git(&["diff-index", "--cached", "--name-only", "-z", "--no-renames", "--relative", "HEAD"]).spawn()?;
-    let before = inventory.and_then(|skip| untracked_files(tree, skip));
     for query in [worktree, index] {
         let listed = query.wait();
         if !listed.success() {
@@ -715,7 +908,8 @@ fn restore_tracked(
         names.extend(listed.stdout.split('\0').filter(|n| !n.is_empty()).map(str::to_string));
     }
     if names.is_empty() {
-        return Ok(before);
+        remember_clean(tree, &git);
+        return Ok(inventory.and_then(|skip| untracked_files(tree, skip)));
     }
     let all: Vec<&str> = names.iter().map(String::as_str).collect();
     let restored =
@@ -727,27 +921,220 @@ fn restore_tracked(
         anyhow::bail!("git could not put back the files in {}: {}", tree.display(), restored.failure_summary(6));
     }
     progress.detail(&format!("put back {} file(s) that git tracks", names.len()));
+    if let Some(folder) = bytecode {
+        bytecode::forget(folder, tree, &all);
+    }
+    // Recorded only when git now says that nothing differs. Without a record the seal of the copy would
+    // be asked again before every run, and it can only say that these files are not the ones it knew.
+    let clean = [
+        &["diff-files", "--quiet", "--no-renames"][..],
+        &["diff-index", "--quiet", "--cached", "--no-renames", "HEAD"][..],
+    ];
+    if clean.iter().all(|query| git(query).run().is_ok_and(|done| done.success())) {
+        remember_clean(tree, &git);
+    }
     Ok(inventory.and_then(|skip| untracked_files(tree, skip)))
+}
+
+// ---------------------------------------------------------------------------------- clean state
+
+/// What a tree looked like the last time git confirmed that every tracked file matches HEAD.
+///
+/// Keeping the stamps here lets the next run in the same tree skip four git processes when nothing
+/// moved: on Windows each of them costs more than a short workload's whole start-up. The stamp is
+/// stricter than git's own test, which on Windows is the size and the modification time: a tool
+/// that rewrites a file and puts its time back is seen here ([`Stamp`]) and pointed out to git.
+#[derive(Debug)]
+struct CleanState {
+    /// Only while the index and HEAD are unchanged can the recorded stamps reveal rewrites.
+    index: Stamp,
+    head: Stamp,
+    /// HEAD may name a branch that moves without rewriting HEAD or the index.
+    reference: Option<HeadRef>,
+    /// Every tracked file with its stamp, and its content hash when the stamp alone cannot be
+    /// trusted ([`Stamp::exact`]).
+    tracked: std::collections::HashMap<String, (Stamp, Option<String>)>,
+}
+
+#[derive(Debug)]
+enum HeadRef {
+    Detached,
+    Branch(PathBuf, Stamp),
+}
+
+impl HeadRef {
+    /// A direct commit or a loose branch pointing at one. Leave packed and indirect refs to Git.
+    fn read(tree: &Path) -> Option<Self> {
+        let git = tree.join(".git");
+        let is_id = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+        if is_id(head.trim_end()) {
+            return Some(Self::Detached);
+        }
+        let name = head.trim_end().strip_prefix("ref: refs/heads/")?;
+        if name.contains(['\\', ':']) || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        let path = git.join("refs/heads").join(name);
+        let stamp = Stamp::of(&path).filter(|s| s.exact)?;
+        is_id(std::fs::read_to_string(&path).ok()?.trim_end()).then_some(Self::Branch(path, stamp))
+    }
+}
+
+impl CleanState {
+    /// Called only after checking HEAD and the index. On a coarse clock ask Git again.
+    fn same_commit(&self) -> bool {
+        self.head.exact
+            && self.index.exact
+            && match &self.reference {
+                Some(HeadRef::Detached) => true,
+                Some(HeadRef::Branch(path, stamp)) => Stamp::of(path) == Some(*stamp),
+                None => false,
+            }
+    }
+}
+
+fn clean_states() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<CleanState>>> {
+    static STATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<CleanState>>>,
+    > = std::sync::OnceLock::new();
+    STATES.get_or_init(Default::default)
+}
+
+/// The state of a private copy that is still as Git made it (see [`fa_sys::git::Sealed`]).
+fn sealed_state(tree: &Path, sealed: fa_sys::git::Sealed) -> Option<CleanState> {
+    Some(CleanState {
+        index: Stamp::of(&tree.join(".git/index"))?,
+        head: Stamp::of(&tree.join(".git/HEAD"))?,
+        reference: Some(HeadRef::read(tree)?),
+        tracked: sealed.files.into_iter().map(|(name, file)| (name, (file.stamp, None))).collect(),
+    })
+}
+
+fn remember(tree: &Path, state: Option<CleanState>) {
+    if let Ok(mut states) = clean_states().lock() {
+        match state {
+            Some(state) => states.insert(tree.to_path_buf(), std::sync::Arc::new(state)),
+            None => states.remove(tree),
+        };
+    }
+}
+
+/// Records `tree` as clean. Call only right after git said so or put back all it had listed. Failing to record is not an error:
+/// the next run asks git again.
+fn remember_clean(tree: &Path, git: &dyn Fn(&[&str]) -> Command) {
+    let recorded = (|| {
+        let (index, head) = (Stamp::of(&tree.join(".git/index"))?, Stamp::of(&tree.join(".git/HEAD"))?);
+        let reference = HeadRef::read(tree);
+        let listed = git(&["ls-files", "-z"]).run().ok()?;
+        if !listed.success() {
+            return None;
+        }
+        let names: Vec<&str> = listed.stdout.split('\0').filter(|n| !n.is_empty()).collect();
+        let tracked = names
+            .into_par_iter()
+            .map(|name| {
+                let path = tree.join(name);
+                // A tracked link, a submodule or a missing file: leave this tree to git.
+                let at = Stamp::of(&path)?;
+                let hash = if at.exact { None } else { Some(fa_sys::fs::hash_file(&path).ok()?) };
+                Some((name.to_string(), (at, hash)))
+            })
+            .collect::<Option<_>>()?;
+        // The index must not have moved while the files were read.
+        (Stamp::of(&tree.join(".git/index"))? == index).then_some(CleanState { index, head, reference, tracked })
+    })();
+    remember(tree, recorded);
+}
+
+/// The recorded state of `tree` when the index and HEAD are still the ones it was recorded with.
+fn indexed_state(tree: &Path) -> Option<std::sync::Arc<CleanState>> {
+    let state = clean_states().lock().ok()?.get(tree).cloned()?;
+    (Stamp::of(&tree.join(".git/index")) == Some(state.index) && Stamp::of(&tree.join(".git/HEAD")) == Some(state.head))
+        .then_some(state)
+}
+
+fn recorded_state(tree: &Path) -> Option<std::sync::Arc<CleanState>> {
+    indexed_state(tree).filter(|state| state.same_commit())
+}
+
+#[derive(Debug)]
+enum Change<'a> {
+    CheckWithGit,
+    Hidden(&'a str),
+}
+
+/// Check every tracked file once. A single change used to force a second, sequential scan for
+/// rewrites that Git cannot see. Finish all reads before touching any timestamps.
+fn tracked_changes<'a>(tree: &Path, state: &'a CleanState) -> Vec<Change<'a>> {
+    state
+        .tracked
+        .par_iter()
+        .filter_map(|(name, (at, hash))| {
+            let path = tree.join(name);
+            match Stamp::of(&path) {
+                Some(now) if now.hides_a_change_from(at) => Some(Change::Hidden(name)),
+                Some(now) if now == *at => {
+                    let expected = hash.as_ref()?;
+                    match fa_sys::fs::hash_file(&path) {
+                        Ok(actual) if &actual == expected => None,
+                        Ok(_) => Some(Change::Hidden(name)),
+                        Err(_) => Some(Change::CheckWithGit),
+                    }
+                }
+                _ => Some(Change::CheckWithGit),
+            }
+        })
+        .collect()
+}
+
+/// Makes git look at a file rewritten with the same size and modification second.
+///
+/// To git such a file is untouched: it is not listed as changed, and neither `restore` nor a
+/// forced checkout writes it. Another modification time is enough for git to put it back.
+fn reveal(tree: &Path, name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || cfg!(windows) && name.contains(':') {
+        anyhow::bail!("invalid tracked path: {name}");
+    }
+    let mut path = tree.to_path_buf();
+    let mut parts = Path::new(name).components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(part) = part else {
+            anyhow::bail!("expected a tracked path inside the private copy: {name}");
+        };
+        path.push(part);
+        if parts.peek().is_some() {
+            let folder = path.symlink_metadata()?;
+            anyhow::ensure!(folder.is_dir() && !folder.is_symlink(), "{name} is behind a link and cannot be put back");
+        }
+    }
+    Stamp::reveal_to_git(&path)
+        .map_err(|e| anyhow::anyhow!("{name} was rewritten by the command and cannot be put back: {e}"))
+}
+
+/// Stops trusting what was recorded for `tree`.
+fn forget_clean(tree: &Path) {
+    remember(tree, None);
 }
 
 /// Every file of `tree` that git does not track and that is not under a link (the files of `skip`
 /// are links), by path relative to the tree. `None` when git cannot say.
 fn untracked_files(tree: &Path, skip: &[String]) -> Option<std::collections::BTreeSet<String>> {
+    let mut skipped: Vec<String> = skip.to_vec();
+    skipped.push(".fast-task".to_string());
+    let walk =
+        |keep: &(dyn Fn(&str) -> bool + Sync)| outputs::walk_wide(tree, "", &skipped, keep).into_iter().collect();
+    // The list git gave when it last confirmed the tree clean is still right while the index is.
+    if let Some(state) = indexed_state(tree) {
+        return Some(walk(&|rel| !state.tracked.contains_key(rel)));
+    }
     let git = git_in(tree).ok()?;
     let listed = git(&["ls-files", "-z"]).run().ok()?;
     if !listed.success() {
         return None;
     }
     let tracked: std::collections::HashSet<&str> = listed.stdout.split('\0').filter(|n| !n.is_empty()).collect();
-    let mut skipped: Vec<String> = skip.to_vec();
-    skipped.push(".fast-task".to_string());
-    let mut files = std::collections::BTreeSet::new();
-    outputs::walk(tree, "", &skipped, &mut |rel| {
-        if !tracked.contains(rel) {
-            files.insert(rel.to_string());
-        }
-    });
-    Some(files)
+    Some(walk(&|rel| !tracked.contains(rel)))
 }
 
 /// Of `files` (relative to the tree), those that the ignore rules inside the tree cover. The user's
@@ -774,31 +1161,64 @@ fn ignored_by_project(tree: &Path, files: &[&String]) -> std::collections::BTree
 /// In particular, results under out/, dist/ or build/ still need a declaration.
 fn scratch_file(rel: &str) -> bool {
     let path = format!("/{rel}");
-    [
-        "/.gradle/",
-        "/build/tmp/",
-        // What Gradle compiles on the way to a run: class files and its own bookkeeping.
-        "/build/classes/",
-        "/build/kotlin/",
-        "/build/resources/",
-        "/build/generated/",
-        "/build/libs/",
-        "/build/scripts/",
-        "/build/install/",
-        "/.kotlin/",
-        "/.cache/",
-        "/.pytest_cache/",
-        "/.mypy_cache/",
-        "/.ruff_cache/",
-        "/.zig-cache/",
-        // Cargo's build folder, whatever the profile or target triple.
-        "/target/",
-        // SwiftPM's build folder.
-        "/.build/",
-    ]
-    .iter()
-    .any(|part| path.contains(part))
+    SCRATCH.iter().any(|part| path.contains(part))
         || (path.contains("/__pycache__/") && (path.ends_with(".pyc") || path.ends_with(".pyo")))
+}
+
+/// Folders where build tools and test runners keep files between runs.
+const SCRATCH: [&str; 17] = [
+    "/.gradle/",
+    "/build/tmp/",
+    // What Gradle compiles on the way to a run: class files and its own bookkeeping.
+    "/build/classes/",
+    "/build/kotlin/",
+    "/build/resources/",
+    "/build/generated/",
+    "/build/libs/",
+    "/build/scripts/",
+    "/build/install/",
+    "/.kotlin/",
+    "/.cache/",
+    "/.pytest_cache/",
+    "/.mypy_cache/",
+    "/.ruff_cache/",
+    "/.zig-cache/",
+    // Cargo's build folder, whatever the profile or target triple.
+    "/target/",
+    // SwiftPM's build folder.
+    "/.build/",
+];
+
+/// The names a program finds the system's temporary folder by.
+const TEMP_NAMES: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+
+/// The part of a scratch file's name that is the same in every run: the letters the first folder
+/// (or the file) starts with. Python's `tmpab12cd` is only a `tmp`.
+fn stem_of(rel: &str) -> String {
+    let first = rel.split('/').next().unwrap_or(rel);
+    let letters: String = first.chars().take_while(|c| c.is_alphabetic()).collect();
+    if letters.is_empty() || letters.starts_with("tmp") { "tmp".to_string() } else { letters }
+}
+
+/// The files in the cache folder of every linked `node_modules`. The rest of a linked folder is never
+/// walked, but this one is where build tools keep what a later run reads back.
+fn linked_caches(tree: &Path, links: &[String]) -> std::collections::BTreeSet<String> {
+    let mut files = std::collections::BTreeSet::new();
+    for link in links.iter().filter(|l| l.rsplit('/').next() == Some("node_modules")) {
+        let rel = format!("{link}/.cache");
+        outputs::walk(&tree.join(&rel), &rel, &[], &mut |file| {
+            files.insert(file.to_string());
+        });
+    }
+    files
+}
+
+/// Which cache a scratch file belongs to: the known folder it is in and the first name below it.
+fn cache_of(rel: &str) -> Option<String> {
+    let path = format!("/{rel}");
+    let (at, part) = SCRATCH.iter().filter_map(|part| path.find(part).map(|at| (at, part))).min()?;
+    let below = &path[at + part.len()..];
+    Some(format!("{}{}", &path[1..at + part.len()], stem_of(below)))
 }
 
 /// Report new undeclared results, including those hidden from Git. These
@@ -810,6 +1230,7 @@ fn report_leftovers(
     skip: &[String],
     before: &std::collections::BTreeSet<String>,
     problems: &mut Vec<String>,
+    kept: &mut std::collections::BTreeSet<String>,
 ) {
     let Some(after) = untracked_files(tree, skip) else { return };
     let declared: std::collections::BTreeSet<String> =
@@ -817,6 +1238,7 @@ fn report_leftovers(
     let fresh: Vec<&String> = after.iter().filter(|f| !before.contains(*f) && !declared.contains(*f)).collect();
     let scratch: Vec<_> = fresh.iter().copied().filter(|f| scratch_file(f)).collect();
     let ignored = ignored_by_project(tree, &scratch);
+    kept.extend(ignored.iter().filter_map(|f| cache_of(f)));
     let fresh: Vec<&String> = fresh.into_iter().filter(|f| !ignored.contains(*f)).collect();
     if fresh.is_empty() {
         return;
@@ -868,6 +1290,12 @@ fn write_probe(
     }
     if server {
         spec.stop_file = Some(out_dir.join("stop").to_string_lossy().into_owned());
+    }
+    // The command starts right after this.
+    if spec.mode == fa_core::protocol::ProbeMode::Profile {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        spec.started_us = u64::try_from(now.as_micros()).ok();
+        spec.starter = Some(std::process::id());
     }
     let file = out_dir.join("spec.json");
     fa_sys::fs::write_atomic(&file, &serde_json::to_vec_pretty(&spec)?)?;
@@ -936,7 +1364,14 @@ fn state_dump(
         Ok(running) => running,
         Err(error) => return failed(format!("could not run it: {error:#}")),
     };
-    let done = supervise(running, &output, None, None);
+    let done = supervise(
+        running,
+        &output,
+        None,
+        None,
+        #[cfg(windows)]
+        None,
+    );
     if let Some(issue) = output.issue() {
         problems.push(output_problem(&format!("the state command `{command}`"), issue));
     }
@@ -1070,7 +1505,14 @@ fn run_server(setup: &ServerSetup<'_>, problems: &mut Vec<String>, progress: &dy
             .stderr_file(&drive_err)
             .watch_output(&output)
             .spawn()?;
-        let done = supervise(driving, &output, None, Some(&mut running));
+        let done = supervise(
+            driving,
+            &output,
+            None,
+            Some(&mut running),
+            #[cfg(windows)]
+            None,
+        );
         let ok = exit_ok(&done.sample, workload.allow_failure);
         if done.sample.timed_out {
             problems.push("the drive command ran out of time and was stopped".to_string());
@@ -1118,7 +1560,14 @@ fn run_server(setup: &ServerSetup<'_>, problems: &mut Vec<String>, progress: &dy
         exit_code,
         timed_out: drive_timed_out || done.sample.timed_out,
     };
-    Ok(Outcome { sample, ok, io: done.io, processes: done.processes, peak_resident_bytes: done.peak_resident_bytes })
+    Ok(Outcome {
+        sample,
+        ok,
+        io: done.io,
+        processes: done.processes,
+        peak_resident_bytes: done.peak_resident_bytes,
+        outlived: Some(Duration::ZERO),
+    })
 }
 
 /// Waits until every ready signal that is set has come; with none set, until the server has

@@ -168,7 +168,9 @@ function startsDeclaration(code: string, at: number): boolean {
 }
 
 function parameters(list: string, type: string): Parameter[] | undefined {
-  const pattern = new RegExp(String.raw`^\s*(?:required\s+)?(?:final\s+)?(${type})\s+(${IDENT})\s*(?:=[^]*)?$`);
+  const pattern = new RegExp(
+    String.raw`^\s*(?:required\s+)?(?:final\s+)?(${type})\s+(${IDENT})\s*(?:=[^]*)?$`,
+  );
   const params: Parameter[] = [];
   for (const part of commaList(list)) {
     const group = /^\s*([[{])([^]*)[\]}]\s*$/.exec(part);
@@ -239,14 +241,16 @@ type Body = { name: string; open: number; close: number; extended: boolean };
 /** The file's plain classes, those holding only scalars first. */
 function plainClasses(code: string): { classes: Plain[]; bodies: Body[] } {
   const bodies: Body[] = [];
-  for (const match of code.matchAll(/(?<![\w$.])((?:abstract|sealed|base|final|interface|mixin)\s+)?class\s+([A-Za-z_$][\w$]*)([^{;]*)\{/g)) {
+  for (const match of code.matchAll(
+    /(?<![\w$.])((?:abstract|sealed|base|final|interface|mixin)\s+)?class\s+([A-Za-z_$][\w$]*)([^{;]*)\{/g,
+  )) {
     const open = match.index + match[0].length - 1;
     const close = closing(code, open);
     if (close < 0) continue;
     bodies.push({ name: match[2]!, open, close, extended: !!match[1] || !!match[3]!.trim() });
   }
   const classes: Plain[] = [];
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const body of bodies) {
       if (body.extended || classes.some((c) => c.name === body.name)) continue;
@@ -338,7 +342,8 @@ function scan(text: string, file: string): Found[] {
   const found: Found[] = [];
   for (const match of code.matchAll(head)) {
     const level = advance(match.index);
-    const inside = level === 1 ? bodies.find((b) => b.open < match.index && match.index < b.close) : undefined;
+    const inside =
+      level === 1 ? bodies.find((b) => b.open < match.index && match.index < b.close) : undefined;
     if (level && !inside) continue;
     // A method needs an object that can be rebuilt as its receiver.
     if (inside && !classes.some((c) => c.name === inside.name)) continue;
@@ -431,7 +436,9 @@ function converters(classes: Plain[], readers: boolean): string {
       `${c.name} __faRead_${c.name}(Object? value) {`,
       `  if (value is! Map || value.length != ${c.fields.length}) __faFail();`,
       `  return ${c.name}(${c.fields
-        .map((f) => (f.named ? `${f.name}: ` : '') + read(f.type, `value['${f.name.replace(/\$/g, '\\$')}']`))
+        .map(
+          (f) => (f.named ? `${f.name}: ` : '') + read(f.type, `value['${f.name.replace(/\$/g, '\\$')}']`),
+        )
         .join(', ')});`,
       '}',
     ]),
@@ -595,7 +602,16 @@ function instrument(text: string, file: string, target: Binding, mode: ProbeMode
     ...(mode === 'record' ? recording(fn) : replaying(fn)),
     '}',
   ].join('\n');
-  const support = ['', '', converters(fn.classes, mode === 'replay'), '', SHARED, '', mode === 'record' ? RECORD : REPLAY, ''].join('\n');
+  const support = [
+    '',
+    '',
+    converters(fn.classes, mode === 'replay'),
+    '',
+    SHARED,
+    '',
+    mode === 'record' ? RECORD : REPLAY,
+    '',
+  ].join('\n');
   // A method's wrapper belongs inside its class; a function's can follow the file.
   const at = fn.owner ? fn.after : text.length;
 

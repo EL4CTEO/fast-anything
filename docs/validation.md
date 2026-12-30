@@ -1,6 +1,12 @@
 # Local validation
 
-## V4 studies
+## Private macOS check
+
+In a private development checkout, open **Actions → Private macOS check → Run workflow** and select Apple Silicon (`macos-26`) or Intel (`macos-26-intel`). Each manual run uses one GitHub-hosted Mac for up to 15 minutes. Check the account’s included usage before starting. The workflow never publishes a package or a release. Pushes to the private repository skip the public build and release jobs.
+
+The check verifies native binaries, reports and resource limits, runs memory checks and installs the local package to exercise the CLI, MCP, apply and undo. It uses a release build without link-time optimization for faster compilation. A pass covers the selected architecture and tests only. It does not establish a release benchmark or validate graphics hardware. Cross-compiling on another OS cannot replace the native check.
+
+## V4 preview
 
 Start with the [V4 studies](v4-benchmarks.md). They include the 12-project scanner comparison, separate code changes timed end to end, a historical memory leak, verified delivery sizes and a rejected Blender trial. The [interactive page](benchmarks/v4-real.html) works offline. Historical sections below refer to their listed versions.
 
@@ -158,7 +164,7 @@ Original-against-original noise was high, from 32% to 42%. The improvements clea
 
 ## Install check
 
-The package test installs the local archive in a fresh directory, starts the CLI and connects an MCP client over stdio. It checks all 15 tool names and all four skills. On the invoice example it verifies two functions, requests context for the winner, compares CLI and MCP diffs, and checks the report before applying and undoing the patch. It compares the final source bytes with the original and runs the command again.
+The package test installs the local archive in a fresh directory, starts the CLI and connects an MCP client over stdio. It checks the 14 default tool names and all five skills. On the invoice example it verifies two functions, requests context for the winner, compares CLI and MCP diffs, and checks the report before applying and undoing the patch. It compares the final source bytes with the original and runs the command again.
 
 ## Check the build
 

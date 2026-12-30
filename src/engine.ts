@@ -1,126 +1,137 @@
-import { existsSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import {
-  symbolId,
-  type Command,
-  type Attempt,
-  type Scan,
-  type Session,
-  type Result,
-  type Choice,
-  type Search,
-  type ReviewPlan,
-  searchFields,
-  type View,
-  type Options,
-  type Progress,
-  artifactFields,
-  checkFields,
-  options,
-  version,
-} from './model.js';
-import { atomic, bin, errorText, hash, launchEditor, tools, worker } from './system.js';
-import { coverage, integrate, language, languageInfo, protectedSource } from './languages.js';
-import { snapshot, copy } from './checkout.js';
-import { Vault, commit, diagnoseExcludedProgram, git, safe } from './workspace.js';
-import { plan, brief, targets } from './planner.js';
-import { recipe } from './recipes.js';
-import { question, advise } from './advisor.js';
-import { nonce } from './system.js';
-import { focusContext, opportunity, priorities } from './insights.js';
-import { guide } from './guidance.js';
-import { report } from './report.js';
-import { consistentReview } from './checks/binding.js';
-import { explainTradeoffs } from './decision.js';
+import type { Attempt, Plan, Choice, Command, Options, Progress, Session, View } from './model.js';
+import type { Deadline } from './engine/state.js';
+import type { Experiment } from './optimizer.js';
+import { Vault, MissingEdit } from './workspace.js';
+import { excerpt, missingEdit } from './engine/draft-context.js';
+import { advise, question } from './advisor.js';
 import { architecture } from './architecture.js';
-import { rankWithMemory } from './performance-memory.js';
 import {
-  choose,
-  experiments,
+  wholeFile,
+  artifactKeys,
+  rebuildHint,
+  checkKeys,
+  missingReplay,
+  searchKeys,
+  symbolId,
+  unrecorded,
+} from './meta.js';
+import { atomic, errorText, hash, launchEditor, nonce } from './system.js';
+import {
+  best,
+  checkpoint,
+  currentAttempt,
+  elapsed,
+  inherited,
+  requestedGoal,
+  select,
+  quote,
+  VerificationTimeout,
+  verificationReply,
+  visibleScan,
+} from './engine/state.js';
+import { brief, plan, targets } from './planner.js';
+import { caps } from './limits.js';
+import { checked } from './lazy.js';
+import { confirmationRequired, startConfirmation, stopConfirmation } from './confirmation.js';
+import { consistentReview } from './checks/binding.js';
+import { copy } from './checkout.js';
+import { searchCoverage } from './engine/coverage.js';
+import { doctorView, historyView, languagesView } from './engine/overview.js';
+import {
   editorExperiment,
+  experiments,
   flexible,
-  splitTrial,
-  recombine,
-  searchSettings,
   objective,
+  queueSplits,
   rankedTradeoffs,
+  recombine,
+  sameObjective,
+  searchSettings,
+  splitTrial,
   resumeOptions,
-  type Experiment,
 } from './optimizer.js';
-import { caps, sameCaps, enforceLimits, needsGraphics } from './limits.js';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { explainTradeoffs } from './decision.js';
+import { focusContext } from './insights.js';
+import { guide } from './guidance.js';
+import { join } from 'node:path';
+import { assertWholeVerify, notFor, ProblemError, unsupported } from './problems.js';
+import { language, projectFiles, protectedSource, sourceSpelling } from './languages.js';
+import { action } from './commands.js';
+import { rankWithMemory } from './performance-memory.js';
+import { recipe } from './recipes.js';
+import { report } from './report.js';
+import type { Host } from './engine/state.js';
+import {
+  budgetOptions,
+  budgetReason,
+  budgetResult,
+  estimateVerification,
+  secondsLeft,
+  VerificationBudgetStop,
+  verificationPreflight,
+  type VerificationBudget,
+} from './engine/verification-budget.js';
 
-export function best(s: Session) {
-  return choose(s);
-}
-type Deadline = { start: number; timer: AbortController; search: Search; user?: AbortSignal };
-// A synchronous planner or Git operation can occupy the event loop long
-// enough to delay the timer. Check the monotonic clock at phase boundaries.
-function checkpoint(clock?: Deadline) {
-  if (!clock) return;
-  if (performance.now() - clock.start >= clock.search.budget * 1000) clock.timer.abort();
-  clock.timer.signal.throwIfAborted();
-}
-function elapsed(clock: Deadline) {
-  return Math.round(performance.now() - clock.start) / 1000;
-}
-function request(s: Session, state: string) {
-  return {
-    state,
-    base: join(state, 'base'),
-    argv: s.execution?.argv ?? s.request.argv,
-    jsBuild: s.execution?.build,
-    jsCheck: s.execution?.typecheck,
-    jsImports: s.execution?.imports,
-    jsConfig: s.execution?.config,
-    jsLinks: s.modules,
-    whole: s.request.whole || !!s.scan.callReplay,
-    profileCommand: s.request.profileCommand,
-    test: s.execution?.test ?? s.request.test,
-    workload: s.request.workload,
-    goal: s.objective?.goal ?? s.search?.goal,
-    slowdown: (s.objective ?? s.search)?.slowdown,
-  };
-}
-// Older interrupted sessions can contain the scan request before any
-// attempt or search metadata was saved. Preserve the requested limits.
-function inherited(s: Session) {
-  return s.objective ?? objective(s.search ?? s.request ?? {});
-}
-function requestedGoal(current: NonNullable<Session['objective']>, o: Options) {
-  if (!o.goal || (o.goal === current.goal && o.slowdown === undefined)) return { ...current, ...caps(o) };
-  return { ...caps(current), ...objective(o) };
-}
-function currentAttempt(s: Session) {
-  return s.currentAttempt ? s.attempts.find((a) => a.id === s.currentAttempt) : s.attempts.at(-1);
-}
-function select(s: Session, id?: string) {
-  const a = id ? s.attempts.find((a) => a.id === id) : currentAttempt(s);
-  if (!a) throw new Error('No matching attempt. Run prepare first.');
-  return a;
-}
-function visibleScan(data: Scan) {
-  const { flame: _, links: _links, ...other } = data;
-  const hot = data.hot.slice(0, 12);
-  const primary = data.level === 'workload' ? [] : priorities(data).slice(0, 5);
-  for (const h of primary) if (!hot.includes(h)) hot.push(h);
-  const opportunities = primary.map((h) => opportunity(data, h));
-  for (const row of data.hot.slice(12))
-    if (hot.length < 18 && row.rewrites?.length && !hot.includes(row)) hot.push(row);
-  return { ...other, flame: [], hot, opportunities, issues: data.issues.slice(0, 10) };
-}
-export class Engine {
+export { best } from './engine/state.js';
+
+export class Engine implements Host {
   readonly vault: Vault;
   readonly progress: Progress;
   readonly signal?: AbortSignal;
-  constructor(root: string, progress: Progress = () => {}, signal?: AbortSignal) {
+  readonly budgetDeadline?: number;
+  constructor(
+    root: string,
+    progress: Progress = () => {},
+    signal?: AbortSignal,
+    inventory = false,
+    budgetDeadline?: number,
+    readonly budgetSignal?: AbortSignal,
+  ) {
+    this.budgetDeadline = budgetDeadline;
     this.signal = signal;
-    this.vault = new Vault(root);
+    this.vault = new Vault(root, undefined, inventory);
     this.progress = progress;
   }
   async execute(command: Command, input: Options = {}): Promise<View> {
+    try {
+      return await this.run(command, input);
+    } catch (error) {
+      // Name the person's own files, not the private copy the command ran in.
+      if (error instanceof Error && typeof error.message === 'string') {
+        const own = this.vault.own(error.message);
+        if (own !== error.message)
+          try {
+            error.message = own;
+          } catch {
+            // a read-only message stays as it is
+          }
+      }
+      throw error;
+    }
+  }
+  private async run(command: Command, input: Options = {}): Promise<View> {
     this.signal?.throwIfAborted();
-    if (command !== 'optimize' && Object.keys(input).some((k) => Object.hasOwn(searchFields, k)))
-      throw new Error('Use --objectives, --no-memory and --autonomous with optimize.');
+    if (input.edits !== undefined && command !== 'verify') throw new Error(notFor(command, 'edits'));
+    if (input.lines !== undefined && command !== 'context') throw new Error(notFor(command, 'lines'));
+    if (command === 'verify' && input.whole) {
+      assertWholeVerify(input);
+    } else if (
+      (input.edits !== undefined || input.lines !== undefined) &&
+      (!input.session || !input.attempt)
+    )
+      throw new Error('Name both the session and attempt returned by prepare for draft edits or lines.');
+    if (command === 'verify' && input.confirm && (!input.session || (!input.whole && !input.attempt)))
+      throw new Error(
+        'Use verify --confirm with a session and an explicit attempt or whole-command edit, or use optimize --confirm.',
+      );
+    if (
+      command !== 'optimize' &&
+      Object.keys(input).some((k) => searchKeys.has(k) && !(command === 'verify' && k === 'confirm'))
+    )
+      throw new Error(
+        'Use --objectives, --no-memory and --autonomous with optimize. Confirmation requires optimize or verify.',
+      );
     if (command === 'check') {
       const { runChecks } = await import('./checks/index.js');
       return guide(
@@ -138,20 +149,18 @@ export class Engine {
     }
     if (
       Object.keys(input).some(
-        (key) =>
-          Object.hasOwn(checkFields, key) &&
-          (command !== 'optimize' || !['checks', 'planHash'].includes(key)),
+        (key) => checkKeys.has(key) && (command !== 'optimize' || !['checks', 'planHash'].includes(key)),
       )
     )
       throw new Error('Use --checks, --only, --dry-run or --plan-hash with check.');
     const artifactGoal = input.goal === 'size' || input.goal === 'cost';
     const isArtifact = command === 'size' || (command === 'optimize' && artifactGoal);
     if (isArtifact) {
-      const clean = options.parse(input);
+      const clean = checked(input);
       if (command === 'size' && clean.goal)
         throw new Error('Use size to measure, or optimize --goal size|cost to create copies.');
       for (const [key, value] of Object.entries(clean)) {
-        if (value !== undefined && key !== 'goal' && !Object.hasOwn(artifactFields, key))
+        if (value !== undefined && key !== 'goal' && !artifactKeys.has(key))
           throw new Error('Artifact checks do not run project commands. Remove the ' + key + ' option.');
       }
       const { analyzeSize } = await import('./size/index.js');
@@ -161,13 +170,38 @@ export class Engine {
       });
       return guide(await (command === 'size' ? run() : this.measure(run)));
     }
-    if (
-      artifactGoal ||
-      Object.entries(input).some(([k, v]) => v !== undefined && Object.hasOwn(artifactFields, k))
-    )
+    if (artifactGoal || Object.entries(input).some(([k, v]) => v !== undefined && artifactKeys.has(k)))
       throw new Error('Use size --artifact PATH or optimize --goal size|cost --artifact PATH.');
+    if ((command === 'verify' || command === 'go') && input.budget !== undefined) {
+      const clean = checked(input);
+      const deadline = performance.now() + clean.budget! * 1000;
+      const timer = AbortSignal.timeout(clean.budget! * 1000);
+      const signal = this.signal ? AbortSignal.any([this.signal, timer]) : timer;
+      const timed = new Engine(this.vault.root, this.progress, signal, false, deadline, timer);
+      try {
+        const view = await timed.perform(command, clean);
+        this.signal?.throwIfAborted();
+        return guide(view);
+      } catch (error) {
+        this.signal?.throwIfAborted();
+        if (!timer.aborted && !(error instanceof VerificationTimeout)) throw error;
+        return {
+          action: command,
+          session: clean.session,
+          outcome: 'inconclusive',
+          summary: 'Time budget exhausted. Inspect saved status before retrying. No winner inferred.',
+          ...(clean.session
+            ? {
+                actions: [
+                  action('status', 'Check the saved trial before retrying', { session: clean.session }),
+                ],
+              }
+            : {}),
+        };
+      }
+    }
     if (command === 'optimize') {
-      const clean = options.parse(input);
+      const clean = checked(input);
       if (clean.objectives) {
         if (clean.goal && clean.goal !== clean.objectives[0])
           throw new Error('The first entry of --objectives must match --goal.');
@@ -187,6 +221,9 @@ export class Engine {
         this.vault.root,
         this.progress,
         this.signal ? AbortSignal.any([this.signal, timer.signal]) : timer.signal,
+        false,
+        clean.budget === undefined ? undefined : clock.start + search.budget * 1000,
+        timer.signal,
       );
       try {
         return guide(await timed.perform(command, clean, clock));
@@ -217,9 +254,11 @@ export class Engine {
   }
   private async perform(command: Command, input: Options, clock?: Deadline, locked = false): Promise<View> {
     const measure = (run: () => Promise<View>) => this.measure(run, locked);
-    const o = options.parse(input),
+    const o = checked(input),
       v = this.vault;
-    if (!clock && (o.deep || o.budget)) throw new Error('Use --deep and --budget with optimize.');
+    if (!clock && (o.deep || (o.budget && !['noise', 'go', 'verify'].includes(command))))
+      throw new Error('Use --deep and --budget with optimize.');
+    if (o.noiseRounds !== undefined && command !== 'noise') throw new Error('Use --rounds N with noise.');
     const regression = command === 'guard' || command === 'investigate';
     const limits = caps(o);
     if (
@@ -232,6 +271,9 @@ export class Engine {
     if (o.resident !== undefined && command !== 'leaks')
       throw new Error('Use --resident with leaks and a local HTTP scenario.');
     if (o.language && command !== 'languages') throw new Error('Use --language only with languages.');
+    if ((o.before || o.after || o.force) && command !== 'compare')
+      throw new Error('Use two session IDs and --force with compare.');
+    if (o.profile && command !== 'report') throw new Error('Use --profile with report.');
     if (command === 'leaks') {
       const { runLeaks } = await import('./leaks/index.js');
       return measure(async () => ({
@@ -293,6 +335,24 @@ export class Engine {
       o.argv = serviceDriver(o.scenario);
       if (!regression) o.whole = true;
     }
+    if (o.sizes && command !== 'scale') throw new Error('Use --sizes with scale.');
+    if (command === 'scale') {
+      for (const key of Object.keys(o))
+        if (!['argv', 'sizes', 'noInfer'].includes(key)) throw new Error(unsupported('scale', key));
+      // Refuse a bad request before the project lock or a snapshot exists.
+      const { scaleRequest } = await import('./scale.js');
+      const { argv, sizes } = scaleRequest(o);
+      return measure(async () =>
+        (await import('./engine/scanning.js')).scale(this, argv, sizes, o.noInfer),
+      );
+    }
+    if (command === 'noise') {
+      const { measureNoise } = await import('./noise.js');
+      return measure(async () => ({
+        action: command,
+        noise: await measureNoise(v, o, this.progress, this.signal),
+      }));
+    }
     if (command === 'resources') {
       const { measureResources } = await import('./resources.js');
       return measure(async () => ({
@@ -319,8 +379,7 @@ export class Engine {
         'test',
         'build',
       ]);
-      for (const key of Object.keys(o))
-        if (!allowed.has(key)) throw new Error('Unsupported option for ' + command + ': ' + key);
+      for (const key of Object.keys(o)) if (!allowed.has(key)) throw new Error(notFor(command, key));
       const { runRegression } = await import('./regression/index.js');
       return measure(async () => ({
         action: command,
@@ -335,844 +394,762 @@ export class Engine {
       const checkPlan = existsSync(join(v.root, 'fast-checks.json')) ? 'fast-checks.json' : undefined;
       return { action: command, root: v.root, project, checkPlan };
     }
-    if (command === 'doctor' || command === 'languages') {
-      const languageSupport = languageInfo(o.language);
-      if (command === 'languages') {
-        const one = o.language ? languageSupport[0] : undefined;
-        const message = one
-          ? [
-              one.language + ' · ' + one.extensions.map((ext) => '.' + ext).join(' '),
-              'Profile · ' + one.profile + '   Replay · ' + one.replay,
-              'Tools on PATH · ' + (one.onPath.join(', ') || 'none of ' + one.tools.join(', ')),
-              one.note,
-              ...(one.example ? ['From the package root · ' + one.example] : []),
-              'For executable workloads, use --inputs for stdin cases or --whole for the complete run.',
-            ].join('\n')
-          : [
-              coverage.sources.length + ' recognized source families',
-              'Integrated replay · ' + coverage.replay.join(', '),
-              'Additional automatic probes for eligible functions · ' + coverage.callProbes.length,
-              'Source families with example drivers or stdin cases · ' +
-                languageSupport.filter((row) => row.replay === 'driver' && row.example).length,
-              'Whole-workload and stdin checks · any executable with deterministic output',
-              'Use languages --language NAME or --details for the full matrix.',
-            ].join('\n');
-        return { action: command, root: v.root, languageSupport, support: coverage, message };
-      }
-      const info = tools(true);
-      info.worker = existsSync(bin)
-        ? (await worker<{ version: string }>({ op: 'version' }, this.progress, this.signal)).version
-        : null;
-      info.profiler = existsSync(
-        join(bin, '..', 'fa-profiler' + (process.platform === 'win32' ? '.exe' : '')),
-      )
-        ? 'installed'
-        : null;
-      return {
-        action: command,
-        root: v.root,
-        tools: info,
-        languageSupport,
-        support: coverage,
-        message:
-          'Replay    Python · JavaScript · TypeScript\nCalls     ' +
-          coverage.callProbes.join(' · ') +
-          ' (eligible functions)\nDriver    --calls with fast-replay.json for other languages\nInputs    --inputs cases.json --focus FILE -- COMMAND for stdin and stdout\nProfile   Ruby · PHP · Go · Java · Kotlin · C · C++ · C# · CUDA · Swift · R · PowerShell\nWorkload  Any executable with observable output\nPort      ' +
-          targets(v.root)
-            .filter((t) => !t.manual)
-            .map((t) => t.language)
-            .join(' · ') +
-          '\nScope     ' +
-          coverage.sources.length +
-          ' recognized source families and custom text files\nEngine    ' +
-          version,
-      };
+    if (command === 'languages') return languagesView(v.root, o.language);
+    if (command === 'doctor') return doctorView(v.root, this.progress, this.signal);
+    if (command === 'compare') {
+      // Reads saved sessions only. It needs no lock and runs no project code.
+      const { compareSessions } = await import('./compare.js');
+      return { action: command, compare: compareSessions(v, o) };
     }
-    if (command === 'history')
-      return {
-        action: command,
-        history: v
-          .list()
-          .slice(0, 30)
-          .map((key) => {
-            const s = v.load(key);
-            return {
-              id: s.id,
-              command: s.scan.command,
-              created: s.created,
-              verdict: s.delivery
-                ? 'interrupted'
-                : s.applied
-                  ? 'applied'
-                  : s.undone
-                    ? 'undone'
-                    : best(s)
-                      ? 'verified'
-                      : currentAttempt(s)?.result?.status === 'keep'
-                        ? 'inconclusive'
-                        : (currentAttempt(s)?.result?.status ?? 'open'),
-            };
-          }),
-      };
+    if (command === 'history') return historyView(v);
     if (command === 'init') {
       const path = join(v.root, 'fast.toml');
-      if (existsSync(path))
-        throw new Error('fast.toml already exists. Review it with fast-anything inspect.');
+      if (existsSync(path)) throw new Error('fast.toml already exists. Review it with fast inspect.');
       const { execution, configText } = await import('./ts/project.js');
       writeFileSync(path, configText(execution(v.root, o, true)), { flag: 'wx' });
-      return { action: command, message: 'Created ' + path };
+      return { action: command, message: 'Created fast.toml in this project.' };
     }
     // Session metadata is replaced atomically. A person can inspect the last
     // saved measurement while an agent is verifying a separate trial.
     const readOnly = command === 'status' || command === 'context' || (command === 'plan' && !o.agent);
-    const perform = async (): Promise<View> => {
-      if (o.whole && o.profileCommand) throw new Error('Choose --whole or --profile-command');
-      if (o.target && o.mode === 'native') throw new Error('--target cannot be combined with --native');
-      if (o.workload && o.argv?.length) throw new Error('Pass a named workload or an argv');
-      const isNew = command === 'scan' || ((command === 'go' || command === 'optimize') && !o.session);
-      if (isNew && o.session) throw new Error('Scanning starts a new session');
+    const work = () => this.work(command, o, readOnly, clock);
+    return readOnly ? work() : v.locked(work);
+  }
+  /** The commands that start a session or go on with a saved one. */
+  private async work(command: Command, o: Options, readOnly: boolean, clock?: Deadline): Promise<View> {
+    const v = this.vault;
+    if (o.whole && o.profileCommand) throw new Error('Choose --whole or --profile-command');
+    if (o.target && o.mode === 'native') throw new Error('--target cannot be combined with --native');
+    if (o.workload && o.argv?.length) throw new Error('Pass a named workload or an argv');
+    const isNew = command === 'scan' || ((command === 'go' || command === 'optimize') && !o.session);
+    if (isNew && o.session) throw new Error('Scanning starts a new session');
+    if (
+      !isNew &&
+      (o.argv?.length ||
+        o.workload ||
+        o.test ||
+        (o.whole && command !== 'verify') ||
+        o.profileCommand ||
+        o.workspace ||
+        o.script ||
+        o.noInfer)
+    )
+      throw new Error('Change workload or checks by starting a new scan');
+    const busy = readOnly && v.hasWriter();
+    if (busy && command === 'status' && !o.session && !v.list().length)
+      return { action: command, busy: true };
+    const pin = clock?.search.reviewPlan;
+    const s = isNew ? await (await import('./engine/scanning.js')).scan(this, o, pin) : v.load(o.session);
+    if (s.delivery && !['undo', 'status', 'report', 'context', 'diff'].includes(command))
+      throw new Error(
+        'An interrupted file update needs recovery. Review status and run undo for this session.',
+      );
+    const previousReview = s.reviewPlan;
+    if (
+      !s.objective &&
+      !s.search &&
+      (s.request.goal || s.request.gain !== undefined || Object.keys(caps(s.request)).length)
+    )
+      s.objective = inherited(s);
+    const state = v.dir(s.id),
+      base = join(state, 'base');
+    const planning = ['prepare', 'go', 'optimize', 'verify'].includes(command);
+    if (planning && (s.execution?.prebuilt || s.scan.prebuilt))
+      throw new ProblemError(
+        'rebuild_required',
+        (s.execution?.prebuilt ?? 'The executable') +
+          ' was built before the scan, so an edit cannot reach it. ' +
+          rebuildHint,
+      );
+    if (planning && !consistentReview(s))
+      throw new Error('The saved check plan is inconsistent. Start a new scan.');
+    if (planning && (s.reviewPlan || pin)) {
+      const { assertReview } = await import('./checks/plan.js');
       if (
-        !isNew &&
-        (o.argv?.length ||
-          o.workload ||
-          o.test ||
-          o.whole ||
-          o.profileCommand ||
-          o.workspace ||
-          o.script ||
-          o.noInfer)
+        pin &&
+        s.reviewPlan &&
+        (pin.planHash !== s.reviewPlan.planHash || pin.checks !== s.reviewPlan.checks)
       )
-        throw new Error('Change workload or checks by starting a new scan');
-      const busy = readOnly && v.hasWriter();
-      if (busy && command === 'status' && !o.session && !v.list().length)
-        return { action: command, busy: true };
-      const pin = clock?.search.reviewPlan;
-      const s = isNew ? await this.scan(o, pin) : v.load(o.session);
-      if (s.delivery && !['undo', 'status', 'report', 'context', 'diff'].includes(command))
-        throw new Error(
-          'An interrupted file update needs recovery. Review status and run undo for this session.',
+        throw new Error('Change the reviewed check plan by starting a new scan.');
+      const expected = s.reviewPlan ?? pin!;
+      assertReview(v.root, expected);
+      assertReview(base, expected);
+      s.reviewPlan = expected;
+      if (clock) clock.search.reviewPlan = expected;
+    }
+    // Delivery and verification have already saved their outcome. A report that
+    // cannot be replaced must not make a completed change look unsuccessful.
+    const refreshReport = () => {
+      try {
+        report(s, state, best(s)?.id);
+      } catch {
+        return (
+          'The session was saved, but the report could not be updated. Retry with fast report --session ' +
+          s.id
         );
-      const previousReview = s.reviewPlan;
-      if (!s.objective && !s.search && (s.request.goal || Object.keys(caps(s.request)).length))
-        s.objective = inherited(s);
-      const state = v.dir(s.id),
-        base = join(state, 'base');
-      const planning = ['prepare', 'go', 'optimize', 'verify'].includes(command);
-      if (planning && !consistentReview(s))
-        throw new Error('The saved check plan is inconsistent. Start a new scan.');
-      if (planning && (s.reviewPlan || pin)) {
-        const { assertReview } = await import('./checks/plan.js');
-        if (
-          pin &&
-          s.reviewPlan &&
-          (pin.planHash !== s.reviewPlan.planHash || pin.checks !== s.reviewPlan.checks)
-        )
-          throw new Error('Change the reviewed check plan by starting a new scan.');
-        const expected = s.reviewPlan ?? pin!;
-        assertReview(v.root, expected);
-        assertReview(base, expected);
-        s.reviewPlan = expected;
-        if (clock) clock.search.reviewPlan = expected;
       }
-      const reply = (details: Partial<View> = {}): View => {
-        const tradeoffs = rankedTradeoffs(s);
-        const decision = tradeoffs && explainTradeoffs(tradeoffs, s.attempts, s.search);
-        return {
-          action: command,
-          session: s.id,
-          ...(busy ? { busy: true } : {}),
-          delivery: s.delivery,
-          applied: s.applied,
-          undone: s.undone,
-          winner: s.delivery ? undefined : tradeoffs ? tradeoffs.preferred : best(s)?.id,
-          ...(s.currentAttempt ? { currentAttempt: s.currentAttempt } : {}),
-          ...(['scan', 'status', 'go', 'plan', 'context', 'optimize', 'report'].includes(command)
-            ? { architecture: architecture(s.scan) }
-            : {}),
-          ...(s.reviewPlan ? { reviewPlan: s.reviewPlan } : {}),
-          ...(tradeoffs ? { tradeoffs, decision } : {}),
-          ...(s.objective ? { objective: s.objective } : {}),
-          ...(['scan', 'status', 'go', 'optimize'].includes(command) ? { execution: s.execution } : {}),
-          ...(['status', 'optimize', 'report'].includes(command) && s.search ? { search: s.search } : {}),
-          ...details,
-        };
+    };
+    const reply = (details: Partial<View> = {}): View => {
+      const tradeoffs = s.delivery ? undefined : rankedTradeoffs(s);
+      const decision = tradeoffs && explainTradeoffs(tradeoffs, s.attempts, s.search);
+      return {
+        action: command,
+        session: s.id,
+        ...(busy ? { busy: true } : {}),
+        ...(s.request.scenario ? { scenario: s.request.scenario } : {}),
+        delivery: s.delivery,
+        applied: s.applied,
+        undone: s.undone,
+        winner: s.delivery ? undefined : tradeoffs ? tradeoffs.preferred : best(s)?.id,
+        ...(s.currentAttempt ? { currentAttempt: s.currentAttempt } : {}),
+        ...(['scan', 'status', 'go', 'plan', 'context', 'optimize', 'report'].includes(command)
+          ? { architecture: architecture(s.scan) }
+          : {}),
+        ...(s.reviewPlan ? { reviewPlan: s.reviewPlan } : {}),
+        ...(tradeoffs ? { tradeoffs, decision } : {}),
+        ...(s.objective ? { objective: s.objective } : {}),
+        ...(s.confirmation ? { confirmation: s.confirmation } : {}),
+        ...(['scan', 'status', 'go', 'optimize'].includes(command) ? { execution: s.execution } : {}),
+        ...(['status', 'optimize', 'report'].includes(command) && s.search ? { search: s.search } : {}),
+        ...details,
       };
-      if (command === 'scan') return reply({ scan: visibleScan(s.scan) });
-      if (command === 'context') {
-        if (o.attempt && o.focus) throw new Error('Choose --focus or --attempt for context.');
-        const attempt = o.attempt ? select(s, o.attempt) : undefined;
-        const context = focusContext(s.scan, attempt ? symbolId(attempt.focus) : o.focus);
-        const flags = attempt?.result?.replay?.buildFlags;
-        if (flags?.length)
-          context.constraints.push('The replay restored these build flags · ' + flags.join(', ') + '.');
-        return reply({ context });
+    };
+    if (command === 'scan') return reply({ scan: visibleScan(s.scan, base, s.execution?.argv) });
+    if (command === 'context') {
+      if (o.lines) {
+        if (busy) throw new Error('A writer is active. Retry the draft read when it finishes.');
+        const a = select(s, o.attempt);
+        return reply({ draftSource: await excerpt(v, s, a, o.lines, o.focus) });
       }
-      if (command === 'status') {
-        const current = currentAttempt(s);
-        return reply({
-          scan: visibleScan(s.scan),
-          attempts: s.attempts,
-          ...(!busy && !best(s) && current && !current.result
-            ? { workspace: join(state, current.id, 'edit') }
-            : {}),
-          message: s.delivery
+      if (o.attempt && o.focus) throw new Error('Choose --focus or --attempt for context.');
+      const attempt = o.attempt ? select(s, o.attempt) : undefined;
+      const context = focusContext(s.scan, attempt ? symbolId(attempt.focus) : o.focus);
+      const flags = attempt?.result?.replay?.buildFlags;
+      if (flags?.length)
+        context.constraints.push('The replay restored these build flags · ' + flags.join(', ') + '.');
+      quote(base, [context.opportunity]);
+      return reply({ context });
+    }
+    if (command === 'status') {
+      const current = currentAttempt(s);
+      const unchanged = current?.result?.unchangedFile;
+      const workspace = current && join(state, current.id, 'edit');
+      return reply({
+        scan: visibleScan(s.scan, base, s.execution?.argv),
+        attempts: s.attempts,
+        ...(!busy &&
+        workspace &&
+        existsSync(workspace) &&
+        (!current.result || unchanged || current.result.budget) &&
+        !best(s) &&
+        !s.applied &&
+        !s.delivery
+          ? { workspace }
+          : {}),
+        ...(!busy && current && unchanged && !best(s) && !s.applied && !s.delivery
+          ? { missingEdit: missingEdit(v, s, current, unchanged) }
+          : {}),
+        message: busy
+          ? undefined
+          : s.delivery
             ? 'Interrupted ' + s.delivery.operation + '. Use undo to restore the original files.'
             : s.applied
               ? 'Applied ' + s.applied
               : s.undone
                 ? 'Undone ' + s.undone
                 : undefined,
-        });
-      }
-      if (command === 'report')
-        return reply({ attempts: s.attempts, report: report(s, state, best(s)?.id) });
-      if (command === 'diff') {
-        const a = select(s, o.attempt ?? best(s)?.id);
-        const patch = a.patch
+      });
+    }
+    if (command === 'report') {
+      // Fail on a missing profile before writing anything.
+      const profile = o.profile && (await import('./profile.js')).writeProfile(s, state, o.profile);
+      return reply({
+        attempts: s.attempts,
+        report: report(s, state, best(s)?.id),
+        ...(profile ? { profile } : {}),
+      });
+    }
+    if (command === 'diff') {
+      const a = select(s, o.attempt ?? s.delivery?.attempt ?? best(s)?.id);
+      let patch: string;
+      try {
+        patch = a.patch
           ? readFileSync(join(state, a.id, 'change.patch'), 'utf8')
           : v.patch(s, a, targets(base).find((t) => t.language === a.choice.language)?.extension).patch;
-        if (a.patch && hash(patch) !== a.patch) throw new Error('Saved patch changed. Verify again.');
-        let draftChanged = false;
-        if (a.patch && existsSync(join(state, a.id, 'edit'))) {
-          try {
-            const current = v.patch(
-              s,
-              a,
-              targets(base).find((t) => t.language === a.choice.language)?.extension,
-            );
-            draftChanged = hash(current.patch) !== a.patch;
-          } catch {
-            draftChanged = true;
-          }
-        }
-        return reply({ attempt: a, diff: patch, ...(draftChanged ? { draftChanged: true } : {}) });
-      }
-      if (command === 'apply' || command === 'undo') {
-        const undo = command === 'undo';
-        if (undo && !s.applied && !s.delivery) throw new Error('Nothing applied in this session');
-        if (!undo && s.applied) throw new Error('Already applied. Undo first.');
-        const id = undo ? (s.delivery?.attempt ?? s.applied) : best(s)?.id;
-        if (!id || (o.attempt && o.attempt !== id))
-          throw new Error('Only the winning attempt can be applied or undone');
-        const a = select(s, id);
-        if (!undo && s.reviewPlan) (await import('./checks/plan.js')).assertReview(v.root, s.reviewPlan);
-        v.deliver(s, a, undo);
-        if (existsSync(join(state, 'PROOF.md')) || existsSync(join(state, 'report.html')))
-          report(s, state, best(s)?.id);
+      } catch (error) {
+        if (!(error instanceof MissingEdit) || s.applied || s.delivery) throw error;
         return reply({
           attempt: a,
-          message:
-            (undo ? 'Reverted ' : 'Applied ') +
-            a.id +
-            (a.build && !undo ? '\nRebuild after checkout with ' + a.build.join(' ') : ''),
+          workspace: join(state, a.id, 'edit'),
+          missingEdit: missingEdit(v, s, a, error.file),
         });
       }
-      if (s.applied) throw new Error('Undo the applied attempt or start another scan');
-      // Reusing a session must not let a previous winner qualify for a new
-      // objective or for an incompatible slowdown limit.
-      const selectGoal = (next: NonNullable<Session['objective']>) => {
-        const current = inherited(s);
-        if (s.objectives && next.goal !== s.objectives[0])
-          throw new Error('Use optimize --session with the new primary goal to start a new comparison.');
-        if (current.goal !== next.goal || current.slowdown !== next.slowdown || !sameCaps(current, next)) {
-          s.comparison = [];
-          s.search = undefined;
-        }
-        s.objective = next;
-      };
-      if (command === 'verify') {
-        const a = select(s, o.attempt);
-        s.currentAttempt = a.id;
-        if (a.implementation === 'builtin' && !a.patch) a.implementation = 'custom';
-        if (s.reviewPlan) a.reviewPlan = s.reviewPlan;
-        const prior = a.result?.timing;
-        const current = inherited(s);
-        const previous =
-          a.objective ??
-          (prior?.goal ? objective({ goal: prior.goal, slowdown: prior.maxSlowdown }) : current);
-        // Retain the historical single goal on a deliberate recheck, while
-        // honoring current ceilings, slowdown allowances and multi-goal criteria.
-        const active = s.objectives || current.goal === previous.goal ? current : previous;
-        selectGoal(requestedGoal({ ...caps(previous), ...active, ...caps(current) }, o));
-        a.objective = s.objective;
-        if (s.comparison && !s.comparison.includes(a.id)) s.comparison = [a.id];
-        await this.verify(s, a, o);
-        return reply({
-          attempt: a,
-        });
-      }
-      const current = inherited(s);
-      const desired = requestedGoal(current, o);
-      const opts = { ...resumeOptions(s.request, o), ...desired, slowdown: desired.slowdown };
-      let p = plan(s.scan, base, opts);
-      const shouldAsk =
-        command === 'plan' || (command === 'go' && (o.agent === 'codex' || o.agent === 'claude'));
-      if (o.agent && shouldAsk && !o.strategy && p.choices.filter((c) => c.available).length > 1) {
-        this.progress('Reviewing the measured hotspot with ' + o.agent);
-        const audit = join(state, 'advice-' + nonce());
-        await copy(v, s, audit, this.progress, this.signal);
-        const reply = await launchEditor(o.agent, audit, question(p, s.scan), state, true, this.signal);
+      if (a.patch && hash(patch) !== a.patch) throw new Error('Saved patch changed. Verify again.');
+      let draftChanged = false;
+      if (a.patch && existsSync(join(state, a.id, 'edit'))) {
         try {
-          p = advise(p, reply);
-        } catch (e) {
-          p.warnings.push(
-            'No valid agent recommendation. Using the local ranking. ' + errorText(e).slice(0, 100),
+          const current = v.patch(
+            s,
+            a,
+            targets(base).find((t) => t.language === a.choice.language)?.extension,
+          );
+          draftChanged = hash(current.patch) !== a.patch;
+        } catch {
+          draftChanged = true;
+        }
+      }
+      return reply({ attempt: a, diff: patch, ...(draftChanged ? { draftChanged: true } : {}) });
+    }
+    if (command === 'apply' || command === 'undo') {
+      const undo = command === 'undo';
+      if (undo && !s.applied && !s.delivery)
+        throw new Error('Nothing to undo: no change from this session is applied.');
+      if (!undo && s.applied)
+        throw new Error(
+          'This change is already applied. Run fast undo to restore the original files first.',
+        );
+      const id = undo ? (s.delivery?.attempt ?? s.applied) : best(s)?.id;
+      if (!id) throw new Error('No verified change to apply in this session.');
+      if (o.attempt && o.attempt !== id)
+        throw new Error(
+          o.attempt +
+            ' is not the verified change of this session. Only ' +
+            id +
+            ' can be ' +
+            (undo ? 'undone.' : 'applied.'),
+        );
+      const a = select(s, id);
+      if (!undo && s.reviewPlan) (await import('./checks/plan.js')).assertReview(v.root, s.reviewPlan);
+      const hasReport = ['PROOF.md', 'report.html', 'report.json'].some((name) =>
+        existsSync(join(state, name)),
+      );
+      try {
+        v.deliver(s, a, undo);
+      } catch (error) {
+        if (s.delivery && hasReport) refreshReport();
+        throw error;
+      }
+      const warning = hasReport ? refreshReport() : undefined;
+      return reply({
+        attempt: a,
+        message:
+          (undo ? 'Reverted ' : 'Applied ') +
+          a.id +
+          (a.build && !undo ? '\nRebuild after checkout with ' + a.build.join(' ') : '') +
+          (warning ? '\n' + warning : ''),
+      });
+    }
+    if (s.applied) throw new Error('Undo the applied attempt or start another scan');
+    // Reusing a session must not let a previous winner qualify for a new
+    // objective or for an incompatible slowdown limit.
+    const selectGoal = (next: NonNullable<Session['objective']>) => {
+      const current = inherited(s);
+      if (s.objectives && next.goal !== s.objectives[0])
+        throw new Error('Use optimize --session with the new primary goal to start a new comparison.');
+      if (!sameObjective(current, next)) {
+        if (confirmationRequired(s)) {
+          startConfirmation(s, o);
+          s.confirmation!.status = 'no-winner';
+        }
+        s.comparison = [];
+        s.search = undefined;
+      }
+      s.objective = next;
+    };
+    const make = async (choice: Choice, scope: Plan, workloadEdit = false) => {
+      if (protectedSource(scope.focus.file))
+        throw new Error('Choose an application source file outside test and configuration paths');
+      const runtime = !workloadEdit
+        ? s.scan.hot.find((h) => symbolId(h.symbol) === symbolId(scope.focus))?.runtime
+        : undefined;
+      // A cancelled checkout can have an edit folder but no saved attempt.
+      // Leave any such folder untouched when creating another trial.
+      let number = s.attempts.length + 1;
+      while (existsSync(join(state, 'a' + number)) || s.attempts.some((a) => a.id === 'a' + number))
+        number++;
+      const a: Attempt = {
+        id: 'a' + number,
+        objective: s.objective,
+        ...(s.reviewPlan ? { reviewPlan: s.reviewPlan } : {}),
+        implementation: 'custom',
+        ...(workloadEdit ? { workloadEdit: true as const } : {}),
+        focus: scope.focus,
+        additional: scope.additional,
+        choice,
+        runtime,
+      };
+      const dir = join(state, a.id),
+        workspace = join(dir, 'edit');
+      mkdirSync(dir, { mode: 0o700 });
+      if (!workloadEdit) {
+        const start = performance.now();
+        await copy(v, s, workspace, this.progress, this.signal, 'draft');
+        (s.scan.verificationCosts ??= {}).draft = (performance.now() - start) / 1000;
+      }
+      const task = brief(s, a);
+      atomic(join(dir, 'TASK.md'), task);
+      s.attempts.push(a);
+      delete s.undone;
+      s.currentAttempt = a.id;
+      if (!confirmationRequired(s)) s.comparison?.push(a.id);
+      // A fresh whole-command draft and its confirmation policy are saved
+      // together below, before any user-supplied edits are attempted.
+      if (!workloadEdit) v.save(s);
+      return { a, workspace, task, dir };
+    };
+    if (command === 'verify') {
+      const { editDraft, materializeDraft, pendingDraft, stageDraft } = await import('./engine/draft.js');
+      // The profiler's focus is evidence, not an edit boundary. Only an explicit
+      // whole-command request can open a fresh file-scoped draft.
+      if (o.whole) {
+        if (s.request.calls || s.request.inputs || s.request.scenario || s.scan.callReplay)
+          throw new Error(
+            'This session requires call replay or a scenario. Keep its original trial scope.',
+          );
+        const wanted = [...new Set(o.edits!.map((e) => sourceSpelling(e.file)))];
+        const files = projectFiles(
+          base,
+          wanted,
+          [
+            s.scan.profileArgv,
+            s.request.argv,
+            s.execution?.argv,
+            s.execution?.test,
+            s.request.test,
+            s.execution?.build,
+            s.execution?.typecheck,
+          ],
+          true,
+        );
+        const [focus, ...rest] = files.map((file) => ({ file, name: wholeFile, line: 1 }));
+        const reason = 'Check all changed application files together against the original workload.';
+        const choice: Choice = {
+          kind: 'local',
+          language: language(focus!.file),
+          strategy: 'algorithm',
+          available: true,
+          reason,
+        };
+        const draft = await make(
+          choice,
+          {
+            mode: 'native',
+            focus: focus!,
+            additional: rest.length ? rest.map((focus) => ({ focus })) : undefined,
+            choices: [choice],
+            share: 0,
+            reason,
+            warnings: [],
+          },
+          true,
+        );
+        stageDraft(v, s, draft.a, o.edits!);
+        o.attempt = draft.a.id;
+      }
+      const a = select(s, o.attempt);
+      if (o.build !== undefined && a.choice.kind !== 'port')
+        throw new ProblemError(
+          'port_build_only',
+          'The verify build field belongs to an existing port attempt.',
+        );
+      s.currentAttempt = a.id;
+      if (a.implementation === 'builtin' && !a.patch) a.implementation = 'custom';
+      if (s.reviewPlan) a.reviewPlan = s.reviewPlan;
+      const prior = a.result?.timing;
+      const current = inherited(s);
+      const previous =
+        a.objective ??
+        (prior?.goal ? objective({ goal: prior.goal, slowdown: prior.maxSlowdown }) : current);
+      // Retain the historical single goal on a deliberate recheck, while
+      // honoring current ceilings, slowdown allowances and multi-goal criteria.
+      const active = s.objectives || current.goal === previous.goal ? current : previous;
+      selectGoal(
+        requestedGoal(
+          { ...caps(previous), ...active, ...caps(current) },
+          { ...o, gain: o.gain ?? current.gain },
+        ),
+      );
+      a.objective = s.objective;
+      // Persist the gate before editing. A stale replacement or interrupted
+      // checkout must never silently turn a retry into a single comparison.
+      startConfirmation(s, o);
+      if (!s.confirmation && s.comparison && !s.comparison.includes(a.id)) s.comparison = [a.id];
+      if (o.whole || s.confirmation) v.save(s);
+      let warning: string | undefined;
+      let budget: VerificationBudget | undefined;
+      const checkout = join(state, a.id, 'edit');
+      try {
+        if (o.edits && !o.whole && !pendingDraft(v, s, a)) {
+          if (!this.budgetSignal?.aborted) this.signal?.throwIfAborted();
+          editDraft(v, s, a, o.edits);
+        }
+        if (pendingDraft(v, s, a)) {
+          verificationPreflight(this.budgetDeadline, s.scan, { ...budgetOptions(s, a, o), draft: true });
+          await materializeDraft(this, s, a);
+          if (o.edits && !o.whole) editDraft(v, s, a, o.edits);
+        }
+        const { verify } = await import('./engine/verification.js');
+        await verify(this, s, a, o);
+        if (s.confirmation) {
+          const { confirmSelection } = await import('./engine/confirmation.js');
+          await confirmSelection(this, s, [a], o);
+        }
+      } catch (error) {
+        if (
+          !(error instanceof VerificationBudgetStop) &&
+          !this.budgetSignal?.aborted &&
+          !(error instanceof VerificationTimeout)
+        )
+          throw error;
+        const estimate = estimateVerification(s.scan, {
+          ...budgetOptions(s, a, o),
+          draft: !!pendingDraft(v, s, a),
+        });
+        budget = budgetResult(
+          error instanceof VerificationBudgetStop ? error.budget.status : 'exhausted',
+          estimate,
+          this.budgetDeadline === undefined ? 0 : secondsLeft(this.budgetDeadline),
+        );
+        if (budget.status === 'exhausted' && o.budget)
+          budget.minimumSeconds = Math.max(budget.minimumSeconds, Math.ceil(o.budget * 1.25) + 1);
+        if (a.result?.status !== 'keep' || s.confirmation) {
+          if (a.result && !a.result.budget) {
+            (a.previous ??= []).push({
+              at: a.verifiedAt,
+              patch: a.patch,
+              result: a.result,
+              implementation: a.implementation,
+            });
+          }
+          delete a.verifiedAt;
+          a.result = { status: 'inconclusive', reason: budgetReason(budget), budget };
+          if (o.build && a.choice.kind === 'port') a.build = o.build;
+        }
+        if (s.confirmation?.status === 'pending') {
+          s.confirmation.status = 'inconclusive';
+          s.confirmation.reason = budgetReason(budget);
+        }
+        v.save(s);
+      } finally {
+        if (s.confirmation) {
+          stopConfirmation(s);
+          v.save(s);
+        }
+        if (!budget) warning = refreshReport();
+      }
+      const { argv, workload, script, workspace, noInfer } = s.request;
+      const view = reply({
+        attempt: a,
+        ...(budget
+          ? { budget, winner: undefined, ...(existsSync(checkout) ? { workspace: checkout } : {}) }
+          : {}),
+        ...(a.result?.unchangedFile
+          ? {
+              workspace: join(state, a.id, 'edit'),
+              missingEdit: missingEdit(v, s, a, a.result.unchangedFile),
+            }
+          : {}),
+        ...(warning ? { message: warning } : {}),
+        // Calls that were never recorded cannot be replayed again. The whole command can still be compared.
+        ...(unrecorded.test(a.result?.reason ?? '')
+          ? { rerun: { argv, workload, script, workspace, noInfer } }
+          : {}),
+      });
+      return verificationReply(s, view);
+    }
+    const current = inherited(s);
+    const desired = requestedGoal(current, o);
+    const opts = { ...resumeOptions(s.request, o, s.scan), ...desired, slowdown: desired.slowdown };
+    let p = plan(s.scan, base, opts);
+    const shouldAsk =
+      command === 'plan' || (command === 'go' && (o.agent === 'codex' || o.agent === 'claude'));
+    if (o.agent && shouldAsk && !o.strategy && p.choices.filter((c) => c.available).length > 1) {
+      this.progress('Reviewing the measured hotspot with ' + o.agent);
+      const audit = join(state, 'advice-' + nonce());
+      await copy(v, s, audit, this.progress, this.signal, 'draft');
+      const reply = await launchEditor(o.agent, audit, question(p, s.scan), state, true, this.signal);
+      try {
+        p = advise(p, reply);
+      } catch (e) {
+        p.warnings.push(
+          'No valid agent recommendation. Using the local ranking. ' + errorText(e).slice(0, 100),
+        );
+      }
+    }
+    if (command === 'plan')
+      return reply({
+        plan: p,
+        // Preview only. Forward the intended goal to the review actions
+        // without replacing the session's last measured objective.
+        ...(o.goal || o.gain !== undefined || Object.keys(caps(o)).length ? { objective: desired } : {}),
+      });
+    const choices = p.choices.filter((c) => !opts.strategy || opts.strategy === c.strategy);
+    if (!choices.length) throw new Error('Strategy unavailable for this focus');
+    if (command === 'prepare') {
+      selectGoal(desired);
+      const { a, workspace, task } = await make(choices[0]!, p);
+      return reply({
+        attempt: a,
+        workspace,
+        brief: task,
+      });
+    }
+    const initial = s.attempts.length;
+    const requiredBefore = confirmationRequired(s);
+    const priorConfirmationRuns = s.confirmation?.runs;
+    const priorAxes = s.objectives ?? s.search?.objectives;
+    // A forced target can never inherit a winner from a previous run.
+    s.comparison = [];
+    s.objective = desired;
+    if (clock && !o.objectives && !o.goal && s.objectives) clock.search.objectives = s.objectives;
+    if (clock || (o.goal && o.goal !== s.objectives?.[0])) s.objectives = clock?.search.objectives;
+    s.search = clock && Object.assign(clock.search, desired);
+    if (requiredBefore || o.confirm) {
+      startConfirmation(s, { ...o, confirm: true });
+      if (!requiredBefore) v.save(s);
+    }
+    // A retry cancelled before the first checkout must not replace the
+    // earlier search or its report. Changed criteria invalidate old wins.
+    const unchanged =
+      !isNew &&
+      requiredBefore === !!s.confirmation &&
+      priorConfirmationRuns === s.confirmation?.runs &&
+      previousReview === s.reviewPlan &&
+      sameObjective(current, desired) &&
+      priorAxes?.join(',') === s.objectives?.join(',');
+    const noNewTrial = () => unchanged && s.attempts.length === initial;
+    s.memoryEligible = !!clock && isNew && !o.noMemory && flexible(opts, p);
+    let todo: Partial<View> = {};
+    let candidates = choices.filter((c) => c.available);
+    if (!o.agent && p.additional?.length && p.additional.some((x) => !x.rewrite))
+      candidates = candidates.slice(0, 1);
+    else if (!o.agent && (/\.[cm]?[jt]sx?$/i.test(p.focus.file) || candidates.some((c) => c.rewrite))) {
+      const local = candidates.filter((c) => c.rewrite);
+      candidates = local.length ? local : candidates.slice(0, 1);
+    }
+    const selection = candidates.slice(0, o.limit ?? 3);
+    if (p.mode === 'auto' && selection.length >= 2) {
+      for (const kind of ['local', 'port']) {
+        const alternative = candidates.find((c) => c.kind === kind);
+        if (alternative && !selection.some((c) => c.kind === kind))
+          selection[selection.length - 1] = alternative;
+      }
+    }
+    let queue: Experiment[] = clock
+      ? experiments(
+          s.scan,
+          base,
+          {
+            ...opts,
+            deep: clock.search.deep,
+            autonomous: clock.search.autonomous,
+            limit: clock.search.limit,
+          },
+          p,
+        )
+      : selection.map((choice) => ({ choice, plan: p }));
+    const tried: Experiment[] = [];
+    const search = clock?.search;
+    const planned =
+      search?.autonomous && !o.agent && s.scan.level === 'replay' && !s.scan.callReplay
+        ? queue.map((t) => t.plan)
+        : undefined;
+    let reserve = 0;
+    let reserved = false;
+    if (search) {
+      search.available = queue.length;
+      if (isNew && !o.noMemory) {
+        const order = rankWithMemory(v, s, queue);
+        queue = order.queue;
+        if (order.memory) search.memory = order.memory;
+      }
+    }
+    try {
+      while (queue.length && (!search || tried.length < search.limit)) {
+        checkpoint(clock);
+        this.signal?.throwIfAborted();
+        // After the first success, leave room for a fresh comparison. The
+        // deadline still covers both stages, even if the second takes longer.
+        if (clock && reserve && clock.search.budget - elapsed(clock) < 2 * reserve) {
+          reserved = true;
+          break;
+        }
+        const started = performance.now();
+        const trial = queue.shift()!;
+        tried.push(trial);
+        const { choice } = trial;
+        this.progress('Preparing ' + choice.strategy + ' · ' + choice.language);
+        const { a, workspace, task, dir } = await make(choice, trial.plan);
+        checkpoint(clock);
+        const prepared = o.agent || (await recipe(workspace, a));
+        checkpoint(clock);
+        if (!prepared && choice.kind === 'port' && p.mode === 'auto' && todo.workspace) {
+          // Writing a port by hand is a choice for the user, who has not made it.
+          s.attempts = s.attempts.filter((x) => x !== a);
+          s.comparison = s.comparison?.filter((id) => id !== a.id);
+          s.currentAttempt = todo.attempt?.id;
+          rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+          v.save(s);
+          continue;
+        }
+        if (!prepared) {
+          if (!todo.workspace) todo = { workspace, brief: task, attempt: a };
+          if (choice.kind === 'port' && queue.every((c) => c.choice.kind === 'port')) break;
+          if (search && !o.target && !o.agent && !choice.rewrite && !a.focus.file.endsWith('.py')) break;
+          continue;
+        }
+        a.implementation = o.agent ? 'editor' : 'builtin';
+        if (search && clock) {
+          search.tried++;
+          search.elapsed = elapsed(clock);
+          v.save(s);
+        }
+        const rounds = o.agent ? (o.rounds ?? 1) : 1;
+        for (let i = 0; i < rounds; i++) {
+          if (o.agent) {
+            this.progress('Editor · ' + choice.strategy + ' · round ' + (i + 1));
+            try {
+              await launchEditor(
+                o.agent,
+                workspace,
+                task + (i ? '\nPrevious check failed. ' + a.result?.reason : ''),
+                dir,
+                false,
+                this.signal,
+              );
+            } catch (e) {
+              this.signal?.throwIfAborted();
+              a.result = { status: 'rejected', reason: errorText(e) };
+              v.save(s);
+              break;
+            }
+          }
+          checkpoint(clock);
+          const { verify } = await import('./engine/verification.js');
+          await verify(this, s, a, o, clock);
+          if (a.result?.status === 'keep') break;
+        }
+        if (s.confirmation && a.result?.status === 'keep') {
+          const observed = a.result.timing?.samples.base.length ?? s.confirmation.runs;
+          reserve = Math.max(
+            reserve,
+            ((performance.now() - started) / 1000) * Math.max(1, s.confirmation.runs / observed),
           );
         }
-      }
-      if (command === 'plan')
-        return reply({
-          plan: p,
-          // Preview only. Forward the intended goal to the review actions
-          // without replacing the session's last measured objective.
-          ...(o.goal || Object.keys(limits).length ? { objective: desired } : {}),
-        });
-      const choices = p.choices.filter((c) => !opts.strategy || opts.strategy === c.strategy);
-      if (!choices.length) throw new Error('Strategy unavailable for this focus');
-      const make = async (choice: Choice, scope = p) => {
-        if (protectedSource(scope.focus.file))
-          throw new Error('Choose an application source file outside test and configuration paths');
-        const runtime = s.scan.hot.find((h) => symbolId(h.symbol) === symbolId(scope.focus))?.runtime;
-        // A cancelled checkout can have an edit folder but no saved attempt.
-        // Leave any such folder untouched when creating another trial.
-        let number = s.attempts.length + 1;
-        while (existsSync(join(state, 'a' + number)) || s.attempts.some((a) => a.id === 'a' + number))
-          number++;
-        const a: Attempt = {
-          id: 'a' + number,
-          objective: s.objective,
-          ...(s.reviewPlan ? { reviewPlan: s.reviewPlan } : {}),
-          implementation: 'custom',
-          focus: scope.focus,
-          additional: scope.additional,
-          choice,
-          runtime,
-        };
-        const dir = join(state, a.id),
-          workspace = join(dir, 'edit');
-        mkdirSync(dir, { mode: 0o700 });
-        await copy(v, s, workspace, this.progress, this.signal);
-        const task = brief(s, a);
-        atomic(join(dir, 'TASK.md'), task);
-        s.attempts.push(a);
-        delete s.undone;
-        s.currentAttempt = a.id;
-        s.comparison?.push(a.id);
-        v.save(s);
-        return { a, workspace, task, dir };
-      };
-      if (command === 'prepare') {
-        selectGoal(desired);
-        const { a, workspace, task } = await make(choices[0]!);
-        return reply({
-          attempt: a,
-          workspace,
-          brief: task,
-        });
-      }
-      const initial = s.attempts.length;
-      const priorAxes = s.objectives ?? s.search?.objectives;
-      // A forced target can never inherit a winner from a previous run.
-      s.comparison = [];
-      s.objective = desired;
-      if (clock && !o.objectives && !o.goal && s.objectives) clock.search.objectives = s.objectives;
-      if (clock || (o.goal && o.goal !== s.objectives?.[0])) s.objectives = clock?.search.objectives;
-      s.search = clock && Object.assign(clock.search, desired);
-      // A retry cancelled before the first checkout must not replace the
-      // earlier search or its report. Changed criteria invalidate old wins.
-      const unchanged =
-        !isNew &&
-        previousReview === s.reviewPlan &&
-        current.goal === desired.goal &&
-        current.slowdown === desired.slowdown &&
-        sameCaps(current, desired) &&
-        priorAxes?.join(',') === s.objectives?.join(',');
-      const noNewTrial = () => unchanged && s.attempts.length === initial;
-      s.memoryEligible = !!clock && isNew && !o.noMemory && flexible(opts, p);
-      let todo: Partial<View> = {};
-      let candidates = choices.filter((c) => c.available);
-      if (!o.agent && p.additional?.length && p.additional.some((x) => !x.rewrite))
-        candidates = candidates.slice(0, 1);
-      else if (!o.agent && (/\.[cm]?[jt]sx?$/i.test(p.focus.file) || candidates.some((c) => c.rewrite))) {
-        const local = candidates.filter((c) => c.rewrite);
-        candidates = local.length ? local : candidates.slice(0, 1);
-      }
-      const selection = candidates.slice(0, o.limit ?? 3);
-      if (p.mode === 'auto' && selection.length >= 2) {
-        for (const kind of ['local', 'port']) {
-          const alternative = candidates.find((c) => c.kind === kind);
-          if (alternative && !selection.some((c) => c.kind === kind))
-            selection[selection.length - 1] = alternative;
-        }
-      }
-      let queue: Experiment[] = clock
-        ? experiments(s.scan, base, opts, p)
-        : selection.map((choice) => ({ choice, plan: p }));
-      const tried: Experiment[] = [];
-      const search = clock?.search;
-      if (search) {
-        search.available = queue.length;
-        if (isNew && !o.noMemory) {
-          const order = rankWithMemory(v, s, queue);
-          queue = order.queue;
-          if (order.memory) search.memory = order.memory;
-        }
-      }
-      try {
-        while (queue.length && (!search || tried.length < search.limit)) {
-          checkpoint(clock);
-          this.signal?.throwIfAborted();
-          const trial = queue.shift()!;
-          tried.push(trial);
-          const { choice } = trial;
-          this.progress('Preparing ' + choice.strategy + ' · ' + choice.language);
-          const { a, workspace, task, dir } = await make(choice, trial.plan);
-          checkpoint(clock);
-          const prepared = o.agent || (await recipe(workspace, a));
-          checkpoint(clock);
-          if (!prepared) {
-            if (!todo.workspace) todo = { workspace, brief: task, attempt: a };
-            if (choice.kind === 'port' && queue.every((c) => c.choice.kind === 'port')) break;
-            if (search && !o.target && !o.agent && !choice.rewrite && !a.focus.file.endsWith('.py')) break;
-            continue;
-          }
-          a.implementation = o.agent ? 'editor' : 'builtin';
-          if (search && clock) {
-            search.tried++;
-            search.elapsed = elapsed(clock);
-            v.save(s);
-          }
-          const rounds = o.agent ? (o.rounds ?? 1) : 1;
-          for (let i = 0; i < rounds; i++) {
-            if (o.agent) {
-              this.progress('Editor · ' + choice.strategy + ' · round ' + (i + 1));
-              try {
-                await launchEditor(
-                  o.agent,
-                  workspace,
-                  task + (i ? '\nPrevious check failed. ' + a.result?.reason : ''),
-                  dir,
-                  false,
-                  this.signal,
-                );
-              } catch (e) {
-                this.signal?.throwIfAborted();
-                a.result = { status: 'rejected', reason: errorText(e) };
-                v.save(s);
-                break;
-              }
-            }
-            checkpoint(clock);
-            await this.verify(s, a, o, clock);
-            if (a.result?.status === 'keep') break;
-          }
-          if (
-            search?.autonomous &&
-            flexible(opts, p) &&
-            a.implementation === 'builtin' &&
-            a.result?.status === 'rejected' &&
-            s.scan.level === 'replay'
-          ) {
-            const halves = splitTrial(trial, queue, tried);
-            if (halves.length) {
-              this.progress('Isolating the edits in the rejected group');
-              queue.unshift(...halves);
-              search.available += halves.length;
-              search.splitTrials = (search.splitTrials ?? 0) + halves.length;
-            }
-          }
-          if (search?.deep && s.scan.level === 'replay' && !queue.length && flexible(opts, p)) {
-            const extra = recombine(s.attempts.slice(initial), tried);
-            if (extra) {
-              queue.push(extra);
-              search.available++;
-            }
+        const missing = a.result?.status === 'inconclusive' ? missingReplay(a, a.result.reason) : undefined;
+        if (
+          search?.autonomous &&
+          flexible(opts, p) &&
+          a.implementation === 'builtin' &&
+          (a.result?.status === 'rejected' ||
+            missing ||
+            (a.result?.status === 'inconclusive' && unrecorded.test(a.result.reason))) &&
+          s.scan.level === 'replay'
+        ) {
+          const halves = splitTrial(trial, queue, tried, missing);
+          if (halves.length) {
+            this.progress(
+              missing
+                ? 'Retrying the other edits without ' + symbolId(missing)
+                : 'Trying smaller groups of edits',
+            );
+            queueSplits(queue, halves);
+            search.available += halves.length;
+            search.splitTrials = (search.splitTrials ?? 0) + halves.length;
           }
         }
-        if (search?.autonomous && !o.agent && !todo.workspace && !best(s)) {
-          checkpoint(clock);
-          this.signal?.throwIfAborted();
-          const next = editorExperiment(s.scan, base, opts, p);
-          if (next) {
-            this.progress('Preparing one scoped draft for review');
-            const { a, workspace, task } = await make(next.choice, next.plan);
-            todo = { workspace, brief: task, attempt: a };
+        if (search?.deep && s.scan.level === 'replay' && !queue.length && flexible(opts, p)) {
+          const extra = recombine(s.attempts.slice(initial), tried);
+          if (extra) {
+            queue.push(extra);
+            search.available++;
           }
         }
-        if (search)
-          search.stop =
-            (!search.tried || search.autonomous) && todo.workspace && !best(s)
-              ? 'needs-edit'
+      }
+      if (s.confirmation) {
+        const { confirmSelection } = await import('./engine/confirmation.js');
+        await confirmSelection(this, s, s.attempts.slice(initial), o, clock);
+        if (s.confirmation.attempt) todo = {};
+      }
+      if (search?.autonomous && !o.agent && !todo.workspace && !s.confirmation?.attempt && !best(s)) {
+        checkpoint(clock);
+        this.signal?.throwIfAborted();
+        const next = editorExperiment(s.scan, base, opts, p);
+        if (next) {
+          this.progress('Preparing one scoped draft for review');
+          const { a, workspace, task } = await make(next.choice, next.plan);
+          todo = { workspace, brief: task, attempt: a };
+        }
+      }
+      if (search)
+        search.stop =
+          (!search.tried || search.autonomous) && todo.workspace && !best(s)
+            ? 'needs-edit'
+            : reserved
+              ? 'budget'
               : queue.length
                 ? 'limit'
                 : 'exhausted';
-      } catch (error) {
-        if (!clock || !search || !this.signal?.aborted) throw error;
-        search.stop = clock.timer.signal.aborted && !clock.user?.aborted ? 'budget' : 'cancelled';
-        if (search.stop === 'cancelled') throw error;
-        // Never start a checkout after the deadline. A completed draft can
-        // still be returned when it was saved before the timer fired.
-        const current = currentAttempt(s);
-        if (
-          !todo.workspace &&
-          !o.agent &&
-          current &&
-          !current.result &&
-          current.implementation === 'custom' &&
-          s.comparison?.includes(current.id)
-        ) {
-          const dir = join(state, current.id);
-          todo = {
-            attempt: current,
-            workspace: join(dir, 'edit'),
-            brief: readFileSync(join(dir, 'TASK.md'), 'utf8'),
-          };
-        }
-      } finally {
-        // Keep the handed-off draft aligned with status and a bare verify.
-        // Another locally prepared copy can be newer but unsuitable for this edit.
-        if (todo.attempt && !best(s)) s.currentAttempt = todo.attempt.id;
-        if (search && clock) {
-          search.elapsed = elapsed(clock);
-          if (search.stop === 'running') search.stop = 'cancelled';
-          if (!noNewTrial()) v.save(s);
-        } else if (todo.attempt) v.save(s);
-      }
-      if (s.attempts.length === initial && search?.stop !== 'budget')
-        throw new Error('No selected compiler on PATH. Use plan to inspect requirements.');
-      const winner = best(s);
-      return reply({
-        scan: visibleScan(s.scan),
-        plan: p,
-        attempts: clock ? s.attempts.slice(initial) : s.attempts,
-        ...(!noNewTrial() ? { report: report(s, state, winner?.id) } : {}),
-        ...(!winner ? todo : {}),
-      });
-    };
-    return readOnly ? perform() : v.locked(perform);
-  }
-  private async scan(o: Options, reviewPlan?: ReviewPlan) {
-    const v = this.vault;
-    const { execution } = await import('./ts/project.js');
-    const selected = execution(v.root, o);
-    if (selected.script) this.progress('Package script · ' + selected.script + ' in ' + selected.workspace);
-    this.progress('Snapshotting project');
-    const start = performance.now();
-    const { id, base, state, tree, modules, commit } = await snapshot(v, this.progress, this.signal);
-    const snap = performance.now();
-    try {
-      if (reviewPlan) (await import('./checks/plan.js')).assertReview(base, reviewPlan);
-      if (o.inputs) {
-        const { fromInputs } = await import('./calls/catalog.js');
-        fromInputs(base, o);
-        selected.argv = [bin, '--case-workload', o.inputs, ...o.argv!];
-      }
-      // A Node process can drive a component renderer or another language.
-      // Explicitly selected non-JS sources need the portable replay route
-      // even when the launcher itself has a built-in JS or Python probe.
-      const focusedKind = o.focus ? language(o.focus.split('::')[0]!) : undefined;
-      const portableTarget = !!(
-        o.calls &&
-        !o.profileCommand &&
-        focusedKind &&
-        coverage.callProbes.includes(focusedKind)
-      );
-      const explicitDriver = o.calls && !o.profileCommand && existsSync(join(base, 'fast-replay.json'));
-      const scan = await worker<Scan>(
-        {
-          op: 'scan',
-          jsLinks: modules,
-          base,
-          state,
-          argv: selected.argv,
-          workload: o.workload,
-          test: selected.test,
-          jsBuild: selected.build,
-          jsCheck: selected.typecheck,
-          jsImports: selected.imports,
-          jsConfig: selected.config,
-          goal: o.goal === 'memory' ? 'memory' : undefined,
-          alloc: o.alloc,
-          quick: o.quick,
-          whole: o.whole || !!o.inputs || !!explicitDriver,
-          portableTarget,
-          profileCommand: o.profileCommand,
-        },
-        this.progress,
-        this.signal,
-      );
-      const measured = performance.now();
-      if (o.inputs) scan.command = '--inputs ' + o.inputs + ' -- ' + o.argv!.join(' ');
-      integrate(scan, base, o.scenario);
-      if (scan.level !== 'replay' && scan.hot.some((h) => /\.cu$/i.test(h.symbol.file))) {
-        const { cudaSavings } = await import('./cuda.js');
-        const edited = new Set<string>();
-        for (const h of scan.hot) {
-          const file = h.symbol.file;
-          if (!/\.cu$/i.test(file) || edited.has(file) || protectedSource(file)) continue;
-          const path = safe(base, file);
-          if (statSync(path).size > 65_536) continue;
-          const change = cudaSavings(readFileSync(path, 'utf8'));
-          if (change) {
-            h.rewrites = [change.rule];
-            edited.add(file);
-          }
-        }
-        scan.hot.sort((a, b) => Number(!!b.rewrites) - Number(!!a.rewrites));
-      }
-      if (scan.level === 'replay' && scan.hot.some((h) => h.symbol.file.endsWith('.py'))) {
-        this.progress('Checking measured Python functions for local optimizations');
-        const { catalogPython } = await import('./python/index.js');
-        await catalogPython(scan, base);
-      }
-      if (scan.built && scan.level === 'replay') {
-        this.progress('Resolving generated modules to their TypeScript sources');
-        const { mapEmitted } = await import('./ts/emitted.js');
-        mapEmitted(scan, base);
-      }
-      if (scan.hot.some((h) => /\.[cm]?[jt]sx?$/i.test(h.symbol.file))) {
-        this.progress('Checking measured functions for local optimizations');
-        const { catalog } = await import('./ts/rewrites.js');
-        catalog(scan, base);
-      }
-      if (o.scenario && scan.level === 'workload') {
-        const { serviceRewrites } = await import('./service/sqlite.js');
-        let remaining = 4_000_000;
-        for (const h of scan.hot) {
-          if (!/\.[cm]?[jt]s$/i.test(h.symbol.file)) continue;
-          const path = safe(base, h.symbol.file);
-          const size = statSync(path).size;
-          if (size > Math.min(remaining, 500_000)) continue;
-          remaining -= size;
-          const text = readFileSync(path, 'utf8');
-          if (!text.includes('node:sqlite')) continue;
-          const rules = serviceRewrites(text);
-          if (rules.length) h.rewrites = rules;
-        }
-        scan.hot.sort((a, b) => Number(!!b.rewrites) - Number(!!a.rewrites));
-      }
-      scan.phases = {
-        snapshotMs: Math.round(snap - start),
-        workerMs: Math.round(measured - snap),
-        analysisMs: Math.round(performance.now() - measured),
-      };
-      const s: Session = {
-        id,
-        engine: version,
-        commit,
-        modules,
-        tree,
-        root: v.root,
-        created: new Date().toISOString(),
-        request: o,
-        ...(o.goal || Object.keys(caps(o)).length ? { objective: objective(o) } : {}),
-        ...(o.objectives ? { objectives: o.objectives } : {}),
-        ...(reviewPlan ? { reviewPlan } : {}),
-        execution: selected,
-        scan,
-        attempts: [],
-      };
-      if (
-        scan.level !== 'replay' &&
-        !o.whole &&
-        !o.scenario &&
-        (o.calls || !scan.hot.some((h) => h.rewrites?.some((rule) => rule.id === 'cuda-buffer')))
-      ) {
-        const { collect } = await import('./calls/index.js');
-        await collect({ vault: v, session: s, progress: this.progress, signal: this.signal });
-        scan.phases.analysisMs = Math.round(performance.now() - measured);
-      }
-      this.signal?.throwIfAborted();
-      v.save(s);
-      return s;
     } catch (error) {
-      let hasBuild = !!selected.build?.length;
-      if (!hasBuild && existsSync(join(base, 'fast.toml'))) {
-        try {
-          hasBuild = /^\s*build\s*=/m.test(readFileSync(join(base, 'fast.toml'), 'utf8'));
-        } catch {}
-      }
-      const diagnosed = diagnoseExcludedProgram(v.root, base, errorText(error), hasBuild);
-      await v.discardPending(id).catch(() => {});
-      if (diagnosed) throw new Error(diagnosed);
-      throw error;
-    }
-  }
-  private async verify(s: Session, a: Attempt, o: Options, clock?: Deadline) {
-    const v = this.vault,
-      state = v.dir(s.id),
-      dir = join(state, a.id);
-    const previousPatch = a.patch;
-    if (a.result)
-      (a.previous ??= []).push({
-        at: a.verifiedAt,
-        patch: a.patch,
-        result: a.result,
-        implementation: a.implementation,
-      });
-    delete a.verifiedAt;
-    delete s.undone;
-    delete a.result;
-    delete a.files;
-    delete a.patch;
-    delete a.paths;
-    v.save(s);
-    try {
-      this.progress('Checking patch scope');
-      const language = targets(join(state, 'base')).find((t) => t.language === a.choice.language);
-      const { patch, paths } = v.patch(s, a, language?.extension);
-      const key = hash(patch);
-      if (previousPatch && previousPatch !== key && !o.agent) a.implementation = 'custom';
-      const proof = join(dir, 'proof-' + key.slice(0, 16));
-      if (existsSync(proof)) {
-        const { renameSync } = await import('node:fs');
-        renameSync(proof, proof + '-' + Date.now());
-      }
-      checkpoint(clock);
-      this.progress('Creating the verification and reference copies');
-      // These checkouts share a read-only Git object store. Do all disk work
-      // before measuring either program, and drain both tasks on failure.
-      const baseline = join(dir, 'control-' + nonce());
-      const jobs = await Promise.allSettled(
-        [proof, baseline].map((dest) => copy(v, s, dest, this.progress, this.signal)),
-      );
-      for (const job of jobs) if (job.status === 'rejected') throw job.reason;
-      checkpoint(clock);
-      git(proof, ['apply', '--index', '--whitespace=nowarn', '-'], Buffer.from(patch));
-      commit(proof, 'Trial ' + a.id);
-      atomic(join(dir, 'change.patch'), patch);
-      a.patch = key;
-      a.paths = paths;
-      if (a.choice.kind === 'port') {
-        const target = language;
-        if (!target || !paths.some((p) => p.startsWith('native/') && p.endsWith('.' + target.extension)))
-          throw new Error('Expected ' + a.choice.language + ' sources under native/');
-        a.build =
-          o.build ??
-          a.build ??
-          (existsSync(join(proof, 'native/build.py'))
-            ? ['python', 'native/build.py']
-            : existsSync(join(proof, 'native/build.mjs'))
-              ? ['node', 'native/build.mjs']
-              : undefined);
-        if (!a.build?.length) throw new Error('A port requires a reproducible build command');
-      } else if (o.build?.length) throw new Error('A custom target build is only available in port mode');
-      const files: NonNullable<Attempt['files']> = {};
-      const seal = (path: string) => {
-        const src = safe(join(state, 'base'), path),
-          dst = safe(proof, path);
-        if (!statSync(dst).isFile()) throw new Error('Expected file ' + path);
-        files[path] = [existsSync(src) ? hash(readFileSync(src)) : null, hash(readFileSync(dst))];
-      };
-      for (const path of paths) seal(path);
-      checkpoint(clock);
-      if (
-        (s.request.whole || s.scan.level === 'workload' || s.scan.callReplay || s.reviewPlan) &&
-        !(await import('./regression/python.js')).isolatedPython(v.root, this.signal)
-      ) {
-        throw new Error(
-          'incomplete observation. A Python environment may import a live or editable checkout. Use an isolated installation for this comparison.',
-        );
-      }
-      const calls = s.scan.callReplay
-        ? await (
-            await import('./calls/index.js')
-          ).checkCalls({ vault: v, session: s, progress: this.progress, signal: this.signal }, a, patch)
-        : undefined;
-      checkpoint(clock);
-      const result = await worker<Result>(
-        {
-          ...request(s, state),
-          base: baseline,
-          additional: a.additional?.map(({ focus, runtime }) => ({ focus, runtime })),
-          op: 'verify',
-          graphics: needsGraphics(a.objective ?? inherited(s), s.objectives ?? s.search?.objectives),
-          candidate: proof,
-          target: a.focus,
-          runtimeTarget: a.runtime,
-          diff: patch,
-          build: a.build,
-          runs: o.runs ?? s.request.runs,
-          gain: o.gain ?? s.request.gain,
-        },
-        this.progress,
-        this.signal,
-      );
-      if (result.timing) {
-        const { recheckTime } = await import('./calibration.js');
-        const extra = recheckTime(result.timing);
-        if (extra) result.timing.recheck = extra;
-        enforceLimits(a.objective ?? {}, result);
-        if (result.status === 'keep' && result.timing.recheck?.agrees === false) {
-          result.status = 'inconclusive';
-          result.reason =
-            'The independent timing check disagrees. Collect more runs before applying this change.';
-        }
-      }
-      if (calls) {
-        result.level = 'replay';
-        result.replay = calls;
-      }
-      for (const path of paths)
-        if (hash(readFileSync(safe(proof, path))) !== files[path]![1])
-          throw new Error('Build changed submitted sources');
-      if (a.build) {
-        for (const artifact of a.artifacts ?? []) {
-          if (!existsSync(join(proof, artifact)) || existsSync(join(state, 'base', artifact)))
-            throw new Error('Missing or conflicting build artifact ' + artifact);
-          seal(artifact);
-        }
-      }
-      checkpoint(clock);
-      if (result.status === 'keep' && s.reviewPlan) {
-        this.progress('Running the reviewed project checks');
-        const { reviewCandidate } = await import('./checks/review.js');
-        result.suite = await reviewCandidate({
-          vault: v,
-          session: s,
-          attempt: a,
-          plan: s.reviewPlan,
-          proof,
-          patch,
-          files,
-          progress: this.progress,
-          signal: this.signal,
-        });
-        if (result.suite.status !== 'pass') {
-          const failed = result.suite.results.filter((r) => r.status !== 'pass').map((r) => r.id);
-          result.status = result.suite.status === 'inconclusive' ? 'inconclusive' : 'rejected';
-          result.reason = 'Project checks · ' + result.suite.summary + ' (' + failed.join(', ') + ')';
-        }
-        checkpoint(clock);
-        for (const [path, [, digest]] of Object.entries(files))
-          if (hash(readFileSync(safe(proof, path))) !== digest)
-            throw new Error('Submitted files changed during project checks.');
-      }
-      a.files = files;
-      a.result = result;
-    } catch (e) {
-      if (this.signal?.aborted) {
-        a.result = {
-          status: 'inconclusive',
-          reason: 'Verification cancelled. The edited copy is available for another check.',
-        };
+      if (!clock && error instanceof VerificationBudgetStop) {
+        const a = currentAttempt(s);
+        if (!a) throw error;
+        if (!a.result) a.result = { status: 'inconclusive', reason: error.message, budget: error.budget };
         v.save(s);
-        report(s, state, best(s)?.id);
-        throw new Error(
-          'Verification cancelled. Resume with fast-anything verify --session ' +
-            s.id +
-            ' --attempt ' +
-            a.id,
-        );
+        return reply({ attempt: a, budget: error.budget, workspace: join(state, a.id, 'edit') });
       }
-      const reason = errorText(e);
-      const missing =
-        /no replayable calls were recorded|unstable or unavailable original|inconclusive replay|incomplete observation|missing or partial write trace|insufficient whole-workload evidence/i;
-      a.result = { status: missing.test(reason) ? 'inconclusive' : 'rejected', reason };
+      if (!clock || !search || (!this.signal?.aborted && !(error instanceof VerificationBudgetStop)))
+        throw error;
+      search.stop =
+        !clock.user?.aborted && (clock.timer.signal.aborted || error instanceof VerificationBudgetStop)
+          ? 'budget'
+          : 'cancelled';
+      if (search.stop === 'cancelled') throw error;
+      // Never start a checkout after the deadline. A completed draft can
+      // still be returned when it was saved before the timer fired.
+      const current = currentAttempt(s);
+      if (current && !current.result && error instanceof VerificationBudgetStop)
+        current.result = { status: 'inconclusive', reason: error.message, budget: error.budget };
+      if (
+        !todo.workspace &&
+        !o.agent &&
+        current &&
+        !current.result &&
+        current.implementation === 'custom' &&
+        (s.comparison?.includes(current.id) || s.attempts.slice(initial).includes(current))
+      ) {
+        const dir = join(state, current.id);
+        todo = {
+          attempt: current,
+          workspace: join(dir, 'edit'),
+          brief: readFileSync(join(dir, 'TASK.md'), 'utf8'),
+        };
+      }
+    } finally {
+      stopConfirmation(s);
+      // Keep the handed-off draft aligned with status and a bare verify.
+      // Another locally prepared copy can be newer but unsuitable for this edit.
+      if (todo.attempt && !best(s)) s.currentAttempt = todo.attempt.id;
+      if (search && clock) {
+        if (planned) search.coverage = searchCoverage(planned, s.attempts.slice(initial));
+        search.elapsed = elapsed(clock);
+        if (search.stop === 'running') search.stop = 'cancelled';
+        if (!noNewTrial()) {
+          v.save(s);
+          // A cancelled search rethrows before the normal report is written.
+          if (search.stop === 'cancelled') refreshReport();
+        }
+      } else if (todo.attempt || (s.confirmation && !noNewTrial())) v.save(s);
     }
-    a.verifiedAt = new Date().toISOString();
-    this.progress(a.id + ' · ' + a.result.status + ' · ' + a.result.reason.split('\n')[0]);
-    v.save(s);
-    report(s, state, best(s)?.id);
+    if (s.attempts.length === initial && search?.stop !== 'budget')
+      throw new Error('No selected compiler on PATH. Use plan to inspect requirements.');
+    const winner = best(s);
+    return reply({
+      scan: visibleScan(s.scan, base, s.execution?.argv),
+      plan: p,
+      attempts: clock ? s.attempts.slice(initial) : s.attempts,
+      ...(!noNewTrial() ? { report: report(s, state, winner?.id) } : {}),
+      ...(!winner ? todo : {}),
+    });
   }
 }

@@ -3,9 +3,9 @@
 Use a workload that reaches the function and compiles the source in its checkout. Run one of these commands from the corresponding example project with its files tracked in Git.
 
 ```sh
-fast-anything scan --calls --focus Main.java::uniqueCount --workload catalog
-fast-anything scan --calls --focus Main.cs::UniqueCount --workload catalog
-fast-anything scan --calls --focus src/main/kotlin/demo/Fuzzy.kt::findDuplicates --workload dedupe
+fast scan --calls --focus Main.java::uniqueCount --workload catalog
+fast scan --calls --focus Main.cs::UniqueCount --workload catalog
+fast scan --calls --focus src/main/kotlin/demo/Fuzzy.kt::findDuplicates --workload dedupe
 ```
 
 The probe runs inside a temporary copy. It snapshots the arguments, re-enters the selected function with the original objects, then records elapsed time, the result and the arguments after the call. A guard keeps recursive and concurrent entries out of that sample. The elapsed time includes child calls. Workload measurements use a clean copy.
@@ -37,7 +37,7 @@ final class Shop {
 ```
 
 ```sh
-fast-anything scan --calls --focus Main.java::duplicates -- java Main.java
+fast scan --calls --focus Main.java::duplicates -- java Main.java
 ```
 
 A record is built through its constructor. Any other class is created without running a constructor and filled field by field. The probe leaves out generic classes and methods, inner classes that need their outer object, interfaces, annotated parameters, varargs, `synchronized` and abstract methods, and types that are not data, such as `Object`, lambdas, streams, `Optional` and files. A value whose class differs from its declared type, or an object reachable twice in one call, is not recorded.
@@ -55,7 +55,7 @@ class Shop(private val orders: List<Order>) {
 ```
 
 ```sh
-fast-anything scan --calls --focus src/main/kotlin/Main.kt::duplicates -- gradle run -q
+fast scan --calls --focus src/main/kotlin/Main.kt::duplicates -- gradle run -q
 ```
 
 A class is created without running a constructor and filled property by property. The probe leaves out generic classes and functions, classes inside another class, interfaces, `object` and companion members, extension, `suspend`, `inline` and `internal` functions, annotated functions, `vararg`, expression bodies, and types that are not data, such as `Any`, function types, sequences, `Pair` and files. A value whose class is not the declared one, or one object reached twice in the arguments, is not recorded.

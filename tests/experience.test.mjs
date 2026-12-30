@@ -20,7 +20,9 @@ import { Engine } from '../dist/engine.js';
 import { menuFor, parseCommand } from '../dist/console.js';
 import { columns, clip, wrap } from '../dist/terminal.js';
 import { render } from '../dist/ui.js';
-import { action, guide, compact } from '../dist/guidance.js';
+import { action } from '../dist/commands.js';
+import { guide } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 import { protectedSource } from '../dist/languages.js';
 import { plan } from '../dist/planner.js';
 
@@ -240,7 +242,7 @@ test('help is command specific and CLI error codes offer a recovery path', () =>
   assert.ok(all.commands.includes('mcp'));
   const error = JSON.parse(run(root, 'status', '--json').stdout);
   assert.equal(error.error.code, 'session_missing');
-  assert.match(error.error.hint, /history/);
+  assert.match(error.error.hint, /Measure a command first/);
   const v = JSON.parse(run(root, 'inspect', '--compact').stdout);
   assert.equal(v.outcome, 'needs-input');
 });
@@ -299,8 +301,13 @@ test(
     const inspect = await client.callTool({ name: 'fast_inspect', arguments: { compact: true } });
     assert.equal(inspect.structuredContent.schema, 1);
     const next = inspect.structuredContent.actions[0];
-    assert.deepEqual(next.args, { workload: 'core' });
-    assert.deepEqual(next.argv.slice(0, 5), [process.execPath, cli, 'scan', '--cwd', config.args.at(-1)]);
+    // Everything the next call needs, and nothing an agent would only pay for.
+    assert.deepEqual(next, {
+      title: next.title,
+      effect: 'run',
+      tool: 'fast_scan',
+      args: { workload: 'core', compact: true },
+    });
     const steps = [];
     const result = await client.callTool(
       { name: next.tool, arguments: { ...next.args, whole: true, compact: true } },

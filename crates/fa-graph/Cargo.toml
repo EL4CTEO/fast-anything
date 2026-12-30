@@ -25,6 +25,7 @@ tree-sitter-dart = { workspace = true }
 tree-sitter-scala = { workspace = true }
 tree-sitter-lua = { workspace = true }
 tree-sitter-bash = { workspace = true }
+fa-tree-sitter-blood = { workspace = true }
 tree-sitter-typescript = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-c = { workspace = true }

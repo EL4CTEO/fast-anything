@@ -1,6 +1,6 @@
 {
   "name": "fast-anything",
-  "version": "4.0.1",
+  "version": "4.5.0",
   "description": "Profile real workloads, check for memory leaks, reduce CPU or GPU costs and verify changes in private copies.",
   "author": {
     "name": "EL4CTEO"

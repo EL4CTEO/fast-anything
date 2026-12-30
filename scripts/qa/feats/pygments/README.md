@@ -4,10 +4,10 @@ Run from the root of a built V4 checkout. The runner needs `python`, `node`
 and `git` on PATH. It reads two trusted local checkouts and rejects a different
 HEAD. It never fetches repositories or installs packages.
 
-| Input | Commit | Default location |
-|---|---|---|
+| Input                                                                                                 | Commit                                     | Default location          |
+| ----------------------------------------------------------------------------------------------------- | ------------------------------------------ | ------------------------- |
 | [Pygments 2.21.0](https://github.com/pygments/pygments/tree/a43b45dcf081b6010c6ab4428f149f7f6d2499c4) | `a43b45dcf081b6010c6ab4428f149f7f6d2499c4` | `target/feats/r/pygments` |
-| [Lodash](https://github.com/lodash/lodash/tree/f299b52f39486275a9e6483b60a410e06520c538) | `f299b52f39486275a9e6483b60a410e06520c538` | `target/v4lab/r/lodash` |
+| [Lodash](https://github.com/lodash/lodash/tree/f299b52f39486275a9e6483b60a410e06520c538)              | `f299b52f39486275a9e6483b60a410e06520c538` | `target/v4lab/r/lodash`   |
 
 ```sh
 python -B scripts/qa/feats/pygments/run.py prepare

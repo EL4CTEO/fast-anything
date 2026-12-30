@@ -44,6 +44,7 @@ export const modules: Readonly<Record<string, string>> = Object.freeze({
   ocaml: 'ocaml',
   crystal: 'crystal',
   haskell: 'haskell',
+  blood: 'blood',
   vue: 'component',
   svelte: 'component',
 });

@@ -304,6 +304,40 @@ def _skipped(frame):
     return hit[1]
 
 
+def pathlib_ops():
+    # Before 3.11 pathlib caches these functions on a class. 3.9 uses os.open as
+    # an opener for io.open, while 3.10 puts io.open itself on the accessor.
+    if sys.version_info >= (3, 11):
+        return {}
+    ops = {name: getattr(os, name) for name in ("mkdir", "unlink", "rmdir", "rename", "replace", "symlink")
+           if hasattr(os, name)}
+    ops["open"] = io.open if sys.version_info >= (3, 10) else os.open
+    if hasattr(os, "link"):
+        ops["link" if sys.version_info >= (3, 10) else "link_to"] = os.link
+    return ops
+
+
+def refresh_pathlib(before):
+    if not before:
+        return
+    after = pathlib_ops()
+
+    def patch(module):
+        cls = getattr(module, "_NormalAccessor", None)
+        if cls is None:
+            return
+        for name, hook in after.items():
+            cached = vars(cls).get(name)
+            if isinstance(cached, staticmethod):
+                cached = cached.__func__
+            # An early import cached the previous function, a late one the hook.
+            # Leave unrelated user overrides alone.
+            if cached is before[name] or cached is hook:
+                setattr(cls, name, staticmethod(hook))
+
+    hooks_after_import("pathlib", patch)
+
+
 def _install_open():
     orig = builtins.open
 
@@ -849,8 +883,10 @@ def install(closed=False, write_list=None):
         hooks.wlog = write_list
     if not _installed.get("base"):
         _installed["base"] = True
+        before = pathlib_ops()
         _install_open()
         _install_os()
+        refresh_pathlib(before)
         hooks_after_import("shutil", lambda module: _install_shutil())
         _install_processes()
     if write_list is not None and not _installed.get("mail"):

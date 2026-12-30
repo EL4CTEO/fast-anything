@@ -59,7 +59,7 @@ test('MCP discovers, previews and pins a size plan, even when reusing the tool a
   const inspect = await read('fast_inspect');
   assert.equal(inspect.checkPlan, 'fast-checks.json');
   const preview = inspect.actions.find((a) => a.tool === 'fast_check');
-  assert.deepEqual(preview.args, { dryRun: true });
+  assert.deepEqual(preview.args, { dryRun: true, compact: true });
   assert.equal(preview.effect, 'read');
   const all = await read(preview.tool, preview.args);
   assert.equal(all.check.runsCode, true);

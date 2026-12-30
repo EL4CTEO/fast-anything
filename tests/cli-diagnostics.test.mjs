@@ -1,248 +1,171 @@
-import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import test from 'node:test';
 import { Engine } from '../dist/engine.js';
-import { plan } from '../dist/planner.js';
+import { diagnoseExcludedProgram } from '../dist/ignored.js';
 import { problem } from '../dist/problems.js';
-import { toolVersionArgs } from '../dist/system.js';
-import { diagnoseExcludedProgram } from '../dist/workspace.js';
+import { git } from '../dist/workspace.js';
 
-const temp = mkdtempSync(join(tmpdir(), 'fa-cli-diag-'));
-process.env.FAST_ANYTHING_HOME = join(temp, 'home');
-test.after(() => rmSync(temp, { recursive: true, force: true, maxRetries: 5 }));
-
-function initGitRepo(root) {
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root });
-  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: root });
-  execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: root });
-  execFileSync('git', ['add', '.'], { cwd: root });
-  execFileSync('git', ['commit', '-qm', 'init'], { cwd: root });
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'fa-cli-diag-'));
+  const previous = process.env.FAST_ANYTHING_HOME;
+  process.env.FAST_ANYTHING_HOME = join(dir, 'home');
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAST_ANYTHING_HOME;
+    else process.env.FAST_ANYTHING_HOME = previous;
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const root = join(dir, 'project');
+  mkdirSync(root);
+  git(root, ['init', '-q', '--template=', '-b', 'main']);
+  return { root, dir };
 }
 
-test('verify, apply, and undo immediately refresh PROOF.md, report.html, and report.json', async () => {
-  const root = join(temp, 'proof-sync');
-  mkdirSync(root, { recursive: true });
-  writeFileSync(
-    join(root, 'bench.mjs'),
-    `export function pairSum(nums) {
+test('verify, apply, and undo immediately refresh PROOF.md, report.html, and report.json', async (t) => {
+  const { root } = fixture(t);
+  const original = `export function pairSum(nums) {
   let acc = 0;
   for (let i = 0; i < nums.length; i++) {
-    for (let j = 0; j < nums.length; j++) {
-      acc += nums[i] + nums[j];
-    }
+    for (let j = 0; j < nums.length; j++) acc += nums[i] + nums[j];
   }
   return acc;
 }
-let total = 0;
+`;
+  const source = join(root, 'math.mjs');
+  writeFileSync(source, original);
+  writeFileSync(
+    join(root, 'main.mjs'),
+    `import { pairSum } from './math.mjs';
 for (let r = 0; r < 24; r++) {
   const arr = Array.from({ length: 4000 + (r % 5) }, (_, i) => (i + r) % 7);
-  total += pairSum(arr);
-}
-console.log('total=' + total);
-`,
+  console.log(pairSum(arr));
+}`,
   );
-  initGitRepo(root);
-
-  const e = new Engine(root);
-  const scanned = await e.execute('scan', { argv: ['node', 'bench.mjs'] });
-
-  // go --native prepares an attempt (no built-in recipe for the loop) and writes initial PROOF.md.
-  const started = await e.execute('go', {
-    session: scanned.session,
+  const engine = new Engine(root);
+  const { session } = await engine.execute('scan', { argv: ['node', 'main.mjs'] });
+  const { workspace, attempt } = await engine.execute('prepare', {
+    session,
     mode: 'native',
-    runs: 3,
+    strategy: 'algorithm',
+    focus: 'math.mjs::pairSum',
   });
-  const stateDir = e.vault.dir(scanned.session);
-  const proofPath = join(stateDir, 'PROOF.md');
-  const htmlPath = join(stateDir, 'report.html');
-  const jsonPath = join(stateDir, 'report.json');
-  assert.ok(existsSync(proofPath));
-  const beforeProof = readFileSync(proofPath, 'utf8');
-  assert.match(beforeProof, /No verified winner|Pending|prepared/);
+  const state = engine.vault.dir(session);
+  const read = (name) => readFileSync(join(state, name), 'utf8');
+  const json = () => JSON.parse(read('report.json'));
+  await engine.execute('report', { session });
+  assert.match(read('PROOF.md'), /No verified winner/);
+  assert.equal(json().winner, undefined);
 
-  const attempt = started.attempt ?? started.attempts[0];
-  const editFile = join(stateDir, attempt.id, 'edit', 'bench.mjs');
-  const orig = readFileSync(editFile, 'utf8');
-  writeFileSync(
-    editFile,
-    orig.replace(
-      `  let acc = 0;
-  for (let i = 0; i < nums.length; i++) {
-    for (let j = 0; j < nums.length; j++) {
-      acc += nums[i] + nums[j];
-    }
-  }
-  return acc;`,
-      `  if (Array.isArray(nums) && nums.every((x) => typeof x === 'number' && Number.isInteger(x) && Math.abs(x) < 1000)) {
+  const fast = `  if (Array.isArray(nums) && nums.length < 1000000 &&
+      nums.every(x => Number.isInteger(x) && Math.abs(x) < 1000)) {
     let sum = 0;
     for (let i = 0; i < nums.length; i++) sum += nums[i];
     return 2 * nums.length * sum;
   }
-  let acc = 0;
-  for (let i = 0; i < nums.length; i++) {
-    for (let j = 0; j < nums.length; j++) {
-      acc += nums[i] + nums[j];
-    }
-  }
-  return acc;`,
-    ),
-  );
+`;
+  const edited = original.replace('  let acc', fast + '  let acc');
+  writeFileSync(join(workspace, 'math.mjs'), edited);
+  // No explicit report command between verification, application, and restoration.
+  const checked = await engine.execute('verify', { session, attempt: attempt.id, runs: 3 });
+  assert.equal(checked.attempt.result.status, 'keep', checked.attempt.result.reason);
+  assert.doesNotMatch(read('PROOF.md'), /No verified winner|\| prepared \|/);
+  assert.match(read('report.html'), /Ready for review/);
+  assert.equal(json().winner, attempt.id);
+  assert.equal(json().attempts[0].result.status, 'keep');
+  await engine.execute('apply', { session });
+  for (const name of ['report.html', 'PROOF.md']) assert.ok(read(name).includes('Applied ' + attempt.id));
+  assert.equal(json().applied, attempt.id);
+  assert.equal(json().undone, undefined);
+  assert.equal(readFileSync(source, 'utf8'), edited);
+  await engine.execute('undo', { session });
+  for (const name of ['report.html', 'PROOF.md']) assert.match(read(name), /Original files restored/);
+  assert.equal(json().applied, undefined);
+  assert.equal(json().undone, attempt.id);
+  assert.equal(readFileSync(source, 'utf8'), original);
 
-  // Run verify directly WITHOUT calling report: proof artifacts must synchronize immediately.
-  const verified = await e.execute('verify', {
-    session: scanned.session,
-    attempt: attempt.id,
-    runs: 3,
-  });
-  assert.equal(verified.attempt.result.status, 'keep', verified.attempt.result.reason);
-  const afterVerifyProof = readFileSync(proofPath, 'utf8');
-  assert.notEqual(afterVerifyProof, beforeProof, 'PROOF.md must refresh immediately after verify');
-  assert.ok(!afterVerifyProof.includes('| prepared |'));
-  assert.ok(!afterVerifyProof.includes('| Pending |'));
-  assert.ok(existsSync(htmlPath));
-  assert.match(readFileSync(htmlPath, 'utf8'), /Ready for review/);
-  const afterVerifyJson = JSON.parse(readFileSync(jsonPath, 'utf8'));
-  assert.equal(afterVerifyJson.winner, attempt.id);
-  assert.equal(afterVerifyJson.attempts[0].result.status, 'keep');
+  // A report destination that cannot be replaced must not undo a successful delivery.
+  const html = join(state, 'report.html');
+  renameSync(html, html + '.saved');
+  mkdirSync(html);
+  const applied = await engine.execute('apply', { session });
+  assert.equal(applied.applied, attempt.id);
+  assert.match(applied.message, /report could not be updated.*fast report/);
+  assert.equal(readFileSync(source, 'utf8'), edited);
+  assert.equal((await engine.execute('status', { session })).applied, attempt.id);
+  rmSync(html, { recursive: true });
+  await engine.execute('undo', { session });
+  assert.match(read('report.html'), /Original files restored/);
+  assert.equal(readFileSync(source, 'utf8'), original);
 
-  // Apply and undo must also refresh report.html immediately without calling report.
-  await e.execute('apply', { session: scanned.session, attempt: attempt.id });
-  assert.match(readFileSync(htmlPath, 'utf8'), new RegExp('Applied ' + attempt.id));
-
-  await e.execute('undo', { session: scanned.session });
-  assert.match(readFileSync(htmlPath, 'utf8'), /Original files restored/);
+  // An unsuccessful recheck must not leave the former winner on display.
+  writeFileSync(join(workspace, 'math.mjs'), original);
+  const rechecked = await engine.execute('verify', { session, attempt: attempt.id, runs: 3 });
+  assert.equal(rechecked.attempt.result.status, 'rejected');
+  assert.equal(json().winner, undefined);
+  assert.equal(json().undone, undefined);
+  assert.equal(json().attempts[0].result.status, 'rejected');
+  assert.match(read('report.html'), /Patch withheld/);
+  assert.match(read('PROOF.md'), /No verified winner/);
 });
 
-test('plan --port verifies runnable tools and rejects non-working PATH stubs like macOS /usr/bin/javac', () => {
-  if (process.platform === 'win32') return;
-  const binDir = join(temp, 'fake-path');
-  const root = join(temp, 'port-plan-proj');
-  mkdirSync(binDir, { recursive: true });
-  mkdirSync(root, { recursive: true });
-  writeFileSync(join(root, 'app.py'), 'def work(x):\n    return sum(range(x))\n');
-
-  // Failing stub mimicking macOS /usr/bin/javac without an installed JDK.
-  const fakeJavac = join(binDir, 'javac');
-  writeFileSync(fakeJavac, '#!/bin/sh\necho "Unable to locate a Java Runtime." >&2\nexit 1\n');
-  chmodSync(fakeJavac, 0o755);
-
-  // Working compiler stubs: clang++ accepts `--version`; zig ONLY accepts `version`.
-  const fakeClang = join(binDir, 'clang++');
-  writeFileSync(fakeClang, '#!/bin/sh\necho "clang version 21.0.0"\nexit 0\n');
-  chmodSync(fakeClang, 0o755);
-
-  const fakeZig = join(binDir, 'zig');
+test('an ignored executable missing after the configured build names the exact rule', async (t) => {
+  const { root } = fixture(t);
+  mkdirSync(join(root, 'sub', 'out'), { recursive: true });
+  writeFileSync(join(root, 'sub', '.gitignore'), '# local build\nout/\n');
+  writeFileSync(join(root, 'sub', 'out', 'runner.exe'), '');
+  writeFileSync(join(root, 'build.js'), 'console.log("build finished")');
   writeFileSync(
-    fakeZig,
-    '#!/bin/sh\nif [ "$1" = "version" ]; then echo "0.14.0"; exit 0; fi\necho "unknown option" >&2\nexit 1\n',
+    join(root, 'fast.toml'),
+    '[[workload]]\nname="app"\nrun=["./sub/out/runner.exe"]\n[checks]\nbuild=["node","build.js"]\n',
   );
-  chmodSync(fakeZig, 0o755);
-
-  assert.deepEqual(toolVersionArgs('zig'), ['version']);
-  assert.deepEqual(toolVersionArgs('go'), ['version']);
-  assert.deepEqual(toolVersionArgs('lua'), ['-v']);
-  assert.deepEqual(toolVersionArgs('kotlinc'), ['-version']);
-  assert.deepEqual(toolVersionArgs('javac'), ['--version']);
-
-  const prevPath = process.env.PATH;
-  process.env.PATH = binDir;
-  try {
-    const scan = {
-      level: 'replay',
-      files: 1,
-      symbols: 1,
-      languages: ['python'],
-      seconds: 1,
-      command: 'python app.py',
-      workload: 'adhoc',
-      probes: 1,
-      notes: [],
-      issues: [],
-      hot: [
-        {
-          symbol: { file: 'app.py', name: 'work', line: 1 },
-          self: 0.9,
-          total: 0.9,
-          share: 0.9,
-          calls: 10,
-          distinct: 10,
-          pure: true,
-          known: true,
-        },
-      ],
-      flame: [],
-      ports: true,
-      tests: false,
-      runs: 5,
-      gain: 0.03,
-    };
-    const p = plan(scan, root, { mode: 'port' });
-    const java = p.choices.find((c) => c.language === 'java');
-    const cpp = p.choices.find((c) => c.language === 'cpp');
-    const zig = p.choices.find((c) => c.language === 'zig');
-    assert.ok(java && cpp && zig);
-    assert.equal(java.available, false, 'failing javac stub must be marked unavailable');
-    assert.match(java.reason, /Missing javac/);
-    assert.equal(cpp.available, true, 'working clang++ must be marked available');
-    assert.equal(zig.available, true, 'working zig accepting `zig version` must be marked available');
-  } finally {
-    process.env.PATH = prevPath;
-  }
-});
-
-test('missing relative path excluded by .gitignore produces an actionable diagnostic', async () => {
-  const root = join(temp, 'cargo-gitignore');
-  mkdirSync(join(root, 'src'), { recursive: true });
-  writeFileSync(join(root, '.gitignore'), '/target\n');
-  writeFileSync(join(root, 'Cargo.toml'), '[package]\nname = "demo"\nversion = "0.1.0"\n');
-  writeFileSync(join(root, 'src', 'main.rs'), 'fn main() {}\n');
-  initGitRepo(root);
-
-  const fakeBinDir = join(root, 'target', 'release');
-  mkdirSync(fakeBinDir, { recursive: true });
-  const fakeBin = join(fakeBinDir, 'bench-work');
-  writeFileSync(fakeBin, '#!/bin/sh\necho ok\n');
-  if (process.platform !== 'win32') chmodSync(fakeBin, 0o755);
-
-  const e = new Engine(root);
-  await assert.rejects(e.execute('scan', { argv: ['./target/release/bench-work'] }), (err) => {
-    assert.match(err.message, /excluded by \.gitignore/i);
-    assert.match(err.message, /target\//);
-    assert.match(err.message, /\[checks\]\.build|cargo run/i);
-    const p = problem(err);
+  await assert.rejects(new Engine(root).execute('scan', {}), (error) => {
+    assert.match(error.message, /sub\/out\/runner\.exe/);
+    assert.match(error.message, /excluded by \.gitignore \(sub\/\.gitignore:2:out\/\)/);
+    assert.match(error.message, /after running \[checks\]\.build/);
+    const p = problem(error);
     assert.equal(p.code, 'excluded_artifact');
-    assert.ok(p.hint);
+    assert.match(p.hint, /\[checks\]\.build/);
     return true;
   });
 });
 
-test('nested .gitignore diagnostic reports exact matched rule, relative path, and post-build context', () => {
-  const root = join(temp, 'nested-gitignore');
-  const snap = join(temp, 'nested-gitignore-snap');
-  mkdirSync(join(root, 'sub', 'out'), { recursive: true });
-  mkdirSync(join(snap, 'sub'), { recursive: true });
-  writeFileSync(join(root, 'sub', '.gitignore'), 'out/\n');
-  writeFileSync(join(root, 'sub', 'out', 'runner'), '#!/bin/sh\necho ok\n');
-  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root });
+test('a missing build tool does not imply the build ran', async (t) => {
+  const { root } = fixture(t);
+  mkdirSync(join(root, 'out'));
+  writeFileSync(join(root, '.gitignore'), 'out/\n');
+  writeFileSync(join(root, 'out', 'builder.exe'), '');
+  writeFileSync(join(root, 'main.js'), 'console.log(42)');
+  writeFileSync(
+    join(root, 'fast.toml'),
+    '[[workload]]\nname="app"\nrun=["node","main.js"]\n[checks]\nbuild=["./out/builder.exe"]\n',
+  );
+  await assert.rejects(new Engine(root).execute('scan', {}), (error) => {
+    assert.equal(problem(error).code, 'excluded_artifact');
+    assert.match(error.message, /tools needed by \[checks\]\.build/);
+    assert.doesNotMatch(error.message, /after running/);
+    return true;
+  });
+});
 
-  const msg = diagnoseExcludedProgram(root, snap, 'cannot find the program ./sub/out/runner', false);
-  assert.ok(msg, 'expected diagnostic message');
-  assert.match(msg, /sub\/\.gitignore:1:out\//);
-  assert.match(msg, /sub\/out\/runner/);
-  assert.match(msg, /\[checks\]\.build/);
-
-  const postBuild = diagnoseExcludedProgram(root, snap, 'cannot find the program ./sub/out/runner', true);
-  assert.ok(postBuild);
-  assert.match(postBuild, /after running \[checks\]\.build/);
+test('excluded program diagnosis requires a missing relative project artifact', (t) => {
+  const { root, dir } = fixture(t);
+  const base = join(dir, 'base');
+  mkdirSync(base);
+  mkdirSync(join(root, 'target', 'release'), { recursive: true });
+  const name = 'target/release/work';
+  writeFileSync(join(root, name), '');
+  writeFileSync(join(root, 'local'), '');
+  const diagnose = (path) => diagnoseExcludedProgram(root, base, 'cannot find the program ' + path, false);
+  assert.match(diagnose('./' + name), /excluded from isolated snapshots/);
+  writeFileSync(join(root, '.gitignore'), '/target\n');
+  assert.match(diagnose('./' + name), /\.gitignore:1:\/target/);
+  assert.match(diagnose('"./' + name + '"'), /\.gitignore:1:\/target/);
+  assert.match(diagnose('./' + name), /\[checks\]\.build/);
+  for (const path of ['work', './local', 'target/release/missing', '../project/' + name, join(root, name)])
+    assert.equal(diagnose(path), undefined, path);
+  mkdirSync(join(base, 'target', 'release'), { recursive: true });
+  writeFileSync(join(base, name), '');
+  assert.equal(diagnose('./' + name), undefined);
 });

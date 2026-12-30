@@ -1383,7 +1383,6 @@ impl<'a> Walker<'a> {
         let sorts = method.as_deref().is_some_and(|m| SORTS.contains(&m)) || SORTS.contains(&dotted.as_str());
         let for_rules = if sorts { format!("{}.sort", root.as_deref().unwrap_or("it")) } else { written.clone() };
         st.scan.calls.push(CallFact {
-            leaves: false,
             canon: if sorts { for_rules.clone() } else { dotted },
             callee: for_rules,
             line: line_of(node),
@@ -1395,6 +1394,7 @@ impl<'a> Walker<'a> {
             io,
             is_new: matches!(node.kind(), "object_creation_expression" | "new_expression"),
             source: one_line(txt(node, src), 120),
+            once: false,
         });
         st.written.push(written);
 
@@ -1476,7 +1476,13 @@ fn imports(d: Dialect, root: Node<'_>, src: &str) -> Vec<Import> {
                 let mut specs = Vec::new();
                 paths(n, src, &mut specs);
                 for module in specs {
-                    out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, resolved: None });
+                    out.push(Import {
+                        module,
+                        names: Vec::new(),
+                        line: line_of(n),
+                        top_level: true,
+                        ..Import::default()
+                    });
                 }
                 continue;
             }
@@ -1491,7 +1497,7 @@ fn imports(d: Dialect, root: Node<'_>, src: &str) -> Vec<Import> {
             }
             _ => continue,
         };
-        out.push(Import { module, names, line: line_of(n), top_level: true, resolved: None });
+        out.push(Import { module, names, line: line_of(n), top_level: true, ..Import::default() });
     }
     out
 }

@@ -9,9 +9,7 @@ const IO = ['printf', 'vprintf', 'print_r', 'var_dump', 'var_export', 'fopen', '
     'curl_exec', 'fsockopen', 'ob_start', 'flush', 'session_start', 'opendir', 'scandir', 'glob', 'touch', 'rename', 'copy',
     'tempnam', 'ini_set', 'set_time_limit', 'putenv', 'getenv', 'fclose', 'readfile', 'stream_get_contents', 'trigger_error'];
 const NONDET = ['rand', 'mt_rand', 'random_int', 'random_bytes', 'uniqid', 'time', 'microtime', 'hrtime', 'date', 'gmdate',
-    'mktime', 'strtotime', 'shuffle', 'str_shuffle', 'array_rand', 'lcg_value', 'mt_srand', 'srand', 'getmypid',
-    'gettimeofday', 'getdate', 'idate', 'localtime', 'strftime', 'gmstrftime', 'date_create', 'date_create_immutable',
-    'openssl_random_pseudo_bytes'];
+    'mktime', 'strtotime', 'shuffle', 'str_shuffle', 'array_rand', 'lcg_value', 'mt_srand', 'srand', 'getmypid'];
 const SCALARS = ['int', 'float', 'string', 'bool', 'array', 'mixed', 'null', '?int', '?float', '?string', '?bool', '?array',
     'int|float', 'float|int', 'iterable', 'false', 'true'];
 const SKIP = [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT];

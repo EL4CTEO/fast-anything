@@ -1,3 +1,4 @@
+import { toolPath } from '../tool-path.js';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, join } from 'node:path';
@@ -105,12 +106,12 @@ export function checkFailure(dir: string) {
 function python() {
   const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
   for (const name of candidates) {
-    const p = spawnSync(name, ['-I', '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'], {
+    const p = spawnSync(toolPath(name), ['-I', '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'], {
       timeout: 4000,
       windowsHide: true,
       stdio: 'ignore',
     });
-    if (p.status === 0) return name;
+    if (p.status === 0) return toolPath(name);
   }
   throw new Error('Install Python 3.9 or later and activate the environment used by the project.');
 }

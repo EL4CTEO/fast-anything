@@ -521,9 +521,9 @@ pub fn samples_line(doc: &Value) -> String {
 pub fn markdown(list: &[Evidence], after_host: bool) -> String {
     let mut md = String::from("\n## On-device (ART)\n\n");
     md.push_str(if after_host {
-        "Measured on the device and imported with `fast-anything import`, not by fast-anything's bench. ART timings can't be compared with the host numbers above, so no speed-up is computed across the two.\n"
+        "Measured on the device and imported with `fast import`, not by fast-anything's bench. ART timings can't be compared with the host numbers above, so no speed-up is computed across the two.\n"
     } else {
-        "Measured on the device and imported with `fast-anything import`, not by fast-anything's bench. ART timings can't be compared with host numbers, so no speed-up is computed from them.\n"
+        "Measured on the device and imported with `fast import`, not by fast-anything's bench. ART timings can't be compared with host numbers, so no speed-up is computed from them.\n"
     });
     for e in list {
         let t = |path: &[&str]| text(&e.doc, path);

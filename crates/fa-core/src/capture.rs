@@ -20,6 +20,10 @@ pub struct Raised {
     #[serde(rename = "type")]
     pub type_name: String,
     pub message: String,
+    /// What else the exception carries (a code, a cause, the fields a program gave it), in wire
+    /// form. Absent when there is nothing, and in recordings: only replay answers have it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
 /// One thing a call asked the outside world, and the answer it got, so the function can run again

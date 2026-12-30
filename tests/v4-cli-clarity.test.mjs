@@ -3,7 +3,8 @@ import test from 'node:test';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { guide, action } from '../dist/guidance.js';
+import { guide } from '../dist/guidance.js';
+import { action } from '../dist/commands.js';
 import { homeFor, safeContinuations } from '../dist/console.js';
 import { MenuState, menuFrame } from '../dist/menu.js';
 import { columns, plain } from '../dist/terminal.js';
@@ -47,7 +48,7 @@ test('a time comparison includes the per-run difference, evidence and files whil
   const saved = structuredClone(v);
   const text = output(v);
   assert.match(text, /500\.0 ms less \(33\.3%\)/);
-  assert.match(text, /Files in patch · src\/build\.js/);
+  assert.match(text, /Patch\s+src\/build\.js/);
   assert.match(text, /3 runs per version/);
   assert.match(text, /filtered output matched · 1 output file/);
   assert.match(text, /Your project is unchanged/);
@@ -123,7 +124,7 @@ test('the goal and its costs stay distinct, even with no readings or a zero refe
   };
   const text = output(view(trial({ timing: t })));
   assert.match(text, /70\.0 MiB less \(70\.0%\)/);
-  assert.match(text, /Elapsed time 1\.000 s → 1\.025 s · 25\.0 ms more \(2\.5%\)/);
+  assert.match(text, /Elapsed time\s+1\.000 s → 1\.025 s · 25\.0 ms more \(2\.5%\)/);
   assert.match(text, /Allowed slowdown 5\.0%/);
   const missing = output(
     view(
@@ -294,4 +295,36 @@ test('project previews keep argument boundaries and show human units, then disti
     assert.ok(done.includes(label + ' · bench-'));
   assert.match(done, /Check the file path/);
   assert.doesNotMatch(done, /HIDDEN/);
+});
+
+test('a Git comparison opens with its verdict and calls a change only what is outside the noise', () => {
+  const row = { candidate: 'WORKTREE', status: 'pass', reason: 'The full interval is within the limit.' };
+  const samples = { base: [1, 1, 1], trial: [0.5, 0.5, 0.5], control: [1, 1, 1] };
+  const guard = (status, extra) =>
+    output({
+      action: 'guard',
+      regression: {
+        status,
+        summary: 'unused',
+        workload: 'adhoc',
+        dependencies: 'current',
+        baseline: 'b7604440b1a7ffff',
+        candidate: 'WORKTREE',
+        slowdown: 0.05,
+        comparisons: [{ ...row, status, ...extra }],
+      },
+    });
+  const timed = { before: 1, noise: 0.03, samples };
+  const faster = guard('pass', { ...timed, after: 0.5, change: -0.5, low: -0.52, high: -0.48 });
+  assert.match(faster, /✓ Within the limit\s+50\.0% less time/);
+  assert.match(faster, /At most 5\.0% more time/);
+  assert.match(
+    guard('pass', { ...timed, after: 0.99, change: -0.01, low: -0.03, high: 0.01 }),
+    /no clear change/,
+  );
+  assert.match(
+    guard('regression', { ...timed, after: 2, change: 1, low: 0.9, high: 1.1 }),
+    /✗ Regression\s+100\.0% more time/,
+  );
+  assert.doesNotMatch(guard('mismatch', { reason: 'Output changed.' }), /undefined|NaN/);
 });

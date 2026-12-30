@@ -4,7 +4,7 @@ The [signature comparison example](../examples/v4-wasm/) uses WebAssembly Text F
 
 ```sh
 cd examples/v4-wasm
-fast-anything scan --calls --focus distance.wat::distance
+fast scan --calls --focus distance.wat::distance
 ```
 
 The build command in `fast.toml` compiles `distance.wat` in each disposable copy. The Node host loads the resulting module and calls its `distance` export. The export accepts two signed 32-bit integers and counts the bit positions where they differ. Only the Node host reads files or sends call records, so the module’s import interface stays unchanged.

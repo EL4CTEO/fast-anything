@@ -15,6 +15,7 @@ fa-core = { workspace = true }
 anyhow = { workspace = true }
 which = { workspace = true }
 blake3 = { workspace = true }
+rayon = { workspace = true }
 fs4 = { workspace = true }
 
 [dev-dependencies]
@@ -24,4 +25,5 @@ tempfile = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Storage_FileSystem", "Wdk_Graphics_Direct3D"] }
+pdb-addr2line = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_WindowsProgramming", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Storage_FileSystem", "Wdk_Graphics_Direct3D"] }

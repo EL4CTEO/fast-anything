@@ -87,6 +87,8 @@ export function componentEntry(
 
 // Traverse data descriptors once. JSON.stringify on the input object itself
 // could invoke a getter or toJSON method, collapse holes, or erase signed zero.
+// In results and final arguments, one leading NUL marks bigint decimal text.
+// Escape any string starting with NUL by doubling it. Inputs stay plain JSON.
 function encoder(any: string) {
   return `const __faCallsEncode = (root${any},limit${any},output${any}) => {
           const seen = new __faCallsGlobal.WeakSet();
@@ -101,13 +103,14 @@ function encoder(any: string) {
             if (depth > 13) throw 0;
             if (x===null || typeof x==="boolean" || typeof x==="string") {
               if (typeof x==="string" && x.length>limit) throw 0;
+              if (output && typeof x==="string" && x[0]==="\\u0000") x="\\u0000"+x;
               return put(__faCallsGlobal.JSON.stringify(x));
             }
             if (typeof x==="number") {
               if (!__faCallsGlobal.Number.isFinite(x) || (__faCallsGlobal.Number.isInteger(x) && !__faCallsGlobal.Number.isSafeInteger(x))) throw 0;
               return put(__faCallsGlobal.Object.is(x,-0) ? "-0" : __faCallsGlobal.String(x));
             }
-            if (output && typeof x==="bigint") return put(__faCallsGlobal.JSON.stringify(__faCallsGlobal.String(x)));
+            if (output && typeof x==="bigint") return put(__faCallsGlobal.JSON.stringify("\\u0000"+__faCallsGlobal.String(x)));
             if (typeof x!=="object" || __faCallsIsProxy(x) || seen.has(x)) throw 0;
             seen.add(x);
             const array=__faCallsGlobal.Array.isArray(x);

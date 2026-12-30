@@ -20,9 +20,7 @@ export function code(unit: Unit, node: t.Node) {
   return unit.text.slice(node.start, node.end);
 }
 
-function nameOf(fn: FunctionPath) {
-  const node = fn.node,
-    parent = fn.parentPath?.node;
+export function functionName(node: t.Function, parent: t.Node | undefined) {
   if (t.isFunctionDeclaration(node) && node.id) return node.id.name;
   if (t.isObjectMethod(node) || t.isClassMethod(node) || t.isClassPrivateMethod(node)) {
     if (t.isIdentifier(node.key) && !node.computed) return node.key.name;
@@ -48,20 +46,23 @@ function nameOf(fn: FunctionPath) {
 
 // Keep source offsets rather than reprinting the file. Comments, formatting,
 // line endings and all bytes outside the selected edits stay with the author.
-export function parseUnit(file: string, text: string): Unit {
+export function parseProgram(file: string, text: string) {
   const plugins: NonNullable<ParserOptions['plugins']> = ['decorators-legacy'];
   if (typedFile.test(file)) plugins.push('typescript');
   if (/\.[jt]sx$|\.[cm]?js$/i.test(file)) plugins.push('jsx');
-  const ast = parse(text, {
+  return parse(text, {
     sourceFilename: file,
     sourceType: 'unambiguous',
     plugins,
     allowReturnOutsideFunction: true,
   });
+}
+
+export function parseUnit(file: string, text: string, ast = parseProgram(file, text)): Unit {
   const functions: NamedFunction[] = [];
   traverse(ast, {
     Function(path) {
-      const name = nameOf(path);
+      const name = functionName(path.node, path.parentPath?.node);
       const { loc } = path.node;
       if (name && loc) functions.push({ name, line: loc.start.line, end: loc.end.line, path });
     },

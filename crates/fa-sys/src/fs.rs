@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 pub use crate::glob::glob_match;
+pub use crate::stamp::Stamp;
 
 /// Writes `bytes` to `path` so that readers see either the old file or the new one, never half of
 /// it: the data goes to a temporary file in the same folder, then replaces the target. Missing

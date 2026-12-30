@@ -1,6 +1,6 @@
 # fast-anything's PowerShell loader: given a function and the library of its verified Rust port,
 # returns the function that calls the port (or the function itself when the port can't be loaded).
-# Called by the block fast-anything enable adds after the function; not meant to be used by hand.
+# Called by the block fast enable adds after the function; not meant to be used by hand.
 param($__fa_f, $__fa_lib)
 try {
     . (Join-Path $PSScriptRoot 'types.ps1')

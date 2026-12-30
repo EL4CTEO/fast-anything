@@ -12,7 +12,7 @@ export const examples = [
 
 export function demo(kind = 'memory'): { root: string; name: Command; input: Options } {
   if (!examples.some((e) => e.value === kind))
-    throw new Error('Try fast-anything demo memory, speed, cpu, leaks, matrix or resources.');
+    throw new Error('Try fast demo memory, speed, cpu, leaks, matrix or resources.');
   if (kind === 'matrix') {
     const root = fileURLToPath(new URL('../examples/v4-matrix/', import.meta.url));
     return {

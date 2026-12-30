@@ -18,8 +18,8 @@ pub const CALLS_LEFT: u64 = 2;
 /// When batching is turned off and nothing says whether the calls repeat, a cache is promised at
 /// most this part of the wait: some answers may repeat, nobody knows how many.
 pub const CACHE_GUESS_HIGH: f64 = 0.25;
-/// The part of the repeated wait a cache is sure to remove when the repeats are known.
-pub const CACHE_SURE_PART: f64 = 0.7;
+/// Parameter counts alone cannot guarantee a positive saving from a cache.
+pub const CACHE_SURE_PART: f64 = 0.0;
 
 /// Finds loops that run one query or request per pass.
 #[derive(Debug, Clone, Copy, Default)]
@@ -97,24 +97,21 @@ impl Detector for NPlusOne {
             } else {
                 // Batching is turned off: the cure left is a cache, which pays only for repeats.
                 let (title, estimate) = match b.distinct() {
-                    Some(d) => {
-                        let saved = sh * (1.0 - (d.max(1) as f64 / nf).min(1.0));
-                        (
-                            format!("{} {many}, only {} of them different", num(n), num(d)),
-                            Estimate {
-                                low: CACHE_SURE_PART * saved,
-                                high: saved,
-                                confidence: if sure { Level::Medium } else { Level::Low },
-                                basis: format!(
-                                    "{} {many} took {} ({} of the run) and {} of them were different. Answering the repeats from memory saves up to that share; the low end allows for answers that cannot be reused.",
-                                    num(n),
-                                    secs(total),
-                                    pct(sh),
-                                    num(d)
-                                ),
-                            },
-                        )
-                    }
+                    Some(d) => (
+                        format!("{} {many} with {} observed parameter sets", num(n), num(d)),
+                        Estimate {
+                            low: CACHE_SURE_PART * sh,
+                            high: sh,
+                            confidence: Level::Low,
+                            basis: format!(
+                                "{} {many} took {} ({} of the run). Counts leave reuse scope, wait per repeat and \
+                                 cache overhead unknown.",
+                                num(n),
+                                secs(total),
+                                pct(sh)
+                            ),
+                        },
+                    ),
                     None => (
                         format!("{} {many} sent one at a time in a loop", num(n)),
                         Estimate {
@@ -133,12 +130,9 @@ impl Detector for NPlusOne {
                 (
                     title,
                     format!(
-                        "`{name}` sends {} {many}, one for each pass of a loop. Every {one} waits on {waits_on} by itself, and \
-                         together the waiting takes {} ({} of the run). Keeping each answer the first time it arrives, and \
-                         reusing it, removes the calls that ask for something already known.",
-                        num(n),
-                        secs(total),
-                        pct(sh)
+                        "`{name}` sends {} {many} in a loop. Check the source, permissions and freshness of each read. \
+                         Preserve writes, errors and retries. Measure elapsed time and memory with a bounded cache.",
+                        num(n)
                     ),
                     estimate,
                     Level::Low,
@@ -409,12 +403,12 @@ mod tests {
         w.config.plays.disabled = vec![PlayKind::BatchIo];
         let f = &run(&w)[0];
         assert_eq!(f.plays, [PlayKind::Cache]);
-        let saved = 0.4 * (1.0 - 30.0 / 300.0);
-        close(f.estimate.high, saved);
-        close(f.estimate.low, 0.7 * saved);
-        assert_eq!(f.title, "300 database queries, only 30 of them different");
-        assert!(f.summary.contains("Keeping each answer") && !f.summary.contains("big calls"), "{}", f.summary);
-        assert!(f.estimate.basis.contains("memory") && !f.estimate.basis.contains("Batching"), "{}", f.estimate.basis);
+        close(f.estimate.high, f.share);
+        close(f.estimate.low, 0.0);
+        assert_eq!(f.estimate.confidence, Level::Low);
+        assert_eq!(f.title, "300 database queries with 30 observed parameter sets");
+        assert!(f.summary.contains("freshness") && !f.summary.contains("big calls"), "{}", f.summary);
+        assert!(f.estimate.basis.contains("cache overhead") && !f.estimate.basis.contains("Batching"));
         assert_readable(std::slice::from_ref(f));
     }
 

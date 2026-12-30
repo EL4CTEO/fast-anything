@@ -1,5 +1,6 @@
+import { odds } from './calibration.js';
 import type { Timing } from './model.js';
-import { timingThreshold } from './meta.js';
+import { drawnSeed, loadNote, timingThreshold } from './meta.js';
 import { targetMetric } from './measurements.js';
 
 export const distributionStyle = `
@@ -86,7 +87,12 @@ export function distribution(t: Timing, verified: boolean) {
     : '';
   if (gate) {
     const above = t.low > gate.ratio;
-    note = `<p class="conclusion">The lower bound of <strong>${ratio(t.low)}</strong> ${above ? 'cleared' : 'did not clear'} the ${gate.basis} threshold.${above && !verified ? ' Timing alone cannot qualify a patch.' : ''}</p>`;
+    // When the interval fell short, the rounds may still have proved the gain: say which did.
+    const won = !above && t.paired?.proves && drawnSeed(t.paired) ? t.paired : undefined;
+    const rounds = won
+      ? ` The candidate still won <strong>${won.wins} of ${won.rounds}</strong> paired rounds by more than the minimum saving${loadNote(t)}. With a gain under the minimum that happens by luck in at most ${odds(won.chance)} sessions at one look, and the count cleared the timing threshold.${won.low && won.high ? ` Inside a round it was ${ratio(won.low)} – ${ratio(won.high)} faster (95% interval).` : ''}`
+      : '';
+    note = `<p class="conclusion">The lower bound of <strong>${ratio(t.low)}</strong> ${above ? 'cleared' : 'did not clear'} the ${gate.basis} threshold.${rounds}${(above || won) && !verified ? ' Timing alone cannot qualify a patch.' : ''}</p>`;
   }
   return `<section class="timing ${verified ? 'verified' : ''}"><div><h2><small class="num">01</small>Elapsed time</h2><small>${t.samples.base.length} runs per series</small></div>
  <div class="dist"><small>Run</small><div class="axis"><span>${ms(low)}</span><span>${ms(high)}</span></div><small style="text-align:right">Median</small>${rows}</div>

@@ -219,6 +219,18 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// A disposable profiling context. Never import, replace or save old project state.
+    pub fn measurement(root: &Path) -> Result<Ctx> {
+        let root = util::absolute(root);
+        let fast = root.join(".fast");
+        fs::create_dir_all(&fast).context("creating profiler scratch space")?;
+        ensure!(
+            fs::symlink_metadata(&fast)?.is_dir() && fast.canonicalize()?.starts_with(root.canonicalize()?),
+            "profiler scratch directory escapes its checkout"
+        );
+        Ok(Ctx { root, fast, state: State::default() })
+    }
+
     /// The original changed since the port recorded it: its recorded calls and its Rust may be out of date.
     pub fn stale(&self, port: &Port) -> bool {
         let Ok(text) = fs::read_to_string(self.root.join(&port.file)) else { return false };
@@ -261,7 +273,7 @@ impl Ctx {
                 }
                 Err(e) => {
                     return Err(e).context(
-                        "reading .fast/state.json (it can't be parsed: run  fast-anything scan -- ...  to start over, which keeps the old file as state.json.bad, or delete it)",
+                        "reading .fast/state.json (it can't be parsed: run  fast scan -- ...  to start over, which keeps the old file as state.json.bad, or delete it)",
                     );
                 }
             }
@@ -284,7 +296,7 @@ impl Ctx {
             .runtime
             .as_deref()
             .filter(|_| !self.state.command.is_empty())
-            .context("no scan yet: run  fast-anything scan -- python your_app.py  (or node)")
+            .context("no scan yet: run  fast scan -- python your_app.py  (or node)")
     }
 
     pub fn lib_dir(&self) -> PathBuf {
@@ -316,7 +328,7 @@ impl Ctx {
         let names = || ports.keys().cloned().collect::<Vec<_>>().join(", ");
         match id {
             None => match ports.len() {
-                0 => bail!("nothing ported yet: run  fast-anything port"),
+                0 => bail!("nothing ported yet: run  fast port"),
                 1 => Ok(ports.keys().next().cloned().unwrap_or_default()),
                 _ => bail!("which one? {}", names()),
             },
@@ -327,7 +339,7 @@ impl Ctx {
                     ports.values().filter(|p| p.func == id || p.id.ends_with(&suffix)).map(|p| &p.id).collect();
                 match hits.as_slice() {
                     [one] => Ok((*one).clone()),
-                    [] if ports.is_empty() => bail!("nothing ported yet: run  fast-anything port {id}"),
+                    [] if ports.is_empty() => bail!("nothing ported yet: run  fast port {id}"),
                     [] => bail!("no port called {id} (have: {})", names()),
                     _ => bail!("{id} is ambiguous: {}", names()),
                 }
@@ -359,7 +371,7 @@ mod tests {
             let root = project_with_state(name, bytes);
             assert!(unreadable(&root), "{name}");
             let err = format!("{:#}", Ctx::open(&root).err().expect("a state that can't be parsed"));
-            assert!(err.contains(".fast/state.json") && err.contains("fast-anything scan"), "{name}: {err}");
+            assert!(err.contains(".fast/state.json") && err.contains("fast scan"), "{name}: {err}");
             assert_eq!(fs::read(root.join(".fast/state.json")).unwrap(), bytes, "open leaves the file alone");
 
             let ctx = Ctx::open_or_reset(&root).unwrap();

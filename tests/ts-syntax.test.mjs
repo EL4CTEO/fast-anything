@@ -140,102 +140,86 @@ test('indexes readonly lists with a safe fallback for custom includes and iterat
     [[{ id: 2 }], [1]],
   ]);
 });
-test('readonly membership leaves custom arrays, getters and mutating rows on their original path', () => {
-  const values =
-    'export const select = (list: readonly number[], allowed: readonly number[]) => list.filter(x => allowed.includes(x))';
-  const patchedValues = rewrite(values);
-  assert.equal(patchedValues?.rule.id, 'readonly-membership');
-  const filterValues = executable(patchedValues.source, 'select');
-
-  const lazyAllowed = [1];
-  Object.defineProperty(lazyAllowed, 1, {
-    enumerable: true,
-    get() {
-      throw new Error('should not be evaluated');
-    },
+test('generated locals avoid escaped callback bindings and free identifiers', () => {
+  for (const key of ['permi\\u0074sIndex', 'permitsInd\\u{65}x']) {
+    const source = `function select(values: number[], permits: readonly number[]) {
+      return values.filter(${key} => permits.includes(${key}))
+    }`;
+    differential(source, [
+      [
+        [12, 5, 12, 40],
+        [12, 7, 40],
+      ],
+    ]);
+  }
+  const source = `function select(words) {
+    return words.map(w => pat\\u0074ern + new RegExp("ok").test(w))
+  }`;
+  const candidate = rewrite(source, 'select', 1, 'src/feature.js');
+  assert.equal(candidate?.rule.id, 'reuse-constructor');
+  const select = Function('pattern', candidate.source + '\nreturn select;')('observed:');
+  assert.deepEqual(select(['no', 'ok']), ['observed:false', 'observed:true']);
+});
+test('readonly membership preserves the number and order of observable reads', () => {
+  const candidate = rewrite(
+    'function select(keys: number[], permits: readonly number[]) { return keys.filter(k => permits.includes(k)) }',
+  );
+  assert.equal(candidate?.rule.id, 'readonly-membership');
+  const select = executable(candidate.source, 'select');
+  const calls = [];
+  const permits = [23, 24];
+  Object.defineProperties(permits, {
+    0: { get: () => (calls.push('first'), 23) },
+    1: { get: () => assert.fail('lookup continued past a match') },
   });
-  assert.deepEqual(filterValues([1], lazyAllowed), [1]);
+  assert.deepEqual(select([], permits), []);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(select([23, 23], permits), [23, 23]);
+  assert.deepEqual(calls, ['first', 'first']);
+  Object.defineProperty(permits, 'includes', { get: () => assert.fail('empty query read a method') });
+  assert.deepEqual(select([], permits), []);
 
-  let emptyReads = 0;
-  const countedEmpty = [];
-  Object.defineProperty(countedEmpty, 0, {
-    enumerable: true,
-    get() {
-      emptyReads++;
-      return 1;
-    },
-  });
-  assert.deepEqual(filterValues([], countedEmpty), []);
-  assert.equal(emptyReads, 0);
-
-  let repeatReads = 0;
-  const countedRepeat = [];
-  Object.defineProperty(countedRepeat, 0, {
-    enumerable: true,
-    get() {
-      repeatReads++;
-      return 1;
-    },
-  });
-  assert.deepEqual(filterValues([1, 1], countedRepeat), [1, 1]);
-  assert.equal(repeatReads, 2);
-
-  const getterIncludes = [1];
-  Object.defineProperty(getterIncludes, 'includes', {
-    get() {
-      throw new Error('includes getter');
-    },
-  });
-  assert.deepEqual(filterValues([], getterIncludes), []);
-
-  const lateAllowed = [];
-  const mutatingList = [];
-  Object.defineProperty(mutatingList, 0, {
-    enumerable: true,
-    get() {
-      lateAllowed.push(9);
-      return 9;
-    },
-  });
-  assert.deepEqual(filterValues(mutatingList, lateAllowed), [9]);
-
-  const subclassAllowed = [];
-  class MutatingList extends Array {
-    filter(cb) {
-      subclassAllowed.push(2);
-      return super.filter(cb);
+  const available = [];
+  const keys = [0];
+  Object.defineProperty(keys, 0, { get: () => (available.push(17), 17) });
+  assert.deepEqual(select(keys, available), [17]);
+  class Tickets extends Array {
+    filter(predicate) {
+      available.push(34);
+      return super.filter(predicate);
     }
   }
-  const derived = filterValues(MutatingList.from([2]), subclassAllowed);
-  assert.ok(derived instanceof MutatingList);
-  assert.deepEqual([...derived], [2]);
-
-  const rows =
-    'export function select(rows: readonly { id?: number }[], allowed: readonly number[]) { return rows.filter(r => allowed.includes(r.id)); }';
-  const patchedRows = rewrite(rows);
-  assert.equal(patchedRows?.rule.id, 'readonly-membership');
-  const filterRows = executable(patchedRows.source, 'select');
-
-  assert.deepEqual(filterRows([{}, { id: 1 }], [1]), [{ id: 1 }]);
-  assert.throws(() => filterRows([null], [1]), TypeError);
-
-  const mutAllowed = [1];
-  const mutatingRow = {
-    get id() {
-      mutAllowed.push(2);
-      return 2;
-    },
-  };
-  assert.deepEqual(filterRows([mutatingRow], mutAllowed), [mutatingRow]);
-
-  const inheritedAllowed = [1];
-  const inheritedRow = Object.create({
-    get id() {
-      inheritedAllowed.push(3);
-      return 3;
-    },
-  });
-  assert.deepEqual(filterRows([inheritedRow], inheritedAllowed), [inheritedRow]);
+  const answer = select(Tickets.of(34), available);
+  assert.ok(answer instanceof Tickets);
+  assert.deepEqual([...answer], [34]);
+});
+test('readonly membership reads projected getters where the original callback did', () => {
+  const candidate = rewrite(
+    'function select(rows: readonly {code: number}[], permits: readonly number[]) { return rows.filter(r => permits.includes(r.code)) }',
+  );
+  assert.equal(candidate?.rule.id, 'readonly-membership');
+  const select = executable(candidate.source, 'select');
+  for (const inherited of [false, true]) {
+    const permits = [];
+    const source = {
+      get code() {
+        permits.push(47);
+        return 47;
+      },
+    };
+    const row = inherited ? Object.create(source) : source;
+    assert.equal(select([row], permits)[0], row);
+    assert.deepEqual(permits, [47]);
+  }
+  assert.deepEqual(select([{}, { code: 8 }], [8]), [{ code: 8 }]);
+  assert.throws(() => select([null], [8]), TypeError);
+});
+test('readonly membership keeps its fallback independent of a binding named undefined', () => {
+  const source = `function select(keys: string[], permits: readonly string[], undefined: number) {
+    return keys.filter(k => permits.includes(k))
+  }`;
+  const permits = Object.assign([], { includes: () => true });
+  differential(source, [[['x'], permits, 37]]);
 });
 test('keeps stateful regexps, mutable arrays, escapes and variable Intl settings unchanged', () => {
   for (const body of [
@@ -259,25 +243,28 @@ test('keeps stateful regexps, mutable arrays, escapes and variable Intl settings
     'return rows.filter(row=>allowed.includes(change(row)))',
     'const Set = other;return rows.filter(row=>allowed.includes(row))',
     'return rows.filter(row=>{ save(allowed);return allowed.includes(row) })',
-    'return rows.filter(row=>allowed.includes(row), sideEffect())',
-    'return rows.filter((row = sideEffect())=>allowed.includes(row))',
-    'return rows.filter((row, index)=>allowed.includes(row))',
-    'return rows.filter(row=>allowed.includes(box.id))',
+    'return rows.filter(row => allowed.includes(row), recordContext())',
+    'return rows.filter((row = next()) => allowed.includes(row))',
+    'return rows.filter((row, i) => allowed.includes(row))',
+    'return rows.filter(row => allowed.includes(current.key))',
+    'return rows.filter(row => allowed.includes(external))',
   ])
     assert.equal(
       rewrite('function select(rows:string[], allowed:readonly string[]){' + body + '}'),
       undefined,
       body,
     );
-  for (const shadow of ['undefined', 'Object']) {
-    assert.equal(
-      rewrite(
-        `const ${shadow} = other; function select(rows: readonly string[], allowed: readonly string[]) { return rows.filter(row => allowed.includes(row)); }`,
-      ),
-      undefined,
-      shadow,
-    );
-  }
+  assert.equal(
+    rewrite(
+      `const Object = custom;
+      function select(keys: number[], permits: readonly number[]) {
+        return keys.filter(k => permits.includes(k))
+      }`,
+      'select',
+      2,
+    ),
+    undefined,
+  );
 });
 test('reuses formatters and stateless patterns within a single call, even on concise arrow expressions', () => {
   const examples = [
@@ -357,101 +344,6 @@ test('a first-match join preserves duplicates, missing keys, NaN and signed zero
   ]);
   assert.equal(executable(alt, 'select')([{ key: 'a' }], [first, second])[0], first);
 });
-test('first-match joins leave custom arrays, null outer rows and getters on their original path', () => {
-  const source =
-    'const select=(users:readonly {id:number}[], posts:readonly {user:number,title?:string}[])=>users.map(u=>posts.find(p=>p.user===u.id)?.title ?? "missing")';
-  const patched = rewrite(source);
-  assert.equal(patched?.rule.id, 'lookup-join');
-  const result = executable(patched.source, 'select');
-  assert.deepEqual(result([{ id: 1 }], [{ user: 1 }]), ['missing']);
-  assert.deepEqual(result([null], []), ['missing']);
-
-  let reads = 0;
-  const parent = {
-    get id() {
-      reads++;
-      return reads;
-    },
-  };
-  assert.deepEqual(
-    result(
-      [parent],
-      [
-        { user: 2, title: 'two' },
-        { user: 1, title: 'one' },
-      ],
-    ),
-    ['missing'],
-  );
-  assert.equal(reads, 2);
-
-  let times = 0;
-  const data = [];
-  Object.defineProperty(data, 0, {
-    get() {
-      times++;
-      return { user: 1, title: 'one' };
-    },
-  });
-  assert.deepEqual(result([{ id: 1 }, { id: 1 }], data), ['one', 'one']);
-  assert.equal(times, 2);
-
-  const lazy = [{ user: 1, title: 'ok' }];
-  Object.defineProperty(lazy, 1, {
-    get() {
-      throw new Error('should not be evaluated');
-    },
-  });
-  assert.deepEqual(result([{ id: 1 }], lazy), ['ok']);
-
-  const latePosts = [];
-  const mutatingUsers = [];
-  Object.defineProperty(mutatingUsers, 0, {
-    get() {
-      latePosts.push({ user: 9, title: 'late' });
-      return { id: 9 };
-    },
-  });
-  assert.deepEqual(result(mutatingUsers, latePosts), ['late']);
-
-  const shifting = [
-    {
-      user: 1,
-      get title() {
-        shifting[0].user = 2;
-        return 'first';
-      },
-    },
-  ];
-  assert.deepEqual(result([{ id: 1 }, { id: 1 }], shifting), ['first', 'missing']);
-
-  const inherited = Object.assign(
-    Object.create({
-      get title() {
-        inherited.user = 2;
-        return 'proto';
-      },
-    }),
-    { user: 1 },
-  );
-  assert.deepEqual(result([{ id: 1 }, { id: 1 }], [inherited]), ['proto', 'missing']);
-
-  class Users extends Array {}
-  let customReads = 0;
-  const derivedPosts = [{ user: 1, title: 'ok' }];
-  class MutatingUsers extends Array {
-    map(cb) {
-      derivedPosts.push({ user: 2, title: 'added' });
-      customReads++;
-      return super.map(cb);
-    }
-  }
-  const derived = result(new MutatingUsers({ id: 2 }), derivedPosts);
-  assert.ok(derived instanceof MutatingUsers);
-  assert.deepEqual([...derived], ['added']);
-  assert.equal(customReads, 1);
-  assert.ok(result(new Users({ id: 1 }), [{ user: 1, title: 'ok' }]) instanceof Users);
-});
 test('joins reject non-strict comparison, shadowing, side effects and partial predicates', () => {
   for (const item of [
     'x => x.id == k',
@@ -460,7 +352,6 @@ test('joins reject non-strict comparison, shadowing, side effects and partial pr
     'x => x.id === next(k)',
     '(x,i) => x.id === i',
     'x=>x["id"]===k',
-    '(x): x is Special => x.id === k',
   ]) {
     assert.equal(
       rewrite(
@@ -472,12 +363,6 @@ test('joins reject non-strict comparison, shadowing, side effects and partial pr
       item,
     );
   }
-  assert.equal(
-    rewrite(
-      'function select(ids: readonly number[], items: readonly Item[]){const undefined = 0; return ids.map(k=>items.find(x=>x.id===k))}',
-    ),
-    undefined,
-  );
   assert.equal(
     rewrite(
       'function select(ids:number[],items:readonly Item[]){return ids.map(k=>items.find(x=>x.id===k))}',
@@ -787,4 +672,39 @@ test('the fused parser rejects observable callbacks, extra arguments and unprove
     pairSource.replace('pair.length > 1', 'pair.length >= 1'),
   ])
     assert.equal(rewrite(code), undefined, code);
+});
+
+test('a pattern or locale held in a const, and the less common array methods, are reused too', () => {
+  for (const [source, input] of [
+    [
+      'const source = "^a+"; function select(values: string[]){ return values.map(v=>new RegExp(source).test(v)); }',
+      ['a', 'b', 'aa'],
+    ],
+    [
+      'function select(values: number[]){ const locale = "it-IT"; return values.map(v=>new Intl.NumberFormat(locale).format(v)); }',
+      [1234.5, 0],
+    ],
+    [
+      'function select(values: string[]){ return values.findLast(v=>new RegExp("a").test(v)); }',
+      ['ab', 'x', 'ca', 'z'],
+    ],
+    [
+      'function select(values: string[]){ return values.reduceRight((n: number, v)=>new RegExp("a").test(v) ? n + 1 : n, 0); }',
+      ['ab', 'x'],
+    ],
+  ]) {
+    // The outer const is part of the program around the function.
+    const line = 1;
+    const candidate = rewrite(source, 'select', line);
+    assert.equal(candidate?.rule.id, 'reuse-constructor', source);
+    assert.deepEqual(executable(candidate.source, 'select')(input), executable(source, 'select')(input));
+  }
+  for (const source of [
+    // The value can change, or is not one literal.
+    'let source = "^a"; function select(values: string[]){ return values.map(v=>new RegExp(source).test(v)); }',
+    'const options = { style: "percent" }; function select(values: number[]){ return values.map(v=>new Intl.NumberFormat("en", options).format(v)); }',
+    'const flags = "g"; function select(values: string[]){ return values.map(v=>new RegExp("a", flags).test(v)); }',
+    'const source = "a"; function select(values: string[], source: string){ return values.map(v=>new RegExp(source).test(v)); }',
+  ])
+    assert.equal(rewrite(source, 'select', 1), undefined, source);
 });

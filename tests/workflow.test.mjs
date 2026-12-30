@@ -95,7 +95,10 @@ test('a wrong result fails on replay, a cosmetic edit cannot clear an extreme ga
   const bad = await e.execute('verify', { session, attempt: attempt.id, runs: 3 });
   assert.equal(bad.attempt.result.status, 'rejected');
   assert.match(bad.attempt.result.reason, /replay mismatch/);
-  await assert.rejects(e.execute('apply', { session }), /winning/);
+  await assert.rejects(
+    e.execute('apply', { session }),
+    /No verified change to apply|is not the verified change/,
+  );
   writeFileSync(file, orig + '\n# no speedup\n');
   const same = await e.execute('verify', { session, attempt: attempt.id, runs: 3, gain: 0.99 });
   assert.ok(same.attempt.result.timing, same.attempt.result.reason);
@@ -135,7 +138,10 @@ test('test recording failures stop verification and are never reused on retry', 
   assert.equal(failed.timing, undefined);
   assert.equal(failed.replay.capture.tests, 'failed');
   assert.match(failed.reason, /recorder/);
-  await assert.rejects(e.execute('apply', { session }), /winning/);
+  await assert.rejects(
+    e.execute('apply', { session }),
+    /No verified change to apply|is not the verified change/,
+  );
   const retry = await verify();
   assert.equal(retry.replay?.capture.tests, 'passed', retry.reason);
   assert.ok(retry.replay.capture.targets[0].fromTests >= 1);

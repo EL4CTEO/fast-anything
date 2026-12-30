@@ -187,6 +187,41 @@ function check(adapter, title, fn) {
   );
 }
 
+check(rust, 'bounds repeated rejected snapshots while keeping later small calls', (compile) => {
+  const source = `fn count(xs: &[u32]) -> usize { xs.len() }
+fn main() {
+    let large = vec![123456789u32; 250000];
+    let mut total = count(&[1, 2]);
+    for _ in 0..8 { total += count(&large); }
+    // A wide snapshot is no longer attempted after too many rejected bytes.
+    total += count(&[8; 500]);
+    total += count(&[7]);
+    println!("{}", total);
+}`;
+  const report = compile(source, 'record', 'count')();
+  assert.equal(report.stdout, '2000503');
+  assert.deepEqual(report.rows, [
+    { args: [[1, 2]], value: 2, after: [[1, 2]] },
+    { args: [[7]], value: 1, after: [[7]] },
+  ]);
+});
+
+check(rust, 'small unrepresentable values do not consume the successful sample count', (compile) => {
+  const source = `fn count(xs: &[u64]) -> usize { xs.len() }
+fn main() {
+    let mut total = 0;
+    for _ in 0..100 { total += count(&[u64::MAX]); }
+    for i in 0..25 { total += count(&[i]); }
+    println!("{}", total);
+}`;
+  const report = compile(source, 'record', 'count')();
+  assert.equal(report.stdout, '125');
+  assert.deepEqual(
+    report.rows.map((row) => row.args[0][0]),
+    Array.from({ length: 16 }, (_, i) => i),
+  );
+});
+
 const goShop = `package main
 
 import (

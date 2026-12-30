@@ -15,4 +15,5 @@ fa-core = { workspace = true }
 fastrand = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }

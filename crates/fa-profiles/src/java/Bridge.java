@@ -1,6 +1,6 @@
 /*PACKAGE*/
 /*IMPORTS*/
-// fast-anything: calls the verified Rust port of /*ID*/. Generated; remove with  fast-anything disable /*ID*/
+// fast-anything: calls the verified Rust port of /*ID*/. Generated; remove with  fast disable /*ID*/
 // FAST_ANYTHING_DISABLE=1 runs the Java version instead. Add --enable-native-access=ALL-UNNAMED to silence Java's notice.
 final class /*CLASS*/ {
     static /*RET*/ type; // the original's return type, read back with reflection

@@ -27,10 +27,11 @@ pub enum Language {
     Scala,
     Lua,
     Shell,
+    Blood,
 }
 
 impl Language {
-    pub const ALL: [Language; 21] = [
+    pub const ALL: [Language; 22] = [
         Language::Python,
         Language::JavaScript,
         Language::TypeScript,
@@ -52,6 +53,7 @@ impl Language {
         Language::Scala,
         Language::Lua,
         Language::Shell,
+        Language::Blood,
     ];
 
     /// The language of a source file, by extension. `None` for anything the engine doesn't index.
@@ -77,6 +79,7 @@ impl Language {
             "scala" | "sc" => Language::Scala,
             "lua" => Language::Lua,
             "sh" | "bash" => Language::Shell,
+            "blood" => Language::Blood,
             "vue" => Language::Vue,
             "svelte" => Language::Svelte,
             _ => return None,
@@ -104,6 +107,7 @@ impl Language {
             Language::Scala => "Scala",
             Language::Lua => "Lua",
             Language::Shell => "Shell",
+            Language::Blood => "Blood",
             Language::Vue => "Vue",
             Language::Svelte => "Svelte",
         }
@@ -129,6 +133,7 @@ impl Language {
             Language::Scala => "scala",
             Language::Lua => "lua",
             Language::Shell => "shell",
+            Language::Blood => "blood",
         }
     }
 
@@ -154,6 +159,7 @@ impl Language {
             Language::Scala => "scala",
             Language::Lua => "lua",
             Language::Shell => "shell",
+            Language::Blood => "blood",
             Language::Vue => "vue",
             Language::Svelte => "svelte",
         }
@@ -170,6 +176,7 @@ mod tests {
         assert_eq!(Language::from_path("src/App.TSX"), Some(Language::TypeScript));
         assert_eq!(Language::from_path("lib/x.mjs"), Some(Language::JavaScript));
         assert_eq!(Language::from_path("crates/geom/src/lib.rs"), Some(Language::Rust));
+        assert_eq!(Language::from_path("src/cart.blood"), Some(Language::Blood));
         assert_eq!(Language::from_path("Makefile"), None);
         assert_eq!(serde_json::to_string(&Language::TypeScript).unwrap(), "\"typescript\"");
     }

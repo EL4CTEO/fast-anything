@@ -3,7 +3,7 @@ import { openOrders } from './orders.mjs';
 
 const port = Number(process.env.PORT);
 if (process.env.HOST !== '127.0.0.1' || !Number.isInteger(port) || port < 1 || port > 65535)
-  throw new Error('Run this example with fast-anything service.');
+  throw new Error('Run this example with fast service.');
 
 const orders = openOrders();
 const account = (id) => Number.isSafeInteger(id) && id > 0;

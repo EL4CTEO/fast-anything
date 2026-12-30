@@ -3,7 +3,7 @@ import type { Result, Timing } from '../model.js';
 import { judge, runRegression, type Comparison } from '../regression/index.js';
 import { intervalStatus, judgeCapturedResource, units } from '../regression/resources.js';
 import type { ResourceGoal, Verdict } from '../regression/resources.js';
-import type { Workload } from './policy.js';
+import { mostRuns, type Workload } from './policy.js';
 import type { Pair, Plan } from './revisions.js';
 
 export type Metric = 'time' | ResourceGoal;
@@ -28,6 +28,8 @@ export type Check = {
     'inputs' | 'execution' | 'dependency' | 'baseline' | 'mismatch' | 'evidence' | 'output' | 'tests';
   rows: Row[];
   runs?: number;
+  // Runs per group of a first reading that settled nothing, when the workload was measured again.
+  extendedFrom?: number;
   observed?: Result['observed'];
   tested?: boolean;
   testCounts?: Result['testCounts'];
@@ -149,7 +151,13 @@ export function readings(t: Timing, w: Workload): Row[] {
   return rows;
 }
 
-export function evidence(w: Workload, plan: Plan, c: Comparison, t: Timing | undefined): Check {
+export function evidence(
+  w: Workload,
+  plan: Plan,
+  c: Comparison,
+  t: Timing | undefined,
+  runs = plan.policy.runs,
+): Check {
   const blocked = (reason: Check['reason'], status: Status = 'inconclusive'): Check => ({
     id: w.id,
     reason,
@@ -158,10 +166,13 @@ export function evidence(w: Workload, plan: Plan, c: Comparison, t: Timing | und
   });
   if (c.status === 'mismatch') return { ...blocked('mismatch', 'mismatch'), testCounts: c.testCounts };
   if (c.issue === 'dependencies') return blocked('dependency');
+  // Guard labels an inconclusive worker result as a baseline issue. A
+  // recognized original count with no comparable candidate is more specific.
+  if (c.testCounts?.after === null) return { ...blocked('tests'), testCounts: c.testCounts };
   if (c.issue === 'baseline') return blocked('baseline');
   if (c.issue === 'unchanged') return blocked('inputs');
-  const { policy, inputs } = plan;
-  if (!t || !validElapsed(t, policy.runs)) return blocked('evidence');
+  const { inputs } = plan;
+  if (!t || !validElapsed(t, runs)) return blocked('evidence');
   const required = inputs.observations.get(w.id);
   if (
     !completeOutput(c.observed) ||
@@ -191,11 +202,21 @@ export function evidence(w: Workload, plan: Plan, c: Comparison, t: Timing | und
     // that remains outside the budget after the independent recount.
     status: combined([...decisions, { status: c.status === 'pass' ? 'pass' : 'inconclusive' }]),
     rows,
-    runs: policy.runs,
+    runs,
     observed: c.observed,
     tested,
     testCounts: c.testCounts,
   };
+}
+
+/**
+ * Whether a first reading is worth taking again. Its rows were measured and none is over a limit, but the
+ * control runs wander too much for this few readings: the usual case is a coarse CPU clock on a short
+ * workload. One fresh, larger sample is then judged alone, by the same limits. A mismatch, a regression, a
+ * blocked check and a reading that already used the most runs all stand as they are.
+ */
+export function needsMore(check: Check, runs: number) {
+  return check.status === 'inconclusive' && !check.reason && check.rows.length > 0 && runs < mostRuns;
 }
 
 export async function compareAll(
@@ -227,16 +248,15 @@ export async function compareAll(
       base: pair.base,
       head: revision,
       restoringBaseline: revision !== pair.head,
-      runs: policy.runs,
       slowdown: w.maxIncreasePercent.time / 100,
       ...(gpu ? { goal: gpu as ResourceGoal, growth: w.maxIncreasePercent[gpu]! / 100 } : {}),
     };
-    try {
+    const measure = async (runs: number) => {
       let measured: Timing | undefined;
       const result = await runRegression(
         pair.dir,
         'guard',
-        options,
+        { ...options, runs },
         () => {},
         signal,
         (t) => {
@@ -252,7 +272,14 @@ export async function compareAll(
         tip.candidate !== revision
       )
         throw new Error('Review revisions changed.');
-      checks.push(evidence(w, plan, tip, measured));
+      return evidence(w, plan, tip, measured, runs);
+    };
+    try {
+      const first = await measure(policy.runs);
+      if (needsMore(first, policy.runs)) {
+        signal.throwIfAborted();
+        checks.push({ ...(await measure(mostRuns)), extendedFrom: policy.runs });
+      } else checks.push(first);
     } catch {
       signal.throwIfAborted();
       // Command errors can contain arbitrary source, paths or stdout.

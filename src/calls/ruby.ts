@@ -277,12 +277,15 @@ function emit(site: RubySite, mode: ProbeMode) {
           v
         end
       end
+      # JSON 3 removed create_additions. Keep object creation disabled on older parsers.
+      __fa_probe_options = { max_nesting: 64 }
+      __fa_probe_options[:create_additions] = false if ::JSON::VERSION.to_i < 3
       __fa_probe_file = ::File.open(::ENV.fetch('FAST_ANYTHING_INPUT'), 'rb')
       __fa_probe_file.each_line do |line|
         ::Kernel.exit(86) if line.chomp.bytesize > 2097152
         begin
           __fa_probe_made.clear
-          __fa_probe_args = __fa_probe_revive.call(::JSON.parse(line, create_additions: false, max_nesting: 64))
+          __fa_probe_args = __fa_probe_revive.call(::JSON.parse(line, **__fa_probe_options))
         rescue ::StandardError
           ::Kernel.exit(86)
         end

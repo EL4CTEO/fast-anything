@@ -8,7 +8,7 @@ import { Engine } from '../dist/engine.js';
 import { adapter, measuredTarget } from '../dist/calls/catalog.js';
 import { answers, compare, encode, records, suite, verifyBaseline } from '../dist/calls/evidence.js';
 import { coverage } from '../dist/languages.js';
-import { compact } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 import { plan } from '../dist/planner.js';
 import { indexedCollection } from '../dist/collections.js';
 import { sqlMembership } from '../dist/sql.js';

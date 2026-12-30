@@ -1,4 +1,4 @@
-//! fast-anything doctor: is everything a port needs installed?
+//! fast doctor: is everything a port needs installed?
 
 use crate::ui::{self, bold, dim, green, red, yellow};
 use anyhow::{Result, ensure};

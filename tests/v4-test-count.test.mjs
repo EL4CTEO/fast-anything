@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Engine } from '../dist/engine.js';
-import { compact } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 import { render } from '../dist/ui.js';
 
 const original =
@@ -78,7 +78,10 @@ test(
       if (status !== 'keep') {
         assert.equal(view.winner, undefined);
         assert.equal(result.timing, undefined);
-        await assert.rejects(engine.execute('apply', request), /winning/);
+        await assert.rejects(
+          engine.execute('apply', request),
+          /No verified change to apply|is not the verified change/,
+        );
       } else assert.equal(view.winner, request.attempt);
       assert.equal(readFileSync(join(root, 'app.mjs'), 'utf8'), original);
     }

@@ -6,6 +6,8 @@
 //!
 //! - `IoInLoop` follows the spec to the letter: every call classified as io (including `print`,
 //!   logging and file writes) at loop depth 1 or more. The detectors weigh it against measured time.
+//!   One exception: a call the walker marked `once`, because the code leaves for good right after it
+//!   (`if (bad) { console.error(m); break; }`), is a way out and not work done on every pass.
 //! - `DeepCopyInLoop` and `SortInLoop` report the call whatever its argument is.
 //! - `RecursionWithoutMemo` wants at least two calls to the function itself whose arguments step a
 //!   parameter (`n - 1`, `n - 2`): that is what overlapping subproblems look like, and two calls on
@@ -405,7 +407,7 @@ pub(crate) fn evaluate(scan: &Scan, ctx: &SymCtx<'_>) -> Vec<Smell> {
 
         // Regular expressions.
         if ctx.js {
-            if c.callee == "RegExp" && free_of_loop && c.args.iter().all(|a| a.literal || !a.roots.is_empty()) {
+            if c.canon == "RegExp" && free_of_loop && c.args.iter().all(|a| a.literal || !a.roots.is_empty()) {
                 push(&mut out, SmellKind::RegexCompileInLoop, c.line, &c.source);
             }
         } else if c.canon.starts_with("re.")
@@ -427,8 +429,7 @@ pub(crate) fn evaluate(scan: &Scan, ctx: &SymCtx<'_>) -> Vec<Smell> {
         }
 
         // Io.
-        // A call right before the function returns or throws runs once, whatever loop holds it.
-        if c.io.is_some() && !c.leaves {
+        if c.io.is_some() && !c.once {
             push(&mut out, SmellKind::IoInLoop, c.line, &c.source);
         }
 

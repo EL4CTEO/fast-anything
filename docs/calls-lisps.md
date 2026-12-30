@@ -3,9 +3,9 @@
 Use a trusted workload that calls an ordinary top-level procedure. The following examples assume a procedure named `total` in the corresponding script.
 
 ```sh
-fast-anything scan --calls --focus main.rkt::total -- racket main.rkt
-fast-anything scan --calls --focus main.scm::total -- scheme --script main.scm
-fast-anything scan --calls --focus main.lisp::total -- sbcl --script main.lisp
+fast scan --calls --focus main.rkt::total -- racket main.rkt
+fast scan --calls --focus main.scm::total -- scheme --script main.scm
+fast scan --calls --focus main.lisp::total -- sbcl --script main.lisp
 ```
 
 | Runtime     | Supported form                                                                                         |

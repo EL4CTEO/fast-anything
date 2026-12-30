@@ -5,14 +5,39 @@ use crate::attrib::below_project;
 use crate::ctx::{allowed, def_place, ev, finish, make_id, pct, place, secs, share, with_line};
 use crate::serialization::is_family_package;
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, PlayKind};
-use fa_core::profile::Origin;
+use fa_core::profile::{Origin, Profile};
 use fa_core::traits::{DetectInput, Detector};
+use std::collections::BTreeMap;
 
 /// A library holding less than this share of the run is not the story of the run.
 pub const MIN_LIBRARY_SHARE: f64 = 0.2;
 /// At most this part of the time is saved: the project can call the library less or
 /// differently, but cannot make the library itself faster.
 pub const HIGH_PART: f64 = 0.5;
+
+/// A library function whose own code holds this part of the library's time is worth a name.
+pub const NAMED_PART: f64 = 0.1;
+
+/// The library's own functions that hold its time below `owner`, the heaviest first, at most three.
+/// A person who knows them can look up what the library does there, and which call causes it.
+fn heaviest(p: &Profile, owner: u32, package: &str, seconds: f64) -> Vec<String> {
+    let mut own: BTreeMap<&str, f64> = BTreeMap::new();
+    for stack in &p.stacks {
+        let innermost = |i: &&u32| p.functions.get(**i as usize).is_some_and(|f| f.origin == Origin::Project);
+        if stack.frames.iter().rev().find(innermost) != Some(&owner) {
+            continue;
+        }
+        let Some(leaf) = stack.frames.last().and_then(|i| p.functions.get(*i as usize)) else { continue };
+        // Code without a name (an arrow function, a module's top level) tells a reader nothing.
+        let named = !leaf.symbol.name.is_empty() && !leaf.symbol.name.starts_with(['(', '<']);
+        if named && leaf.origin == Origin::Library(package.to_owned()) {
+            *own.entry(leaf.symbol.name.as_str()).or_default() += stack.self_s;
+        }
+    }
+    let mut rows: Vec<_> = own.into_iter().filter(|(_, s)| *s >= NAMED_PART * seconds).collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(b.0)));
+    rows.into_iter().take(3).map(|(name, _)| format!("`{name}`")).collect()
+}
 
 /// Finds libraries that hold a big part of the run.
 #[derive(Debug, Clone, Copy, Default)]
@@ -65,6 +90,12 @@ impl Detector for LibraryHotspot {
             let Some(owner_fn) = p.functions.get(owner as usize) else { continue };
             let sh = share(input, seconds);
             let name = &owner_fn.symbol.name;
+            let functions = heaviest(p, owner, &package, seconds);
+            let mostly = match functions.as_slice() {
+                [] => String::new(),
+                [one] => format!(", mostly in {one}"),
+                [first @ .., last] => format!(", mostly in {} and {last}", first.join(", ")),
+            };
             let mut evidence = vec![
                 ev("library", package.clone()),
                 ev("time inside it", secs(seconds)),
@@ -94,7 +125,7 @@ impl Detector for LibraryHotspot {
             out.push(finish(Finding {
                 id: make_id(self.id(), &owner_fn.symbol.id()),
                 detector: self.id().into(),
-                title: format!("{} of the run is spent inside {package}", pct(sh)),
+                title: format!("{} of the run is spent inside {package}{mostly}", pct(sh)),
                 summary: format!(
                     "{} of the run ({}) is spent inside the library {package}, reached from `{name}`. The time is in the \
                      library, not in this project's own code, so the fix is usually to call it less often or in a \
@@ -158,10 +189,28 @@ mod tests {
         close(f.estimate.low, 0.0);
         close(f.estimate.high, 0.125);
         assert_eq!(f.estimate.confidence, Level::Low);
-        assert_eq!(f.title, "25% of the run is spent inside pandas");
+        assert_eq!(f.title, "25% of the run is spent inside pandas, mostly in `DataFrame.apply`");
         assert!(f.summary.contains("inside the library") && f.summary.contains("call it less often"));
         assert!(f.evidence.iter().any(|e| e.label == "library" && e.value == "pandas"));
         assert!(f.locations.iter().any(|l| l.line == 9));
+        assert_readable(&found);
+    }
+
+    #[test]
+    fn the_title_names_the_library_functions_that_hold_the_time() {
+        let mut w = World::new(10.0);
+        let build = w.project(FILE, "build", 0.1, 6.1);
+        let visit = w.library("traverse", "visitNode", 3.0, 6.0);
+        let scope = w.library("traverse", "setScope", 2.0, 2.0);
+        let rare = w.library("traverse", "rare", 0.2, 0.2);
+        let hidden = w.library("traverse", "(anonymous)", 0.8, 0.8);
+        w.code(FILE, vec![sym("build", 5, 30)]);
+        for (leaf, s) in [(scope, 2.0), (rare, 0.2), (hidden, 0.8)] {
+            w.stack(&[build, visit, leaf], s);
+        }
+        w.stack(&[build, visit], 3.0);
+        let found = run(&w);
+        assert_eq!(found[0].title, "60% of the run is spent inside traverse, mostly in `visitNode` and `setScope`");
         assert_readable(&found);
     }
 

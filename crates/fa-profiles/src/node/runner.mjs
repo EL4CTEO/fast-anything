@@ -976,7 +976,7 @@ function bucketLabel(frame, root) {
   if (!url) {
     if (functionName === "(idle)" || functionName === "(program)" || functionName === "(root)") return null;
     if (functionName === "(garbage collector)") return "garbage collection";
-    return "V8 / native";
+    return process.versions.bun ? "JavaScriptCore / native" : "V8 / native";
   }
   if (url.startsWith("node:") || url.startsWith("ext:") || url.startsWith("bun:")) {
     return url.split("/")[0];

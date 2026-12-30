@@ -1,10 +1,10 @@
 //! Facts the contract has no field for, carried inside the file index.
 //!
-//! The resolver needs four things that `fa_core::graph` cannot hold: the base classes of a class,
+//! The resolver needs details that `fa_core::graph` cannot hold: the base classes of a class,
 //! the names a function binds itself (which hide an imported or module-level name of the same
-//! spelling), the class a local variable was built from (`c = Cart(...)`), and which symbol a
-//! file exports as its default. The walkers read them from the syntax tree while they index the
-//! file, and write them as ONE extra [`Import`] at the end of `FileIndex::imports`:
+//! spelling), the class a local variable was built from (`c = Cart(...)`), and the names a file
+//! exports as aliases or as its default. The walkers read them from the syntax tree while they
+//! index the file, and write them as ONE extra [`Import`] at the end of `FileIndex::imports`:
 //!
 //! - its `module` is [`FACT_MODULE`], which no real import can have, and `top_level` is false;
 //! - each entry of `names` is one fact, fields separated by a unit separator character.
@@ -21,7 +21,7 @@ use fa_core::graph::Import;
 
 /// Version of the extractors. Raise it whenever an extractor changes what it reports, so stored
 /// indexes of unchanged files are made again.
-pub(crate) const EXTRACTOR_VERSION: u32 = 18;
+pub(crate) const EXTRACTOR_VERSION: u32 = 25;
 
 /// The `module` of the pseudo import that carries the facts.
 pub(crate) const FACT_MODULE: &str = "\u{1}fa-graph:facts";
@@ -54,6 +54,9 @@ pub(crate) struct Facts {
     /// Name of the symbol the file exports as its default (JavaScript and TypeScript), or the
     /// local name when that is an import.
     pub default_export: Option<String>,
+    /// Local JS/TS export spellings (source name, public name). A pair of
+    /// identical names means the alias also has a direct named export.
+    pub local_exports: Vec<(String, String)>,
 }
 
 fn entry(kind: &str, fields: &[&str]) -> String {
@@ -87,7 +90,10 @@ impl Facts {
         if let Some(d) = &self.default_export {
             names.push(entry("default", &[d.as_str()]));
         }
-        Import { module: FACT_MODULE.to_string(), names, line: 0, top_level: false, resolved: None }
+        for (local, public) in &self.local_exports {
+            names.push(entry("export", &[local, public]));
+        }
+        Import { module: FACT_MODULE.to_string(), names, line: 0, ..Import::default() }
     }
 
     /// Reads the facts back from a file's imports (empty when the file has none).
@@ -109,6 +115,7 @@ impl Facts {
                         facts.scope(name).instances.push(((*var).to_string(), (*class).to_string()));
                     }
                     ("default", [name]) => facts.default_export = Some((*name).to_string()),
+                    ("export", [local, public]) => facts.local_exports.push(((*local).into(), (*public).into())),
                     _ => {}
                 }
             }
@@ -165,6 +172,7 @@ mod tests {
                 instances: vec![("c".into(), "Cart".into())],
             }],
             default_export: Some("main".into()),
+            local_exports: vec![("_enum".into(), "enum".into())],
         };
         let imp = facts.clone().into_import();
         assert!(is_fact_import(&imp));

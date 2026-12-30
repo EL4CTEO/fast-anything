@@ -1,6 +1,14 @@
-# Count fields or read the last field without splitting the whole string
+# JavaScript and TypeScript edits
 
-Fast Anything can propose these local algorithm edits for measured JavaScript and TypeScript functions. Run your usual workload with `fast-anything go --native`, then review the proposed patch with `fast-anything diff --session ID`. The usual checks, replay and timing criteria still apply.
+Fast Anything can propose these local algorithm edits for measured JavaScript and TypeScript functions. Run your usual workload with `fast go --native`, then review the proposed patch with `fast diff --session ID`. The usual checks, replay and timing criteria still apply.
+
+## Reuse a date formatter
+
+The `intl-date-format` rule looks for a native `Intl.DateTimeFormat` instance used immediately by `formatToParts`. It can reuse a formatter for a short explicit locale and the same string options, including an explicit time zone. The module holds at most eight weak references. Each invocation still formats its own date. The cache holds neither dates nor returned parts.
+
+The generated code falls back to the original operation when the options rely on defaults or coercion, the runtime lacks native weak references, or it detects a custom formatter. It assumes ordinary built-ins at module initialization. If your application instruments built-ins, depends on allocation counts or replaces its internationalization data at runtime, check these behaviors explicitly. Test locale changes, invalid dates and transitions into and out of daylight saving time on every supported runtime.
+
+## Count fields or read the last field without splitting the whole string
 
 | Rule | Example | What changes for primitive strings |
 | --- | --- | --- |
@@ -38,7 +46,7 @@ The CLI accepted `split-suffix` at **256.07 ms → 177.99 ms** (1.44×). Replay 
 
 ## Reproduce locally
 
-Build V4 first. The ordinary regression tests run without VS Code.
+Build Fast Anything first. The ordinary regression tests run without VS Code.
 
 ```sh
 node --test tests/v4-ts-real-splits.test.mjs

@@ -31,7 +31,7 @@
 use crate::capture::{Effect, Raised};
 use crate::graph::SymbolRef;
 use crate::lang::Language;
-use crate::profile::{Edge, IoKind, Stack, TestStat};
+use crate::profile::{Edge, InputPrefix, IoKind, Stack, TestStat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -99,6 +99,9 @@ pub struct ProbeSpec {
     /// (exit code 0). It is how a server is stopped so that every one of its processes reports, on
     /// every platform. The probe looks for it about ten times a second.
     pub stop_file: Option<String>,
+    /// When the command was started, in microseconds since 1970, and the process that started it.
+    pub started_us: Option<u64>,
+    pub starter: Option<u32>,
 }
 
 impl Default for ProbeSpec {
@@ -121,6 +124,8 @@ impl Default for ProbeSpec {
             writes: false,
             seed: None,
             stop_file: None,
+            started_us: None,
+            starter: None,
         }
     }
 }
@@ -142,6 +147,13 @@ pub struct ProbeFunction {
     pub total_s: f64,
     pub calls: Option<u64>,
     pub distinct_args: Option<u64>,
+    /// Only the initial calls fingerprinted before the census budget ran out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_prefix: Option<InputPrefix>,
+    /// Seconds at each line of project code. Python counts the calls a line waits for, Node only what
+    /// has no frame of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<(u32, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -159,6 +171,8 @@ pub struct ProbeIo {
     pub site_line: Option<u32>,
     pub sample: Option<String>,
     pub distinct: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub child_pids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -172,6 +186,10 @@ pub struct ProbeImport {
     pub self_s: f64,
     pub total_s: f64,
     pub imported_by: Option<String>,
+    /// The top-level line of a project file that loaded it, when the line itself did and not a
+    /// library behind it.
+    pub site_file: Option<String>,
+    pub site_line: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -218,6 +236,12 @@ pub struct ProbeReport {
     pub argv: Vec<String>,
     /// From probe start to exit.
     pub wall_s: f64,
+    /// Profile: seconds the program ran under the sampler. Setting the probe up and writing this
+    /// report are not in it. 0 when the probe did not say.
+    pub watched_s: f64,
+    /// Profile: for the process the worker started itself, the seconds from its start to the end of
+    /// the program, without the probe's own beginning and end.
+    pub ran_s: Option<f64>,
     pub cpu_s: Option<f64>,
     pub peak_rss_bytes: Option<u64>,
     pub interval_s: f64,
@@ -249,6 +273,8 @@ impl Default for ProbeReport {
             pid: 0,
             argv: Vec::new(),
             wall_s: 0.0,
+            watched_s: 0.0,
+            ran_s: None,
             cpu_s: None,
             peak_rss_bytes: None,
             interval_s: 0.0,
@@ -367,6 +393,13 @@ pub struct HarnessReply {
     pub kwargs_after: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub this_after: Option<Value>,
+    /// What the answer shows its caller beyond its data: that it came as a promise or a coroutine,
+    /// that it cannot be changed, that it is an argument itself and not a copy, named properties on an array.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub traits: Vec<String>,
+    /// Places in the result that hold a container an earlier call already returned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reused: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dur_s: Option<f64>,
     /// False when the call reached outside for something it had no recorded answer for; the
@@ -406,6 +439,18 @@ mod tests {
         .unwrap();
         assert!(matches!(call, HarnessRequest::Call { handle: 1, .. }));
         assert_eq!(serde_json::to_string(&HarnessRequest::Bye).unwrap(), r#"{"op":"bye"}"#);
+    }
+
+    #[test]
+    fn input_prefix_is_optional_and_separate_from_complete_counts() {
+        let old: ProbeFunction = serde_json::from_value(json!({"calls": 200, "distinct_args": 7})).unwrap();
+        assert!(old.input_prefix.is_none());
+        assert!(serde_json::to_value(old).unwrap().get("input_prefix").is_none());
+        let value = json!({"calls": 200, "input_prefix": {"calls": 64, "distinct": 7}});
+        let f: ProbeFunction = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(f.distinct_args, None);
+        assert_eq!(f.input_prefix, Some(InputPrefix { calls: 64, distinct: 7 }));
+        assert_eq!(serde_json::to_value(f).unwrap()["input_prefix"], value["input_prefix"]);
     }
 
     #[test]

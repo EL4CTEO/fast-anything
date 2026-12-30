@@ -87,6 +87,62 @@ fn skips_minified_declaration_and_oversized_files() {
 }
 
 #[test]
+fn scanners_with_bounded_number_tables_are_code_but_minified_data_stays_out() {
+    let p = Project::new();
+    let table = format!("var identifierPart = [{}6e3, 43e3];", "1024, 1026, ".repeat(480));
+    let code = format!(
+        "{}\nfunction scan(c) {{ return identifierPart.includes(c); }}\n",
+        "// Scanner rules use Unicode identifier intervals.\n".repeat(165)
+    );
+    p.write("scanner.js", &format!("{table}\n{code}"));
+    let typed = table.replace("var identifierPart", "export const identifierPart: number[]");
+    p.write("lexer.ts", &format!("{typed}\r\n{code}"));
+    p.write("just-data.js", &table);
+    p.write("bundle.min.js", &format!("{table}\n{code}"));
+    p.write("other.py", &format!("{table}\n{code}"));
+    p.write("calls.js", &format!("{}\n{code}", table.replace("6e3", "next()")));
+    p.write("mixed.js", &format!("{table}\nlet s = '{}';\n{code}", "s".repeat(5_100)));
+    p.write("too-much.js", &format!("{}{}", format!("{table}\n").repeat(12), code.repeat(12)));
+    assert_eq!(all(&p), vec!["lexer.ts", "scanner.js"]);
+    let built = p.build();
+    assert_eq!(built.report.files_parsed, 2);
+    assert!(built.report.parse_errors.is_empty());
+    for file in &built.graph.files {
+        assert!(file.symbols.iter().any(|s| s.name == "scan"), "{}", file.path);
+    }
+}
+
+#[test]
+fn standalone_unicode_ranges_do_not_hide_the_surrounding_source() {
+    let p = Project::new();
+    let ranges = r"\xA0-\xFF\u0300-\u036F".repeat(240);
+    let pattern = format!(r"/[#*0-9]\uFE0F?|\uD83C[{ranges}](?:\u200D)?/g");
+    let code = "// The scanner checks each input token.\n".repeat(180);
+    let declared = format!("var ID_Start = /[{ranges}]/;");
+    let returned = format!("function scan() {{\n  return {pattern};\n}}\n");
+    p.write("identifier.ts", &format!("{declared}\r\n{code}function scan(c) {{ return ID_Start.test(c); }}"));
+    p.write("emoji.mjs", &format!("{code}{returned}"));
+    p.write("bundle.min.js", &format!("{code}{returned}"));
+    p.write("other.py", &format!("{code}{returned}"));
+    p.write("only-data.js", &declared);
+    p.write("trailing.js", &format!("{code}{declared} run();"));
+    p.write("inline.js", &format!("{code}const x = {pattern}; run(); const y = /a/;"));
+    p.write("call.js", &format!("{code}const x = compile({pattern});"));
+    p.write("bad-escape.js", &format!(r"{code}const x = /[{ranges}\u12]/;"));
+    p.write("plain.js", &format!("{code}const x = /{}/;", "x".repeat(5100)));
+    p.write("mixed.js", &format!("{code}{code}{returned}let x = '{}';", "x".repeat(5100)));
+    p.write("mostly-digits.js", &format!(r"{code}const x = /[\u00A0{}]/;", "0".repeat(5100)));
+    p.write("too-much.js", &format!("{code}{returned}").repeat(14));
+    assert_eq!(all(&p), vec!["emoji.mjs", "identifier.ts"]);
+    let built = p.build();
+    assert_eq!(built.report.files_parsed, 2);
+    assert!(built.report.parse_errors.is_empty());
+    for file in &built.graph.files {
+        assert!(file.symbols.iter().any(|s| s.name == "scan"), "{}", file.path);
+    }
+}
+
+#[test]
 fn include_and_exclude_are_globs_on_relative_paths() {
     let p = Project::new();
     for f in ["src/a.py", "src/deep/b.py", "tests/t.py", "src/c.js", "tools/x.py"] {

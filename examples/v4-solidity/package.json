@@ -2,7 +2,12 @@
   "name": "fast-anything-solidity-example",
   "private": true,
   "devDependencies": {
-    "@ethereumjs/evm": "10.1.3",
-    "solc": "0.8.30"
+    "@ethereumjs/evm": "10.2.0",
+    "solc": "0.9.0"
+  },
+  "overrides": {
+    "solc": {
+      "tmp": "0.2.7"
+    }
   }
 }

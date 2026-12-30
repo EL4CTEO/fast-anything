@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Engine } from './engine.js';
 import type { Action, Command, Options, Session, View } from './model.js';
 import { demo, examples } from './demo.js';
-import { symbolId } from './meta.js';
+import { commandLabel, subject, symbolId } from './meta.js';
 import { execution, inspectProject } from './ts/project.js';
 import { problem } from './problems.js';
 import { muted, mint, clip, width, plain, logo, amber, wrap, brandLine, ivory } from './terminal.js';
@@ -13,7 +13,7 @@ import { choose, confirm, text, isCancel, MenuInterrupt, type MenuItem as Item }
 import { render } from './ui.js';
 import { safe } from './workspace.js';
 import { choose as verifiedWinner } from './optimizer.js';
-import { printArg } from './guidance.js';
+import { printArg } from './commands.js';
 import { priorities, opportunity, costName } from './insights.js';
 import { protectedSource } from './languages.js';
 import { limitKeys, parseLimit, type Caps } from './limits.js';
@@ -67,18 +67,26 @@ export function parseCommand(value: string) {
   return args;
 }
 
-async function pick(message: string, items: Item[], back = true, extra: Item[] = []) {
-  const value = await choose(message, back ? [...items, { value: 'back', label: 'Back' }] : items, extra);
+async function pick(message: string, items: Item[], back = true, extra: Item[] = [], notes: string[] = []) {
+  const shown = back ? [...items, { value: 'back', label: 'Back' }] : items;
+  const value = await choose(message, shown, extra, 0, notes);
   return value === 'back' ? undefined : value;
 }
-export function workloadChoices(project: ReturnType<typeof inspectProject>) {
+// `scenarios: false` leaves the HTTP scenario out, for a command that times a plain command (noise).
+export function workloadChoices(project: ReturnType<typeof inspectProject>, scenarios = true) {
   const works: Work[] = project.workloads.map((workload) => ({
     options: { workload },
     label: workload,
     hint: 'fast.toml',
   }));
   const other: Work[] = [];
-  if (project.scenario)
+  if (project.benchmark)
+    works.push({
+      label: project.benchmark.join(' '),
+      hint: 'Standalone benchmark',
+      options: { argv: project.benchmark },
+    });
+  if (project.scenario && scenarios)
     works.push({
       label: 'Local HTTP scenario',
       hint: project.scenario,
@@ -101,22 +109,29 @@ export function workloadChoices(project: ReturnType<typeof inspectProject>) {
     }
   return { works, other };
 }
-async function workload(root: string, searchSeconds?: number): Promise<Options | undefined> {
+async function workload(
+  root: string,
+  searchSeconds?: number,
+  scenarios = true,
+  about = '',
+): Promise<Options | undefined> {
   const measureOnly = searchSeconds === undefined;
   const project = inspectProject(root);
-  const { works, other } = workloadChoices(project);
+  const { works, other } = workloadChoices(project, scenarios);
   const menu = (items: Work[]) => items.map(({ label, hint }, i) => ({ label, hint, value: String(i) }));
+  const quiet = (s: string) => wrap(s).map((line) => '  ' + muted(line));
+  const intro = about ? quiet(about) : [];
   if (!works.length && !other.length)
-    for (const line of wrap('No saved commands here. Enter one you normally run in this folder.'))
-      console.log('  ' + muted(line));
+    intro.push(...quiet('No saved commands here. Enter one you normally run in this folder.'));
   for (;;) {
-    let id = await pick('What should we measure?', [
+    const list = [
       ...menu(works),
       ...(other.length
         ? [{ value: 'other', label: 'Other package scripts', hint: String(other.length) + ' available' }]
         : []),
       { value: 'type', label: 'Enter a command', hint: 'For example, python main.py' },
-    ]);
+    ];
+    let id = await pick('What should we measure?', list, true, [], intro);
     if (!id) return;
     let o: Options;
     if (id === 'type') {
@@ -139,28 +154,29 @@ async function workload(root: string, searchSeconds?: number): Promise<Options |
       o = other[Number(id)]!.options;
     } else o = works[Number(id)]!.options;
     const info = o.scenario ? {} : execution(root, o);
-    console.log(
+    const command =
       '  ' +
-        mint('Run') +
-        '  ' +
-        plain(o.scenario ?? info.argv?.map(printArg).join(' ') ?? 'fast.toml / ' + o.workload),
-    );
+      mint('Run') +
+      '  ' +
+      plain(o.scenario ?? info.argv?.map(printArg).join(' ') ?? 'fast.toml / ' + o.workload);
     const checks = [info.build, ...(measureOnly ? [] : [info.typecheck, info.test])].filter(Boolean);
-    for (const cmd of checks) console.log('  ' + muted('Also   ' + plain(cmd!.map(printArg).join(' '))));
-    const note = (s: string) => {
-      for (const part of wrap(s)) console.log('  ' + muted(part));
-    };
-    if (project.configured) note('Uses the project settings in fast.toml.');
+    const notes = [
+      command,
+      ...checks.map((cmd) => '  ' + muted('Also   ' + plain(cmd!.map(printArg).join(' ')))),
+    ];
+    if (project.configured) notes.push(...quiet('Uses the project settings in fast.toml.'));
     if (searchSeconds) {
       const duration = searchSeconds % 60 ? searchSeconds + ' s' : searchSeconds / 60 + ' min';
-      note('Search budget ' + duration + '. Review any changes before applying them.');
+      notes.push(...quiet('Search budget ' + duration + '. Review any changes before applying them.'));
     }
-    note('Only run trusted code. Commands run repeatedly and can access your system.');
+    notes.push(...quiet('Only run trusted code. Commands run repeatedly and can access your system.'));
     const yes = await confirm({
       message: measureOnly ? 'Measure in a copy?' : 'Test changes in a copy using the same language?',
       initialValue: true,
+      notes,
     });
     if (isCancel(yes) || !yes) continue;
+    console.log(command);
     return measureOnly ? o : { ...o, mode: 'native' };
   }
 }
@@ -210,6 +226,18 @@ export function menuFor(s?: Session): Item[] {
       hint: 'Find what takes time',
       keywords: 'slow bottleneck functions code command',
     },
+    {
+      value: 'noise',
+      label: 'Check what can be proven here',
+      hint: 'How steady a command is',
+      keywords: 'noise steady busy machine variance smallest gain proof quiet',
+    },
+    {
+      value: 'compare',
+      label: 'Compare two scans',
+      hint: 'What moved between them',
+      keywords: 'before after slower faster changed functions',
+    },
     { value: 'service', label: 'Measure a local HTTP service', hint: 'fast-service.json' },
     {
       value: 'guard',
@@ -225,7 +253,15 @@ export function menuFor(s?: Session): Item[] {
     },
     { value: 'studio', label: 'Build a local dashboard', hint: 'Browse recent results' },
   ];
-  if (s) {
+  if (s?.delivery) {
+    // The engine blocks changes to this session until undo completes recovery.
+    menu.unshift(
+      { value: 'status', label: 'Review interrupted ' + s.delivery.operation, hint: s.delivery.attempt },
+      { value: 'undo', label: 'Recover the original files', hint: 'undo ' + s.delivery.attempt },
+      { value: 'report', label: 'Generate an offline report' },
+      { value: 'history', label: 'Switch session' },
+    );
+  } else if (s) {
     const winner = verifiedWinner(s);
     const hasEdit = s.attempts.some((a) => !a.result || a.result.status !== 'keep');
     const work: Item[] = [];
@@ -249,7 +285,7 @@ export function menuFor(s?: Session): Item[] {
     if (top && (winner || s.applied) && s.scan.level !== 'workload')
       work.push({ value: 'context', label: 'Explore the bottleneck', hint: clip(top.symbol.name, 30) });
     work.push(
-      { value: 'status', label: 'View results', hint: clip(s.scan.command, 34) },
+      { value: 'status', label: 'View results', hint: clip(commandLabel(s.scan.command), 34) },
       { value: 'report', label: 'Generate an offline report' },
       { value: 'history', label: 'Switch session' },
     );
@@ -324,12 +360,14 @@ function inRepository(root: string) {
 }
 export function homeFor(
   saved: Session | undefined,
-  available: { git: boolean; scenario: boolean; checks: boolean; plan?: boolean },
+  available: { git: boolean; scenario: boolean; checks: boolean; plan?: boolean; compare?: boolean },
   next?: Action,
 ) {
   const items = menuFor(saved).filter((item) => {
     if (['guard', 'investigate'].includes(item.value)) return available.git;
     if (item.value === 'service') return available.scenario;
+    // Two saved scans are the least that compare can read.
+    if (item.value === 'compare') return !!available.compare;
     if (item.value === 'studio') return !!saved || available.checks;
     return true;
   });
@@ -388,11 +426,12 @@ async function leakTarget(root: string): Promise<Options | undefined> {
       { value: 'service', label: 'Check the local server', hint: 'fast-service.json' },
       { value: 'resident', label: 'Measure process memory', hint: 'Direct server process only' },
     );
-  if (!menu.length)
-    console.log('  ' + muted('Choose an exported function and a file with example arguments.'));
+  const intro = menu.length
+    ? []
+    : ['  ' + muted('Choose an exported function and a file with example arguments.')];
   menu.push({ value: 'manual', label: 'Choose a function', hint: 'Node.js or Python' });
   for (;;) {
-    const choice = await pick('What should we repeat?', menu);
+    const choice = await pick('What should we repeat?', menu, true, [], intro);
     if (!choice) return;
     const o: Options = {};
     if (choice === 'service' || choice === 'resident') {
@@ -416,9 +455,10 @@ async function leakTarget(root: string): Promise<Options | undefined> {
       o.focus = focus.trim();
       o.inputs = path.trim();
     }
-    for (const line of wrap('Use trusted code and disposable data. We repeat the same work after warmup.'))
-      console.log('  ' + muted(line));
-    const yes = await confirm({ message: 'Check memory in two fresh copies?', initialValue: true });
+    const notes = wrap('Use trusted code and disposable data. We repeat the same work after warmup.').map(
+      (line) => '  ' + muted(line),
+    );
+    const yes = await confirm({ message: 'Check memory in two fresh copies?', initialValue: true, notes });
     if (!isCancel(yes) && yes) return o;
   }
 }
@@ -488,13 +528,12 @@ export function projectHeader(root: string, recent: number) {
   if (existsSync(join(root, 'fast-service.json'))) context.push('HTTP service');
   if (existsSync(join(root, 'fast-leaks.json'))) context.push('Memory check');
   if (recent) context.push(recent + (recent === 1 ? ' saved run' : ' saved runs'));
-  const heading =
-    (process.stdout.rows ?? 24) >= 27 ? logo(project, true).trimEnd() : '\n' + brandLine(project);
   const parent = dirname(root);
   const short = parent.length > w - 5 ? '…' + sep + basename(parent) + sep + project : root;
   return [
-    heading,
-    '  ' + muted(clip(short, w - 4)),
+    (process.stdout.rows ?? 24) >= 24
+      ? logo(project, true, short).trimEnd() + '\n'
+      : '\n' + brandLine(project) + '\n  ' + muted(clip(short, w - 4)),
     ...(context.length ? ['  ' + mint(clip(context.join('  ·  '), w - 4))] : []),
     ...(!recent && (process.stdout.rows ?? 24) >= 20
       ? wrap('Use a command from this folder or try a built-in example.').map((line) => '  ' + ivory(line))
@@ -617,7 +656,7 @@ export async function consoleUI(e: Engine, run: Run) {
       } catch {
         console.log('  ' + amber('Could not read the last session. You can start a new measurement.'));
       }
-    if (next?.args.session && next.args.session !== saved?.id) next = undefined;
+    if (saved?.delivery || (next?.args.session && next.args.session !== saved?.id)) next = undefined;
     const { home, more } = homeFor(
       saved,
       {
@@ -625,6 +664,7 @@ export async function consoleUI(e: Engine, run: Run) {
         scenario: existsSync(join(root, 'fast-service.json')),
         checks: existsSync(join(e.vault.home, 'recent-checks.json')),
         plan: existsSync(join(root, 'fast-checks.json')),
+        compare: recent.length >= 2,
       },
       next,
     );
@@ -632,7 +672,9 @@ export async function consoleUI(e: Engine, run: Run) {
       follow && next
         ? 'suggested'
         : await pick(
-            saved ? 'Last run · ' + clip(saved.scan.command, width() - 17) : 'What would you like to do?',
+            saved
+              ? 'Last run · ' + clip(commandLabel(saved.scan.command), width() - 17)
+              : 'What would you like to do?',
             home,
             false,
             more,
@@ -710,6 +752,13 @@ export async function consoleUI(e: Engine, run: Run) {
         const selected = await workload(root);
         if (!selected) continue;
         o = selected;
+      } else if (cmd === 'noise') {
+        // It times a plain command in a copy, as resources does, but not a service scenario.
+        const selected = await workload(root, undefined, false);
+        if (!selected) continue;
+        o = selected;
+      } else if (cmd === 'compare') {
+        // Reads the two newest scans of one command. It takes no session and runs no project code.
       } else if (cmd === 'service') {
         const yes = await serviceConfirmation();
         if (isCancel(yes) || !yes) continue;
@@ -755,11 +804,10 @@ export async function consoleUI(e: Engine, run: Run) {
               ])
             : '180';
         if (!amount) continue;
-        if (savings.some((s) => s.value === goal))
-          console.log(
-            '  ' + muted('Keep a saving only if results match and elapsed time stays within +5%.'),
-          );
-        const selected = await workload(root, Number(amount));
+        const about = savings.some((s) => s.value === goal)
+          ? 'Keep a saving only if results match and elapsed time stays within +5%.'
+          : '';
+        const selected = await workload(root, Number(amount), true, about);
         if (!selected) continue;
         o = {
           ...selected,
@@ -788,8 +836,8 @@ export async function consoleUI(e: Engine, run: Run) {
           'Choose a session',
           data.history!.map((s) => ({
             value: s.id,
-            label: new Date(s.created).toLocaleString() + ' · ' + s.command,
-            hint: s.verdict + ' · ' + s.id.slice(-5),
+            label: new Date(s.created).toLocaleString() + ' · ' + commandLabel(s.command),
+            hint: (s.verdict === 'open' ? 'measured' : s.verdict) + ' · ' + s.id.slice(-5),
           })),
         );
         if (!key) continue;
@@ -823,7 +871,7 @@ export async function consoleUI(e: Engine, run: Run) {
             'Which copy did you edit?',
             saved.attempts.map((a) => ({
               value: a.id,
-              label: a.id + ' · ' + a.focus.name,
+              label: a.id + ' · ' + subject(a.focus),
               hint: a.result?.status ?? 'ready',
             })),
           );
@@ -873,7 +921,7 @@ export async function consoleUI(e: Engine, run: Run) {
     } catch (error) {
       if (error instanceof MenuInterrupt) throw error;
       next = undefined;
-      const failure = problem(error, picked);
+      const failure = problem(error);
       console.error('  ' + failure.error + (failure.hint ? '\n  ' + failure.hint : ''));
     }
   }

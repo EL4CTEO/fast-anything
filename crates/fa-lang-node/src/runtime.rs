@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 /// Every runtime file, by name. They are embedded so the binary needs nothing next to it.
 pub(crate) const FILES: &[(&str, &str)] = &[
     ("probe.cjs", include_str!("../rt/probe.cjs")),
+    ("frames.cjs", include_str!("../rt/frames.cjs")),
+    ("layout.cjs", include_str!("../rt/layout.cjs")),
     ("wire.cjs", include_str!("../rt/wire.cjs")),
     ("wrap.cjs", include_str!("../rt/wrap.cjs")),
     ("outside.cjs", include_str!("../rt/outside.cjs")),
@@ -27,50 +29,29 @@ pub(crate) const FILES: &[(&str, &str)] = &[
 /// The oldest Node this adapter supports.
 pub(crate) const MIN_NODE_MAJOR: u64 = 20;
 
-const STAMP_FILE: &str = ".stamp";
+#[cfg(test)]
+use fa_core::runtime::STAMP_FILE;
 
-/// Identifies the exact set of runtime files this build carries.
+/// Compute the embedded fingerprint once, even when many harnesses start.
 pub(crate) fn stamp() -> String {
-    let mut all = String::new();
-    for (name, text) in FILES {
-        all.push_str(name);
-        all.push('\0');
-        all.push_str(text);
-        all.push('\0');
-    }
-    format!("{}-{:016x}", env!("CARGO_PKG_VERSION"), fa_core::fnv64(all.as_bytes()))
+    static STAMP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("{}-{:016x}", env!("CARGO_PKG_VERSION"), fa_core::runtime::fingerprint(FILES))
+    });
+    STAMP.clone()
 }
 
-/// Writes the runtime files into `rt_dir`. Does nothing when the stamp says they are already current.
-pub(crate) fn install(rt_dir: &Path) -> Result<()> {
-    let stamp = stamp();
-    let stamp_path = rt_dir.join(STAMP_FILE);
-    let current = std::fs::read_to_string(&stamp_path).is_ok_and(|text| text.trim() == stamp)
-        && FILES.iter().all(|(name, _)| rt_dir.join(name).is_file());
-    if current {
-        return Ok(());
-    }
-    std::fs::create_dir_all(rt_dir).with_context(|| format!("creating {}", rt_dir.display()))?;
-    for (name, text) in FILES {
-        write_atomic(&rt_dir.join(name), text)?;
-    }
-    write_atomic(&stamp_path, &stamp)?;
-    Ok(())
-}
-
-/// Writes through a temporary file in the same folder, so a process reading the file never sees half of it.
-fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Err(first) = std::fs::rename(&tmp, path) {
-        // Windows refuses to replace a file another process holds open: try once more, then give up.
-        let _ = std::fs::remove_file(path);
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(first).with_context(|| format!("replacing {}", path.display()));
-        }
-    }
-    Ok(())
+/// Refresh stale scripts once for all the parallel replays in this session.
+pub(crate) fn install(dir: &Path) -> Result<()> {
+    fa_core::runtime::install(dir, FILES, &stamp()).map_err(|error| {
+        anyhow::Error::new(
+            Fault::new(
+                "runtime-not-written",
+                format!("Could not write the Node.js probe files into {}", dir.display()),
+            )
+            .hint("Check that the folder can be written to and that the disk is not full, then try again."),
+        )
+        .context(format!("{error:#}"))
+    })
 }
 
 /// A path as Node wants it inside `NODE_OPTIONS` and in arguments: absolute, forward slashes.
@@ -193,6 +174,33 @@ mod tests {
         assert!(strips_types("22.18.0") && strips_types("26.14.0") && strips_types("23.6.0"));
         assert!(!strips_types("22.17.9") && !strips_types("23.5.0") && !strips_types("20.11.0"));
         assert_eq!(version_parts("v22.9.1-nightly"), vec![22, 9, 1]);
+    }
+
+    #[test]
+    fn parallel_replays_refresh_a_stale_runtime_without_losing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = dir.path();
+        install(rt).unwrap();
+        std::fs::write(rt.join(STAMP_FILE), "old").unwrap();
+        let gate = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.wait();
+                        install(rt)
+                    })
+                })
+                .collect();
+            for worker in workers {
+                worker.join().unwrap().unwrap();
+            }
+        });
+        for (name, text) in FILES {
+            assert_eq!(std::fs::read_to_string(rt.join(name)).unwrap(), *text, "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(rt.join(STAMP_FILE)).unwrap(), stamp());
+        assert!(std::fs::read_dir(rt).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().contains(".tmp")));
     }
 
     #[test]

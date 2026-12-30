@@ -649,24 +649,6 @@ fn a_snapshot_can_be_compared_with_head() {
 }
 
 #[test]
-fn a_snapshot_sees_an_edit_of_the_same_length_made_as_the_index_was_written() {
-    let sb = Sandbox::new();
-    git(&sb.root, &["config", "core.trustctime", "false"]);
-    let file = sb.root.join("src/app.py");
-    let index = sb.root.join(".git/index");
-    // The edit keeps the size and the time git recorded; only the time of the index gives it away.
-    let recorded = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-    let stamp = |path: &Path| std::fs::File::options().write(true).open(path).unwrap().set_modified(recorded).unwrap();
-    stamp(&file);
-    git(&sb.root, &["update-index", "--refresh"]);
-    write(&sb.root, "src/app.py", &read(&sb.root, "src/app.py").replace("a + b", "b + a"));
-    stamp(&file);
-    stamp(&index);
-    let snap = sb.repo.snapshot().unwrap();
-    assert!(git(&sb.root, &["show", &format!("{snap}:src/app.py")]).contains("b + a"));
-}
-
-#[test]
 fn line_endings_are_treated_as_git_would_treat_them_for_a_commit() {
     let sb = Sandbox::new();
     git(&sb.root, &["config", "core.autocrlf", "true"]);

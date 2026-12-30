@@ -20,9 +20,10 @@ On Windows, Git projects of all sizes now use `git fast-import` to build
 one pack in the private repository. The reader groups up to 32 small files
 or 3 MiB and streams files larger than 256 KiB in chunks. While Git consumes a batch,
 the reader can prepare one more. The importer skips delta searches between
-neighboring files, uses compression level 1 and streams large blobs through
-Git starting at the 1 MiB threshold. Git still creates the working files.
-The lighter compression can increase the pack size.
+neighboring files, stores the content without compressing it and streams large
+blobs through Git starting at the 1 MiB threshold. It does not wait for the disk
+to confirm the pack. Git still creates the working files. The pack takes about
+as much space as the project's files.
 
 The importer records accepted paths as it goes. Other platforms and
 standalone projects reuse paths from the private Git staging check, which

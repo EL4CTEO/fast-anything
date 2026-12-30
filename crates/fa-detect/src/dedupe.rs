@@ -10,9 +10,17 @@ use fa_core::Graph;
 use fa_core::finding::Finding;
 
 fn absorb(keep: &mut Finding, other: Finding) {
-    keep.evidence.push(ev("also explained by", other.detector.clone()));
-    for e in other.evidence {
-        keep.evidence.push(ev(&format!("{}: {}", other.detector, e.label), e.value));
+    if other.detector == keep.detector {
+        // The same story about another function: its numbers, under the same labels, would only blur
+        // the ones that count.
+        if let Some(t) = other.targets.first() {
+            keep.evidence.push(ev("the same time also shows in", format!("`{}` ({})", t.name, pct(other.share))));
+        }
+    } else {
+        keep.evidence.push(ev("also explained by", other.detector.clone()));
+        for e in other.evidence {
+            keep.evidence.push(ev(&format!("{}: {}", other.detector, e.label), e.value));
+        }
     }
     for p in other.plays {
         if !keep.plays.contains(&p) {
@@ -115,6 +123,15 @@ mod tests {
         assert!(out[0].evidence.iter().any(|e| e.label == "also explained by" && e.value == "n-plus-one"));
         assert!(out[0].evidence.iter().any(|e| e.label == "n-plus-one: seen"));
         close(out[0].share, 0.3);
+    }
+
+    #[test]
+    fn two_findings_of_one_kind_do_not_repeat_their_numbers() {
+        let a = finding("repeated-call", "outer", 0.3, PlayKind::Cache);
+        let b = finding("repeated-call", "inner", 0.2, PlayKind::Cache);
+        let out = dedupe(vec![a, b], &graph());
+        let told: Vec<String> = out[0].evidence.iter().map(|e| format!("{}={}", e.label, e.value)).collect();
+        assert_eq!(told, ["seen=repeated-call", "the same time also shows in=`inner` (20%)"]);
     }
 
     #[test]

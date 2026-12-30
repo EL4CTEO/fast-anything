@@ -101,8 +101,14 @@ fn rules_ignore_a_tolerance_that_is_not_a_usable_number() {
 #[test]
 fn rules_describe_themselves_in_one_plain_line() {
     assert_eq!(exact().describe(), "exactly");
-    let rules =
-        Rules { float_tolerance: 1e-9, unordered: true, ignore: vec!["$.created_at".into()], exception_message: false };
+    let rules = Rules {
+        float_tolerance: 1e-9,
+        unordered: true,
+        ignore: vec!["$.created_at".into()],
+        exception_message: false,
+        ordered_sets: false,
+        distinct_bigint: false,
+    };
     assert_eq!(rules.describe(), "floats within 1e-9, lists in any order, ignoring $.created_at");
     assert_eq!(within(0.01).describe(), "floats within 0.01");
     let more = Rules { exception_message: true, ignore: vec!["$.a".into(), "$.b".into()], ..exact() };
@@ -175,6 +181,38 @@ fn big_integers_compare_by_value_and_equal_a_plain_integer_of_the_same_value() {
     assert_differ(&big("9007199254740993"), &json!(9007199254740992_i64), &exact());
     assert_differ(&big("42"), &json!(42.0), &exact());
     assert_same(&big("42"), &json!(42.0), &within(1e-9));
+}
+
+#[test]
+fn node_bigint_is_not_a_number_in_returns_mutations_or_map_keys() {
+    let node = Rules { distinct_bigint: true, ordered_sets: true, ..exact() };
+    let map = |k: Value| json!({"$t":"map", "v":[[k,"row"]]});
+    let before = returned(big("42"));
+    let after = returned(json!(42));
+    for r in [&node, &Rules { unordered: true, float_tolerance: 1e-6, ..node.clone() }] {
+        let mismatch = must(compare(&before, &after, r));
+        assert_eq!(mismatch.kind, FailureKind::Result);
+        assert_ne!(mismatch.expected, mismatch.got);
+        assert_differ(&json!([42]), &json!([big("42")]), r);
+        assert_differ(&big("42"), &json!(42.0), r);
+        assert_differ(&map(big("42")), &map(json!(42)), r);
+        assert_same(&big("42"), &big("42"), r);
+        let mutation = |v| Answer { args_after: Some(vec![v]), ..returned(json!(null)) };
+        assert_eq!(must(compare(&mutation(big("42")), &mutation(json!(42)), r)).kind, FailureKind::Mutation);
+    }
+    // Both keys can coexist in one JavaScript Map.
+    let first = json!({"$t":"map", "v":[[42,0],[big("42"),0]]});
+    let second = json!({"$t":"map", "v":[[big("42"),0],[42,0]]});
+    assert_same(&first, &second, &Rules { unordered: true, ..node });
+    // Other runtimes use the tag to store a wide integer, with no change of type.
+    assert_same(&map(big("42")), &map(json!(42)), &exact());
+}
+
+#[test]
+fn a_finite_integer_is_not_infinity_when_the_conversion_overflows() {
+    let large = big(&"9".repeat(400));
+    assert_differ(&large, &tagged_float("Infinity"), &within(1e-9));
+    assert_same(&large, &large, &within(1e-9));
 }
 
 #[test]
@@ -526,6 +564,52 @@ fn a_ref_must_point_at_the_value_the_other_side_points_at() {
 }
 
 #[test]
+fn map_keys_keep_their_relationship_to_objects_elsewhere_in_the_result() {
+    let graph = |a, b, x, y| {
+        json!([
+            shared(a, json!({"id":1})), shared(b, json!({"id":2})),
+            {"$t":"map", "v":[[reference(x),"first"],[reference(y),"second"]]}
+        ])
+    };
+    let original = graph(1, 2, 1, 2);
+    let crossed = graph(1, 2, 2, 1);
+    assert_differ(&original, &crossed, &exact());
+    assert_same(&original, &graph(7, 8, 7, 8), &exact());
+    // A key can also be the first appearance of a shared value.
+    let keys = |x, y| {
+        json!([
+            {"$t":"map","v":[[shared(1,json!({})),1],[shared(2,json!({})),2]]},
+            reference(x), reference(y)
+        ])
+    };
+    assert_differ(&keys(1, 2), &keys(2, 1), &exact());
+    // Tolerance and order rules for values must never relax key equality.
+    let map = |key| json!({"$t":"map","v":[[key,0]]});
+    let rules = Rules { unordered: true, float_tolerance: 0.1, ..exact() };
+    assert_differ(&map(json!(10.0)), &map(json!(10.1)), &rules);
+    assert_differ(&map(json!([1, 2])), &map(json!([2, 1])), &rules);
+}
+
+#[test]
+fn unordered_tolerance_does_not_skip_aliases_or_opaque_items() {
+    let r = Rules { unordered: true, float_tolerance: 1e-6, ..exact() };
+    let ref_counts =
+        |id| json!([shared(1, json!({"n":1})), shared(2, json!({"n":2})), reference(1), reference(id), reference(2)]);
+    assert_differ(&ref_counts(1), &ref_counts(2), &r);
+    assert_same(&ref_counts(1), &ref_counts(1), &r);
+    let opaque = json!([{"$t":"opaque", "class":"socket"}]);
+    assert_differ(&opaque, &opaque, &r);
+    let rows = |a, b, n| {
+        json!([
+            shared(1, json!({"id":1})),shared(2, json!({"id":2})),
+            {"left":reference(a),"right":reference(b),"score":n}
+        ])
+    };
+    assert_differ(&rows(1, 2, 1.0), &rows(2, 1, 1.0), &r);
+    assert_same(&rows(1, 2, 1.0), &rows(1, 2, 1.0000001), &r);
+}
+
+#[test]
 fn a_cycle_ends_the_comparison() {
     let node = |next: Value| json!({"n": 1, "next": next});
     let cyclic = shared(1, node(reference(1)));
@@ -655,7 +739,10 @@ fn returned(v: Value) -> Answer {
 }
 
 fn raised(class: &str, message: &str) -> Answer {
-    Answer { raised: Some(Raised { type_name: class.into(), message: message.into() }), ..Answer::default() }
+    Answer {
+        raised: Some(Raised { type_name: class.into(), message: message.into(), detail: None }),
+        ..Answer::default()
+    }
 }
 
 fn must(found: Option<Mismatch>) -> Mismatch {
@@ -691,6 +778,37 @@ fn an_answer_is_made_from_a_harness_reply() {
     let raised_reply: HarnessReply =
         serde_json::from_str(r#"{"ok":true,"raised":{"type":"ValueError","message":"no"}}"#).unwrap_or_default();
     assert_eq!(Answer::from_reply(&raised_reply).raised.map(|r| r.type_name), Some("ValueError".to_string()));
+}
+
+#[test]
+fn how_an_answer_comes_and_what_an_error_carries_are_part_of_it() {
+    let promise = Answer { traits: vec!["promise".into()], ..returned(json!(1)) };
+    assert_eq!(must(compare(&promise, &returned(json!(1)), &exact())).path, "$ form");
+    assert_same_answer(&promise, &promise.clone());
+
+    let coded = |code: &str| {
+        let mut a = raised("Error", "no");
+        a.raised.as_mut().unwrap().detail = Some(json!({"code": code}));
+        a
+    };
+    let spoken = Rules { exception_message: true, ..exact() };
+    assert_eq!(must(compare(&coded("E1"), &coded("E2"), &spoken)).kind, FailureKind::Exception);
+    assert!(compare(&coded("E1"), &raised("Error", "no"), &spoken).is_some());
+    assert_eq!(compare(&coded("E1"), &coded("E2"), &Rules { exception_message: false, ..exact() }), None);
+}
+
+fn assert_same_answer(a: &Answer, b: &Answer) {
+    assert_eq!(compare(a, b, &exact()), None);
+}
+
+#[test]
+fn a_set_that_keeps_its_order_is_compared_in_order() {
+    let set = |v: Value| returned(json!({"$t": "set", "v": v}));
+    let (a, b) = (set(json!([1, 2])), set(json!([2, 1])));
+    assert_eq!(compare(&a, &b, &exact()), None, "a Python set has no order");
+    let ordered = Rules { ordered_sets: true, ..exact() };
+    assert!(compare(&a, &b, &ordered).is_some());
+    assert_eq!(compare(&a, &b, &Rules { unordered: true, ..ordered }), None);
 }
 
 #[test]

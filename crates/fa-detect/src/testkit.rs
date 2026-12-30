@@ -75,6 +75,7 @@ impl World {
             site_line: Some(site.2),
             sample: Some("select * from orders where id = ?".into()),
             distinct,
+            ..IoGroup::default()
         });
     }
 

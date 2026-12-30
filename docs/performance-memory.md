@@ -14,23 +14,23 @@ To keep the ordinary planner order for one search, add `--no-memory` or set
 `noMemory` to `true` in the MCP request.
 
 ```sh
-fast-anything optimize --native --budget 90s --limit 2 -- node bench.mjs
-fast-anything optimize --native --budget 90s --limit 2 --no-memory -- node bench.mjs
+fast optimize --native --budget 90s --limit 2 -- node bench.mjs
+fast optimize --native --budget 90s --limit 2 --no-memory -- node bench.mjs
 ```
 
 ## Which results count
 
-- The V4 engine version, project root and entire snapshot tree must match. Even an edit to a
+- The engine version, project root and entire snapshot tree must match. Even an edit to a
   different file starts a new history for that tree. Reverting the file makes
   the earlier snapshot eligible again.
 - The workload, argument boundaries, resolved execution settings, checks,
   reviewed plan, scan mode, run settings, gain threshold, ordered objectives,
   slowdown allowance and [resource limits](limits.md) must match. Search
   budgets and trial limits may differ.
-- Only a first-pass built-in rewrite from a previous session's active comparison
-  can count. The language, strategy, source, runtime mapping, rule and line must
-  match every target. A bundle has its own record. Its members never inherit
-  its result.
+- A built-in rewrite can count while it still carries its first verdict and
+  belongs to the previous session's active comparison. The language, strategy,
+  source, runtime mapping, rule and line must match every target. A bundle has
+  its own record. Its members never inherit its result.
 - A kept result needs consistent measurements that clear the threshold for its
   goal. A rejection counts only with a measured regression or a confirmed
   limit violation. Build failures, output mismatches, missing measurements,
@@ -51,7 +51,7 @@ queues with fewer than two local rewrites.
 When prior measurements contribute, the JSON result includes `search.memory`.
 
 | Field | Meaning |
-|---|---|
+| --- | --- |
 | `sessions` | Previous sessions that contributed a measurement |
 | `kept` | Matching earlier successes |
 | `rejected` | Matching earlier measured regressions or limit violations |
@@ -69,10 +69,10 @@ no database, opens no saved source or patch files, and runs no historical
 commands. The summary contains only the five counts above. Sessions started
 with `--no-memory` are also excluded as future evidence.
 
-The lookup considers up to 16 previous session directories, with records from
-the last 30 days. It reads at most 4 MiB per session and 12 MiB in total, and
-examines the last 64 attempts per session. It skips linked, incomplete or
-unreadable records. If the project Vault has more than 1,024 entries, the
-planner skips this lookup. Installed dependencies, machine load and external
-data can change between scans, which is why every trial still needs a fresh
-measurement.
+The lookup probes up to 64 recent session folders and checks up to 16 saved
+records. A record must date from the last 30 days to affect ranking. The lookup
+reads at most 4 MiB per session and 12 MiB in total, and examines the last 64
+attempts per session. It skips linked, incomplete or unreadable records. If the
+project Vault has more than 1,024 entries, the planner skips this lookup.
+Installed dependencies, machine load and external data can change between scans,
+which is why every trial still needs a fresh measurement.

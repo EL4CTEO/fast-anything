@@ -4,7 +4,7 @@ Use the GPU executable directly for `resources`, `--goal gpu` and `--goal vram`.
 
 ## What the counters cover
 
-If a command starts other processes, `resources.directGpu` may still show samples from the process V4 launched. The field includes the observed process counts and a `direct-process-only` scope. These diagnostics exclude children. They cannot establish a saving, satisfy a limit or substitute for absent entries in `resources.metrics`. A missing measurement is unknown. macOS currently has no GPU counter in this workflow.
+If a command starts other processes, `resources.directGpu` may still show samples from the process Fast Anything launched. The field includes the observed process counts and a `direct-process-only` scope. These diagnostics exclude children. They cannot establish a saving, satisfy a limit or substitute for absent entries in `resources.metrics`. A missing measurement is unknown. macOS currently has no GPU counter in this workflow.
 
 - `gpu` measures sampled engine time in milliseconds. Concurrent engines can overlap, so their accumulated time can exceed elapsed time.
 - `vram` measures the highest observed dedicated video memory in bytes. Shared system memory is outside this measurement.

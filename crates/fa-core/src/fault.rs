@@ -88,11 +88,11 @@ mod tests {
 
     #[test]
     fn a_fault_survives_added_context() {
-        let err: anyhow::Error = Fault::usage("no-config", "no fast.toml here").hint("run  fast-anything init").into();
+        let err: anyhow::Error = Fault::usage("no-config", "no fast.toml here").hint("run  fast init").into();
         let err = Err::<(), _>(err).context("loading the project").unwrap_err();
         let fault = Fault::of(&err).expect("still there");
         assert_eq!((fault.code.as_str(), fault.exit.code()), ("no-config", 2));
-        assert_eq!(fault.hint.as_deref(), Some("run  fast-anything init"));
+        assert_eq!(fault.hint.as_deref(), Some("run  fast init"));
         assert!(Fault::of(&anyhow::anyhow!("plain")).is_none());
     }
 }

@@ -10,6 +10,9 @@ use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolK
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
+mod volatile;
+use volatile::{Bindings, Source};
+
 const MUTATING: &[&str] = &[
     "push",
     "pop",
@@ -53,7 +56,39 @@ const LIB_ITERATORS: &[&str] = &["each", "eachRight", "mapValues", "mapKeys", "g
 const AMBIGUOUS_ITERATORS: &[&str] = &["find", "findIndex", "findLast", "findLastIndex", "some", "every"];
 
 /// Global functions that are often passed straight to an iterator (`ids.map(Number)`).
-const FUNCTION_GLOBALS: &[&str] = &["Boolean", "Number", "String", "parseInt", "parseFloat", "BigInt", "Symbol"];
+const FUNCTION_GLOBALS: &[&str] =
+    &["Boolean", "Number", "String", "parseInt", "parseFloat", "BigInt", "Symbol", "structuredClone"];
+
+/// Built-ins the loop rules care about: passed to an iterator (`lines.map(JSON.parse)`) they run once
+/// per item, and a local name may stand for one (`const parse = JSON.parse`).
+const COSTLY_BUILTINS: &[&str] = &["JSON.parse", "JSON.stringify", "structuredClone", "RegExp"];
+
+/// Methods that give a string back. Arrays have none of these but `toString` and `toLocaleString`,
+/// which give a string as well.
+const STRING_METHODS: &[&str] = &[
+    "join",
+    "toString",
+    "toLocaleString",
+    "trim",
+    "trimStart",
+    "trimEnd",
+    "toUpperCase",
+    "toLowerCase",
+    "toLocaleUpperCase",
+    "toLocaleLowerCase",
+    "padStart",
+    "padEnd",
+    "repeat",
+    "toFixed",
+    "toPrecision",
+    "toISOString",
+    "stringify",
+    "charAt",
+    "substring",
+    "replace",
+    "replaceAll",
+    "normalize",
+];
 
 fn is_function_node(kind: &str) -> bool {
     matches!(kind, "arrow_function" | "function_expression" | "function" | "generator_function")
@@ -335,10 +370,14 @@ fn container_from(n: Node<'_>, src: &str) -> Option<Container> {
                 "Object.create" | "Object.fromEntries" => Some(Container::Dict),
                 _ => {
                     let member = callee.rsplit_once('.').map(|(_, m)| m);
+                    if member.is_some_and(|m| STRING_METHODS.contains(&m)) {
+                        return Some(Container::Str);
+                    }
                     matches!(member, Some("map" | "filter" | "flatMap" | "split")).then_some(Container::List)
                 }
             }
         }
+        "binary_expression" => is_derived_string(n, src).then_some(Container::Str),
         _ => None,
     }
 }
@@ -372,6 +411,94 @@ fn is_string_expr(n: Node<'_>, src: &str) -> bool {
         "string" | "template_string" => true,
         "call_expression" => n.child_by_field_name("function").is_some_and(|f| txt(f, src) == "String"),
         _ => false,
+    }
+}
+
+/// A string made from other values: a `+` chain with a string in it, or a method that gives one.
+fn is_derived_string(n: Node<'_>, src: &str) -> bool {
+    let n = unwrap_expr(n);
+    match n.kind() {
+        "binary_expression" => {
+            let mut parts = Vec::new();
+            plus_operands(n, &mut parts);
+            parts.len() > 1 && parts.iter().any(|p| is_string_expr(*p, src))
+        }
+        "call_expression" => n
+            .child_by_field_name("function")
+            .map(unwrap_expr)
+            .filter(|f| f.kind() == "member_expression")
+            .and_then(|f| f.child_by_field_name("property"))
+            .is_some_and(|p| STRING_METHODS.contains(&txt(p, src))),
+        _ => false,
+    }
+}
+
+/// The values a chain of `+` adds up: `a + b + c` gives `a`, `b` and `c`.
+fn plus_operands<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
+    let n = unwrap_expr(n);
+    if n.kind() == "binary_expression"
+        && n.child_by_field_name("operator").is_some_and(|o| o.kind() == "+")
+        && let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+    {
+        plus_operands(left, out);
+        plus_operands(right, out);
+    } else {
+        out.push(n);
+    }
+}
+
+/// True when the value is `name` with something added to it: `name + x`, `x + name + y`,
+/// `` `${name}x` ``, `name.concat(x)`, or a choice between such values.
+fn grows(n: Node<'_>, src: &str, name: &str) -> bool {
+    let n = unwrap_expr(n);
+    let is_name = |x: Node<'_>| {
+        let x = unwrap_expr(x);
+        x.kind() == "identifier" && txt(x, src) == name
+    };
+    match n.kind() {
+        "binary_expression" => {
+            let mut parts = Vec::new();
+            plus_operands(n, &mut parts);
+            parts.len() > 1 && parts.into_iter().any(is_name)
+        }
+        "template_string" => {
+            let mut c = n.walk();
+            let kids: Vec<Node<'_>> = n.named_children(&mut c).collect();
+            kids.iter().any(|k| k.kind() == "template_substitution" && k.named_child(0).is_some_and(is_name))
+                && !(kids.len() == 1 && txt(n, src).len() == name.len() + 5)
+        }
+        "call_expression" => n.child_by_field_name("function").map(unwrap_expr).is_some_and(|f| {
+            f.kind() == "member_expression"
+                && f.child_by_field_name("object").is_some_and(is_name)
+                && f.child_by_field_name("property").is_some_and(|p| txt(p, src) == "concat")
+        }),
+        "ternary_expression" => {
+            ["consequence", "alternative"].iter().any(|f| n.child_by_field_name(f).is_some_and(|x| grows(x, src, name)))
+        }
+        _ => false,
+    }
+}
+
+fn mentions(n: Node<'_>, src: &str, name: &str) -> bool {
+    if n.kind() == "identifier" {
+        return txt(n, src) == name;
+    }
+    let mut c = n.walk();
+    n.named_children(&mut c).any(|x| mentions(x, src, name))
+}
+
+/// The values the function returns, without those of the functions inside it.
+fn returned_values<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
+    if is_function_node(n.kind()) || n.kind() == "function_declaration" {
+        return;
+    }
+    if n.kind() == "return_statement" {
+        out.extend(n.named_child(0));
+        return;
+    }
+    let mut c = n.walk();
+    for x in n.named_children(&mut c) {
+        returned_values(x, out);
     }
 }
 
@@ -457,9 +584,11 @@ fn string_value(n: Node<'_>, src: &str) -> Option<String> {
 }
 
 fn is_type_only(n: Node<'_>, src: &str) -> bool {
-    let t = txt(n, src).trim_start();
-    let t = t.strip_prefix("export").or_else(|| t.strip_prefix("import")).unwrap_or(t).trim_start();
-    t.strip_prefix("type").is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '*'))
+    // The grammar distinguishes a type modifier from an identifier named
+    // `type`, even with comments between the keywords. In `export type *`
+    // this parser version reports the modifier as an error node.
+    let mut c = n.walk();
+    n.children(&mut c).any(|x| x.kind() == "type" || (x.is_error() && txt(x, src).trim() == "type"))
 }
 
 fn require_call<'t>(n: Node<'t>, src: &str) -> Option<(String, Node<'t>)> {
@@ -482,6 +611,7 @@ struct ImportScan {
     /// local name -> (module, original name), for `import {a} from 'x'; export {a}`.
     bound: HashMap<String, (String, String)>,
     local_exports: Vec<(String, String, u32)>,
+    local_default: Option<String>,
 }
 
 impl ImportScan {
@@ -503,7 +633,7 @@ impl ImportScan {
                         names: vec![format!("* as {id}")],
                         line: line_of(n),
                         top_level: !in_fn,
-                        resolved: None,
+                        ..Import::default()
                     });
                 }
             }
@@ -558,7 +688,7 @@ impl ImportScan {
                 return;
             }
         }
-        self.out.push(Import { module, names, line: line_of(n), top_level: !in_fn, resolved: None });
+        self.out.push(Import { module, names, line: line_of(n), top_level: !in_fn, ..Import::default() });
     }
 
     fn export_statement(&mut self, n: Node<'_>, src: &str, in_fn: bool) -> bool {
@@ -567,12 +697,20 @@ impl ImportScan {
                 return true;
             }
             let mut names: Vec<String> = Vec::new();
+            let mut types = false;
             let mut c = n.walk();
             for ch in n.children(&mut c) {
                 match ch.kind() {
                     "export_clause" => {
                         let mut cc = ch.walk();
                         for spec in ch.named_children(&mut cc) {
+                            if spec.kind() != "export_specifier" {
+                                continue;
+                            }
+                            if has_token(spec, "type") {
+                                types = true;
+                                continue;
+                            }
                             let orig =
                                 spec.child_by_field_name("name").map(|x| txt(x, src).to_string()).unwrap_or_default();
                             match spec.child_by_field_name("alias") {
@@ -588,17 +726,35 @@ impl ImportScan {
                     _ => {}
                 }
             }
-            if names.is_empty() {
+            if names.is_empty() && types {
+                return true;
+            }
+            if names.is_empty() && has_token(n, "*") {
                 names.push("export *".into());
             }
-            self.out.push(Import { module, names, line: line_of(n), top_level: !in_fn, resolved: None });
+            self.out.push(Import { module, names, line: line_of(n), top_level: !in_fn, ..Import::default() });
             return true;
+        }
+        // A named default declaration or `export default f` exposes the
+        // spelling "default" only, unless f also has a named export.
+        if has_token(n, "default") && n.parent().is_some_and(|p| p.kind() == "program") {
+            let local = n
+                .child_by_field_name("declaration")
+                .and_then(|decl| decl.child_by_field_name("name"))
+                .or_else(|| n.child_by_field_name("value").map(unwrap_expr).filter(|v| v.kind() == "identifier"));
+            self.local_default = local.map(|v| txt(v, src).to_owned());
         }
         let mut c = n.walk();
         for ch in n.children(&mut c) {
-            if ch.kind() == "export_clause" && !is_type_only(n, src) {
+            if ch.kind() == "export_clause"
+                && !is_type_only(n, src)
+                && n.parent().is_some_and(|p| p.kind() == "program")
+            {
                 let mut cc = ch.walk();
                 for spec in ch.named_children(&mut cc) {
+                    if spec.kind() != "export_specifier" || has_token(spec, "type") {
+                        continue;
+                    }
                     let orig = spec.child_by_field_name("name").map(|x| txt(x, src).to_string()).unwrap_or_default();
                     let exported =
                         spec.child_by_field_name("alias").map_or_else(|| orig.clone(), |a| txt(a, src).to_string());
@@ -666,7 +822,7 @@ impl ImportScan {
             }
             _ => {}
         }
-        self.out.push(Import { module, names, line: line_of(n), top_level: !in_fn, resolved: None });
+        self.out.push(Import { module, names, line: line_of(n), top_level: !in_fn, ..Import::default() });
         true
     }
 
@@ -693,7 +849,7 @@ impl ImportScan {
                             names: Vec::new(),
                             line: line_of(call),
                             top_level: !in_fn && parent == "expression_statement",
-                            resolved: None,
+                            ..Import::default()
                         });
                     }
                     return;
@@ -710,7 +866,7 @@ impl ImportScan {
                         names: vec!["export *".into()],
                         line: line_of(n),
                         top_level: !in_fn,
-                        resolved: None,
+                        ..Import::default()
                     });
                     return;
                 }
@@ -736,10 +892,15 @@ impl ImportScan {
     }
 }
 
-fn collect_imports(root: Node<'_>, src: &str) -> (Vec<Import>, Vec<u32>) {
+fn collect_imports(root: Node<'_>, src: &str, facts: &mut Facts) -> (Vec<Import>, Vec<u32>) {
     let mut scan = ImportScan::default();
     scan.go(root, src, false);
-    let ImportScan { mut out, type_lines, bound, local_exports } = scan;
+    let ImportScan { mut out, type_lines, bound, local_exports, local_default } = scan;
+    if let Some(local) = local_default
+        && !bound.contains_key(&local)
+    {
+        facts.local_exports.push((local, "default".into()));
+    }
     for (orig, exported, line) in local_exports {
         if let Some((module, original)) = bound.get(&orig) {
             let entry = match (original.as_str(), exported == *original) {
@@ -747,7 +908,42 @@ fn collect_imports(root: Node<'_>, src: &str) -> (Vec<Import>, Vec<u32>) {
                 (_, true) => format!("export {original}"),
                 (_, false) => format!("export {original} as {exported}"),
             };
-            out.push(Import { module: module.clone(), names: vec![entry], line, top_level: true, resolved: None });
+            out.push(Import { module: module.clone(), names: vec![entry], line, top_level: true, ..Import::default() });
+        } else {
+            facts.local_exports.push((orig, exported));
+        }
+    }
+    // Keep source names on symbols, including those reachable only by an
+    // alias. The resolver also needs to know when both spellings are public.
+    let renamed: HashSet<_> = facts.local_exports.iter().filter(|(a, b)| a != b).map(|(a, _)| a.clone()).collect();
+    facts.local_exports.retain(|(local, _)| renamed.contains(local));
+    if !renamed.is_empty() {
+        let mut direct = |node: Node<'_>| {
+            if let Some(name) = node.child_by_field_name("name").map(|n| txt(n, src))
+                && renamed.contains(name)
+            {
+                facts.local_exports.push((name.into(), name.into()));
+            }
+        };
+        let mut cursor = root.walk();
+        for stmt in root.named_children(&mut cursor) {
+            if stmt.kind() != "export_statement" || has_token(stmt, "default") {
+                continue;
+            }
+            let Some(decl) = stmt.child_by_field_name("declaration") else { continue };
+            match decl.kind() {
+                "function_declaration"
+                | "generator_function_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration" => direct(decl),
+                "lexical_declaration" | "variable_declaration" => {
+                    let mut children = decl.walk();
+                    for d in decl.named_children(&mut children).filter(|n| n.kind() == "variable_declarator") {
+                        direct(d);
+                    }
+                }
+                _ => {}
+            }
         }
     }
     (out, type_lines)
@@ -762,6 +958,8 @@ struct ModuleInfo {
     vars: HashSet<String>,
     /// Names bound to functions, classes or imports at module level.
     defs: HashSet<String>,
+    /// Methods and objects bound to a known source of time or randomness.
+    sources: Bindings,
     containers: HashMap<String, Container>,
     mutated: HashSet<String>,
     /// Local names the file exports (`export { a }`, `module.exports = { a }`, `exports.a = a`).
@@ -801,7 +999,12 @@ fn module_value_decl(n: Node<'_>, src: &str, m: &mut ModuleInfo) {
                 || matches!(v.kind(), "class" | "class_declaration")
                 || require_call(v, src).is_some()
         });
+        let aliases = volatile::declarations(d, src, m, &m.sources);
         for nm in names {
+            let source = aliases.get(nm.as_str()).copied();
+            if source.is_some() || Source::root(&nm).is_some() || m.sources.contains(&nm) {
+                m.sources.declare(&nm, volatile::module_scope(n, src), source);
+            }
             if is_def {
                 m.defs.insert(nm);
             } else {
@@ -850,7 +1053,11 @@ fn module_stmt(n: Node<'_>, src: &str, m: &mut ModuleInfo) {
         | "class_declaration"
         | "abstract_class_declaration" => {
             if let Some(nm) = n.child_by_field_name("name") {
-                m.defs.insert(txt(nm, src).to_string());
+                let name = txt(nm, src);
+                if Source::root(name).is_some() || m.sources.contains(name) {
+                    m.sources.declare(name, volatile::module_scope(n, src), None);
+                }
+                m.defs.insert(name.to_string());
             }
         }
         "export_statement" => {
@@ -858,9 +1065,12 @@ fn module_stmt(n: Node<'_>, src: &str, m: &mut ModuleInfo) {
             let mut c = n.walk();
             for ch in n.children(&mut c) {
                 match ch.kind() {
-                    "export_clause" if n.child_by_field_name("source").is_none() => {
+                    "export_clause" if n.child_by_field_name("source").is_none() && !is_type_only(n, src) => {
                         let mut cc = ch.walk();
                         for spec in ch.named_children(&mut cc) {
+                            if spec.kind() != "export_specifier" || has_token(spec, "type") {
+                                continue;
+                            }
                             if let Some(nm) = spec.child_by_field_name("name") {
                                 m.exported.insert(txt(nm, src).to_string());
                                 if spec.child_by_field_name("alias").is_some_and(|a| txt(a, src) == "default") {
@@ -905,6 +1115,9 @@ fn module_stmt(n: Node<'_>, src: &str, m: &mut ModuleInfo) {
                             m.mutated.insert(txt(root, src).to_string());
                         }
                     } else if l.kind() == "identifier" {
+                        if let Some(source) = volatile::resolve(r, src, m, &m.sources) {
+                            m.sources.declare(lt, 0..src.len(), Some(source));
+                        }
                         m.mutated.insert(lt.to_string());
                     }
                 }
@@ -971,6 +1184,7 @@ struct Scope {
 
 struct Walker<'a> {
     src: &'a str,
+    enclosing: Option<std::rc::Rc<Bindings>>,
     aliases: &'a Aliases,
     module: &'a ModuleInfo,
     symbols: Vec<Symbol>,
@@ -1014,16 +1228,18 @@ fn fn_info<'t>(this: Node<'t>, name: String, kind: SymbolKind, exported: bool) -
 /// The symbols and imports of one parsed JavaScript or TypeScript file, and where each function sits
 /// in the text.
 pub(crate) fn extract(root: Node<'_>, src: &str) -> (Vec<Symbol>, Vec<Import>, Vec<FnSpan>) {
-    let (imports, type_lines) = collect_imports(root, src);
+    let mut facts = Facts::default();
+    let (imports, type_lines) = collect_imports(root, src, &mut facts);
     let aliases = Aliases::from_imports(&imports, true);
     let module = scan_module(root, src, &imports);
     let mut w = Walker {
         src,
+        enclosing: None,
         aliases: &aliases,
         module: &module,
         symbols: Vec::new(),
         written_globals: HashSet::new(),
-        facts: Facts::default(),
+        facts,
         default_name: None,
         spans: Vec::new(),
     };
@@ -1494,7 +1710,9 @@ impl Walker<'_> {
         if body.kind() != "statement_block" {
             fs.scan.has_return_value = true;
         }
+        fs.parameter_defaults(info.node);
         fs.walk(body);
+        let bindings = std::mem::take(&mut fs.builtin_bindings);
         let (scan, effects, written) = fs.finish();
         self.written_globals.extend(written);
         let own: HashSet<&str> = params.iter().map(|p| p.name.as_str()).collect();
@@ -1546,7 +1764,14 @@ impl Walker<'_> {
             default_export: false,
             sealed: false,
         };
+        // A named inner function gets a separate scan, but it can still
+        // close over aliases (and shadows) in this scope.
+        let previous = self.enclosing.take();
+        if !bindings.is_empty() {
+            self.enclosing = Some(std::rc::Rc::new(bindings));
+        }
         self.visit(body, &inner);
+        self.enclosing = previous;
     }
 }
 
@@ -1558,8 +1783,11 @@ struct FnScan<'w, 'a> {
     this_ok: bool,
     params: HashSet<String>,
     locals: HashSet<String>,
+    builtin_bindings: Bindings,
     /// Names bound to a function defined in this body (`const f = () => ..`, `function f() {}`).
     local_fns: HashSet<String>,
+    /// Local names that stand for one of `COSTLY_BUILTINS`.
+    builtins: HashMap<String, &'static str>,
     scan: Scan,
     effects: Effects,
     stack: Vec<usize>,
@@ -1612,20 +1840,51 @@ fn is_nested_symbol(n: Node<'_>, src: &str) -> bool {
 struct Bound {
     counts: HashMap<String, u32>,
     declared: HashSet<String>,
+    local_fns: HashSet<String>,
+    builtin_bindings: Bindings,
 }
 
-impl Bound {
-    fn bind(&mut self, names: Vec<String>, declares: bool) {
+fn collect_locals<'tree>(
+    n: Node<'tree>,
+    src: &str,
+    b: &mut Bound,
+    mut scope: Node<'tree>,
+    mut body: Node<'tree>,
+    module: &ModuleInfo,
+) {
+    match n.kind() {
+        "statement_block" | "switch_body" | "for_statement" | "for_in_statement" | "catch_clause" => scope = n,
+        kind if is_function_node(kind) => {
+            scope = n;
+            body = n.child_by_field_name("body").unwrap_or(n);
+        }
+        // Unlike let and const, var belongs to the enclosing function.
+        "variable_declaration" => scope = body,
+        _ => {}
+    }
+    if n.kind() == "assignment_expression" {
+        b.builtin_bindings.assign(n, body, src, module);
+    }
+    let mut bind = |names: Vec<String>, declares: bool| {
+        let aliases = volatile::declarations(n, src, module, &b.builtin_bindings);
         for name in names {
             if declares {
-                self.declared.insert(name.clone());
+                // Keep a shadow only if it can hide a source. Ordinary bindings
+                // need no extra names or per-call lookups.
+                let source = aliases.get(name.as_str()).copied();
+                if (source.is_some()
+                    || Source::root(&name).is_some()
+                    || module.sources.contains(&name)
+                    || b.builtin_bindings.contains(&name))
+                    && !n.child_by_field_name("value").is_some_and(|v| require_call(v, src).is_some())
+                {
+                    b.builtin_bindings.declare(&name, scope.byte_range(), source);
+                }
+                b.declared.insert(name.clone());
             }
-            *self.counts.entry(name).or_insert(0) += 1;
+            *b.counts.entry(name).or_insert(0) += 1;
         }
-    }
-}
-
-fn collect_locals(n: Node<'_>, src: &str, b: &mut Bound) {
+    };
     let names_of = |node: Option<Node<'_>>| {
         let mut names = Vec::new();
         if let Some(x) = node {
@@ -1639,31 +1898,35 @@ fn collect_locals(n: Node<'_>, src: &str, b: &mut Bound) {
         | "class_declaration"
         | "abstract_class_declaration" => {
             if let Some(nm) = n.child_by_field_name("name") {
-                b.bind(vec![txt(nm, src).to_string()], true);
+                bind(vec![txt(nm, src).to_string()], true);
             }
+            // Only skipped subtrees can contribute function names. Include
+            // their descendants, as the full function-name walk did.
+            collect_local_fns(n, src, &mut b.local_fns);
             return;
         }
         "variable_declarator" => {
-            b.bind(names_of(n.child_by_field_name("name")), true);
+            bind(names_of(n.child_by_field_name("name")), true);
             if is_nested_symbol(n, src) {
+                collect_local_fns(n, src, &mut b.local_fns);
                 return;
             }
         }
         "assignment_expression" | "augmented_assignment_expression" => {
-            b.bind(names_of(n.child_by_field_name("left")), false);
+            bind(names_of(n.child_by_field_name("left")), false);
         }
-        "for_in_statement" => b.bind(names_of(n.child_by_field_name("left")), true),
-        "catch_clause" => b.bind(names_of(n.child_by_field_name("parameter")), true),
+        "for_in_statement" => bind(names_of(n.child_by_field_name("left")), true),
+        "catch_clause" => bind(names_of(n.child_by_field_name("parameter")), true),
         k if is_function_node(k) => {
             let mut names = Vec::new();
             param_local_names(n, src, &mut names);
-            b.bind(names, true);
+            bind(names, true);
         }
         _ => {}
     }
     let mut c = n.walk();
     for ch in n.named_children(&mut c) {
-        collect_locals(ch, src, b);
+        collect_locals(ch, src, b, scope, body, module);
     }
 }
 
@@ -1692,48 +1955,6 @@ fn collect_local_fns(n: Node<'_>, src: &str, out: &mut HashSet<String>) {
     }
 }
 
-/// True when the statement holding `n` is a `return` or `throw`, or the statement right after it in the
-/// same block is one: the call then runs at most once per call of its function, loop or not. A
-/// `throw` inside a `try` may be caught by a handler in the loop, so it counts only outside one.
-fn leaves_function(n: Node<'_>) -> bool {
-    let mut cur = n;
-    let stmt = loop {
-        let Some(p) = cur.parent() else { return false };
-        match p.kind() {
-            "statement_block" | "program" | "switch_case" | "switch_default" => break cur,
-            "for_statement" | "for_in_statement" | "while_statement" | "do_statement" => return false,
-            "function_declaration" | "generator_function_declaration" | "method_definition" => return false,
-            k if is_function_node(k) => return false,
-            _ => cur = p,
-        }
-    };
-    let mut exit = Some(stmt);
-    if !matches!(stmt.kind(), "return_statement" | "throw_statement") {
-        let mut next = stmt.next_named_sibling();
-        while next.is_some_and(|s| s.kind() == "comment") {
-            next = next.and_then(|s| s.next_named_sibling());
-        }
-        exit = next;
-    }
-    let Some(exit) = exit else { return false };
-    match exit.kind() {
-        "return_statement" => true,
-        "throw_statement" => {
-            let mut up = exit.parent();
-            while let Some(p) = up {
-                match p.kind() {
-                    "try_statement" => return false,
-                    "function_declaration" | "generator_function_declaration" | "method_definition" => break,
-                    k if is_function_node(k) => break,
-                    _ => up = p.parent(),
-                }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
 fn contains_exit(n: Node<'_>) -> bool {
     match n.kind() {
         "break_statement" | "return_statement" => true,
@@ -1744,6 +1965,74 @@ fn contains_exit(n: Node<'_>) -> bool {
             n.named_children(&mut c).any(contains_exit)
         }
     }
+}
+
+/// True when the code leaves for good right after this node: the statements that follow it in its own
+/// block end with `return` or `throw`, or with a `break` that ends the one loop around it. A call there
+/// runs once however long the loop is (an error path that logs and stops). A `break` inside a `switch`
+/// or an inner loop only ends that one, a `continue` keeps going, and a `throw` inside a `try` that has
+/// a `catch` may be caught: none of those count.
+fn leaves_for_good(n: Node<'_>, loops: usize) -> bool {
+    // The loop's own body, or a callback: what follows outside it says nothing about the pass.
+    let boundary = |kind: &str| {
+        is_function_node(kind)
+            || matches!(
+                kind,
+                "function_declaration"
+                    | "generator_function_declaration"
+                    | "method_definition"
+                    | "for_statement"
+                    | "for_in_statement"
+                    | "while_statement"
+                    | "do_statement"
+            )
+    };
+    // What stands between the call and its loop decides what a `throw` or a `break` ends.
+    let (mut caught, mut switched) = (false, false);
+    let mut cur = n;
+    while let Some(p) = cur.parent() {
+        if boundary(p.kind()) {
+            // A callback is the loop's body: a `return` in it ends one pass, not the loop.
+            if !matches!(p.kind(), "for_statement" | "for_in_statement" | "while_statement" | "do_statement") {
+                return false;
+            }
+            break;
+        }
+        match p.kind() {
+            "try_statement" => {
+                caught |= p.child_by_field_name("body") == Some(cur) && p.child_by_field_name("handler").is_some();
+            }
+            "switch_case" | "switch_default" => switched = true,
+            _ => {}
+        }
+        cur = p;
+    }
+    let mut cur = n;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            k if boundary(k) => return false,
+            "return_statement" => return true,
+            "throw_statement" => return !caught,
+            "statement_block" | "switch_case" | "switch_default" => {
+                let mut next = cur.next_named_sibling();
+                while let Some(s) = next {
+                    match s.kind() {
+                        "return_statement" => return true,
+                        "throw_statement" => return !caught,
+                        "break_statement" => {
+                            return loops == 1 && !switched && s.child_by_field_name("label").is_none();
+                        }
+                        "continue_statement" => return false,
+                        _ => {}
+                    }
+                    next = s.next_named_sibling();
+                }
+            }
+            _ => {}
+        }
+        cur = p;
+    }
+    false
 }
 
 fn call_args<'t>(n: Node<'t>) -> Vec<Node<'t>> {
@@ -1789,13 +2078,17 @@ impl<'w, 'a> FnScan<'w, 'a> {
     fn new(w: &'w Walker<'a>, fnode: Node<'_>, params: &[Param], body: Node<'_>) -> Self {
         let src = w.src;
         let mut bound = Bound::default();
-        collect_locals(body, src, &mut bound);
-        let mut local_fns: HashSet<String> = HashSet::new();
-        collect_local_fns(body, src, &mut local_fns);
-        let mut locals: HashSet<String> = std::mem::take(&mut bound.declared);
         let mut pnames = Vec::new();
         param_local_names(fnode, src, &mut pnames);
-        locals.extend(pnames);
+        bound.builtin_bindings.outer = w.enclosing.clone();
+        for name in &pnames {
+            if Source::root(name).is_some() || w.module.sources.contains(name) || bound.builtin_bindings.contains(name)
+            {
+                bound.builtin_bindings.declare(name, fnode.byte_range(), None);
+            }
+        }
+        collect_locals(body, src, &mut bound, body, body, w.module);
+        bound.declared.extend(pnames);
         let simple_params: HashSet<String> = params
             .iter()
             .filter(|p| !p.variadic && !p.name.contains(['{', '[', ' ']))
@@ -1811,8 +2104,10 @@ impl<'w, 'a> FnScan<'w, 'a> {
             w,
             this_ok: true,
             params: simple_params,
-            locals,
-            local_fns,
+            locals: bound.declared,
+            builtin_bindings: bound.builtin_bindings,
+            local_fns: bound.local_fns,
+            builtins: HashMap::new(),
             scan,
             effects: Effects::default(),
             stack: Vec::new(),
@@ -1985,14 +2280,7 @@ impl<'w, 'a> FnScan<'w, 'a> {
         }
     }
 
-    fn inline_function(&mut self, f: Node<'_>) {
-        let saved_this = self.this_ok;
-        let saved_seq = self.seq_base;
-        self.fn_depth += 1;
-        self.seq_base = self.stack.len();
-        if f.kind() != "arrow_function" {
-            self.this_ok = false;
-        }
+    fn parameter_defaults(&mut self, f: Node<'_>) {
         if let Some(p) = f.child_by_field_name("parameters") {
             let mut c = p.walk();
             for ch in p.named_children(&mut c) {
@@ -2006,6 +2294,17 @@ impl<'w, 'a> FnScan<'w, 'a> {
                 }
             }
         }
+    }
+
+    fn inline_function(&mut self, f: Node<'_>) {
+        let saved_this = self.this_ok;
+        let saved_seq = self.seq_base;
+        self.fn_depth += 1;
+        self.seq_base = self.stack.len();
+        if f.kind() != "arrow_function" {
+            self.this_ok = false;
+        }
+        self.parameter_defaults(f);
         if let Some(b) = f.child_by_field_name("body") {
             self.walk(b);
         }
@@ -2037,11 +2336,42 @@ impl<'w, 'a> FnScan<'w, 'a> {
             let id = txt(nm, src).to_string();
             if let Some(v) = value {
                 self.note_instance(&id, v);
-                self.scan.note_container(&id, container_from(v, src));
-                if is_string_expr(v, src) {
-                    self.scan.string_vars.insert(id, line_of(d));
-                }
+                self.note_value(&id, v, line_of(d));
             }
+        }
+    }
+
+    /// Remembers what `name` holds after `name = value`: a container, a string, a costly built-in.
+    fn note_value(&mut self, name: &str, value: Node<'_>, line: u32) {
+        let src = self.src();
+        let v = unwrap_expr(value);
+        // One level of aliasing: `const s = seen` holds what `seen` holds.
+        let alias = (v.kind() == "identifier").then(|| txt(v, src));
+        let aliased = alias.and_then(|a| {
+            let module = || self.w.module.containers.get(a).filter(|_| !self.locals.contains(a));
+            self.scan.containers.get(a).or_else(module).copied()
+        });
+        if alias.is_some_and(|a| self.scan.mixed.contains(a)) {
+            self.scan.mixed.insert(name.to_string());
+        }
+        let kind = aliased.or_else(|| container_from(v, src));
+        self.scan.note_container(name, kind);
+        let text = txt(v, src);
+        match COSTLY_BUILTINS.iter().find(|b| **b == text) {
+            Some(b) => self.builtins.insert(name.to_string(), b),
+            None => self.builtins.remove(name),
+        };
+        // A value made from the old one (`s = s.trim()`) does not start the string anew.
+        if mentions(v, src, name) {
+            return;
+        }
+        if is_string_expr(v, src) {
+            self.scan.string_vars.insert(name.to_string(), line);
+        } else if is_derived_string(v, src)
+            || kind == Some(Container::Str)
+            || alias.is_some_and(|a| self.scan.string_vars.contains_key(a))
+        {
+            self.scan.string_vars.entry(name.to_string()).or_insert(line);
         }
     }
 
@@ -2139,6 +2469,10 @@ impl<'w, 'a> FnScan<'w, 'a> {
     }
 
     fn concat_fact(&mut self, n: Node<'_>, name: &str) {
+        // A string of the module that the function adds to was made outside every loop.
+        if !self.locals.contains(name) && self.w.module.containers.get(name) == Some(&Container::Str) {
+            self.scan.string_vars.entry(name.to_string()).or_insert(0);
+        }
         let source = one_line(txt(n, self.src()), 100);
         self.scan.concats.push(ConcatFact {
             line: line_of(n),
@@ -2158,17 +2492,9 @@ impl<'w, 'a> FnScan<'w, 'a> {
         if let (true, Some(r)) = (l.kind() == "identifier", right) {
             let name = txt(l, src).to_string();
             self.note_instance(&name, r);
-            self.scan.note_container(&name, container_from(r, src));
-            if is_string_expr(r, src) {
-                self.scan.string_vars.insert(name.clone(), line_of(n));
-            }
-            let r = unwrap_expr(r);
-            if r.kind() == "binary_expression" && !self.stack.is_empty() {
-                let lhs = r.child_by_field_name("left");
-                let op = r.child_by_field_name("operator").map_or("", |o| o.kind());
-                if op == "+" && lhs.is_some_and(|x| x.kind() == "identifier" && txt(x, src) == name) {
-                    self.concat_fact(n, &name);
-                }
+            self.note_value(&name, r, line_of(n));
+            if !self.stack.is_empty() && grows(r, src, &name) {
+                self.concat_fact(n, &name);
             }
         }
         self.walk_target(l, false);
@@ -2318,18 +2644,54 @@ impl<'w, 'a> FnScan<'w, 'a> {
             root,
             recv_literal: input.recv_literal,
             io: input.io,
-            leaves: self.fn_depth == 0 && leaves_function(n),
             is_new: input.is_new,
             source: one_line(txt(n, src), 100),
+            once: !self.stack.is_empty() && leaves_for_good(n, self.stack.len()),
         });
     }
 
-    fn note_effects(&mut self, display: String, v: crate::tables::Verdict) {
+    fn shadows_builtin(&self, root: &str, position: usize) -> bool {
+        Source::root(root).is_some()
+            && !self.w.aliases.has(root)
+            && volatile::lookup(self.w.module, &self.builtin_bindings, root, position).is_none()
+    }
+
+    fn volatile_call(&self, func: Node<'_>, is_new: bool, no_args: bool) -> bool {
+        volatile::resolve(func, self.src(), self.w.module, &self.builtin_bindings)
+            .is_some_and(|source| source.reads(is_new, no_args))
+    }
+
+    fn classify_call(&self, func: Node<'_>, written: &str, is_new: bool, no_args: bool) -> crate::tables::Verdict {
+        let mut v = classify_js(written, self.w.aliases, is_new, no_args);
+        if !v.nondeterministic
+            && (!self.builtin_bindings.is_empty()
+                || !self.w.module.sources.is_empty()
+                || written.ends_with(".bind()")
+                || written.contains('[')
+                || written.ends_with(".call")
+                || written.ends_with(".apply"))
+        {
+            v.nondeterministic = self.volatile_call(func, is_new, no_args);
+        }
+        v
+    }
+
+    fn note_effects(&mut self, node: Node<'_>, display: String, v: crate::tables::Verdict) {
         if v.io.is_some() {
             push_unique(&mut self.effects.io, display.clone());
         }
         if v.nondeterministic {
-            push_unique(&mut self.effects.nondeterministic, display);
+            let root = callee_root(display.strip_prefix("new ").unwrap_or(&display));
+            if !self.shadows_builtin(root, node.start_byte()) {
+                push_unique(&mut self.effects.nondeterministic, display);
+            }
+        }
+    }
+
+    fn canonical(&self, written: &str) -> String {
+        match self.builtins.get(written) {
+            Some(b) => (*b).to_string(),
+            None => self.w.aliases.canonical(written),
         }
     }
 
@@ -2340,11 +2702,11 @@ impl<'w, 'a> FnScan<'w, 'a> {
             return;
         };
         let written = callee_text(func, src);
-        let canon = self.w.aliases.canonical(&written).replace(".promises.", ".");
+        let canon = self.canonical(&written).replace(".promises.", ".");
         let arg_nodes = call_args(n);
         let args: Vec<Arg> = arg_nodes.iter().map(|a| arg_info(*a, src)).collect();
-        let verdict = classify_js(&written, self.w.aliases, false, args.is_empty());
-        self.note_effects(written.clone(), verdict);
+        let verdict = self.classify_call(func, &written, false, args.is_empty());
+        self.note_effects(n, written.clone(), verdict);
         let fu = unwrap_expr(func);
         let mut prop = "";
         if fu.kind() == "member_expression" {
@@ -2389,17 +2751,23 @@ impl<'w, 'a> FnScan<'w, 'a> {
     /// never take a member expression.
     fn is_callback(&self, a: Node<'_>, ambiguous: bool) -> bool {
         let src = self.src();
+        if self.volatile_call(a, false, false) {
+            return true;
+        }
         match a.kind() {
             k if is_function_node(k) => true,
             "identifier" => {
                 let name = txt(a, src);
                 self.local_fns.contains(name)
+                    || self.builtins.contains_key(name)
                     || (!self.params.contains(name)
                         && !self.locals.contains(name)
                         && (self.w.module.defs.contains(name) || FUNCTION_GLOBALS.contains(&name)))
             }
             "member_expression" if !ambiguous => {
-                chain_root(a).is_some_and(|r| r.kind() == "identifier" && self.w.module.defs.contains(txt(r, src)))
+                COSTLY_BUILTINS.contains(&txt(a, src))
+                    || chain_root(a)
+                        .is_some_and(|r| r.kind() == "identifier" && self.w.module.defs.contains(txt(r, src)))
             }
             _ => false,
         }
@@ -2417,10 +2785,11 @@ impl<'w, 'a> FnScan<'w, 'a> {
             callee.child_by_field_name("object").map(unwrap_expr).map(|r| iter_info(r, src)).unwrap_or_default()
         };
         let cb_index = if lib {
-            arg_nodes.iter().skip(1).position(|a| is_function_node(unwrap_expr(*a).kind())).map(|i| i + 1)
+            arg_nodes.iter().skip(1).position(|a| self.is_callback(unwrap_expr(*a), ambiguous)).map(|i| i + 1)
         } else {
             Some(0)
         };
+        let total = matches!(prop, "reduce" | "reduceRight").then(|| self.string_total(&arg_nodes, cb_index)).flatten();
         for (i, a) in arg_nodes.into_iter().enumerate() {
             let a = unwrap_expr(a);
             if Some(i) != cb_index || !self.is_callback(a, ambiguous) {
@@ -2433,20 +2802,67 @@ impl<'w, 'a> FnScan<'w, 'a> {
             }
             let it = IterInfo { over: info.over.clone(), roots: info.roots.clone(), is_range: false, small: false };
             self.begin_loop(LoopKind::Callback, call, it, bound, false);
-            if matches!(a.kind(), "identifier" | "member_expression") {
+            if matches!(a.kind(), "identifier" | "member_expression") || self.volatile_call(a, false, false) {
                 // `items.map(parse)`: `parse` runs once per item.
                 let cb = callee_text(a, src);
-                let canon = self.w.aliases.canonical(&cb);
-                let v = classify_js(&cb, self.w.aliases, false, false);
-                self.note_effects(cb.clone(), v);
+                let canon = self.canonical(&cb);
+                let v = self.classify_call(a, &cb, false, false);
+                self.note_effects(a, cb.clone(), v);
                 self.fact(
                     a,
                     FactInput { callee: cb, canon, args: Vec::new(), is_new: false, io: v.io, recv_literal: false },
                 );
             }
+            let before = self.scan.concats.len();
             self.walk(a);
+            if let Some(total) = &total {
+                self.reducer_concats(a, total, before);
+            }
             self.stack.pop();
         }
+    }
+
+    /// The name a reducer gives the string it builds, when `reduce` starts it from a string.
+    fn string_total(&self, arg_nodes: &[Node<'_>], cb_index: Option<usize>) -> Option<String> {
+        let src = self.src();
+        let index = cb_index?;
+        let start = unwrap_expr(*arg_nodes.get(index + 1)?);
+        let is_string = is_string_expr(start, src)
+            || is_derived_string(start, src)
+            || (start.kind() == "identifier" && {
+                let name = txt(start, src);
+                self.scan.string_vars.contains_key(name)
+                    || (!self.locals.contains(name) && self.w.module.containers.get(name) == Some(&Container::Str))
+            });
+        let callback = unwrap_expr(*arg_nodes.get(index)?);
+        if !is_string || !is_function_node(callback.kind()) {
+            return None;
+        }
+        let first = parse_params(callback, src).into_iter().next()?;
+        Some(first.name)
+    }
+
+    /// Inside a reducer that builds a string, `total += x` and `return total + x` both add to it.
+    /// The total is a name of its own: another `total` outside the callback says nothing about it.
+    fn reducer_concats(&mut self, callback: Node<'_>, total: &str, before: usize) {
+        let src = self.src();
+        let own = format!("{total} #{}", self.scan.loops.len());
+        for c in self.scan.concats.iter_mut().skip(before) {
+            if c.name == total {
+                c.name.clone_from(&own);
+            }
+        }
+        let mut values = Vec::new();
+        match callback.child_by_field_name("body") {
+            Some(body) if body.kind() == "statement_block" => returned_values(body, &mut values),
+            body => values.extend(body),
+        }
+        for value in values {
+            if grows(value, src, total) {
+                self.concat_fact(value, &own);
+            }
+        }
+        self.scan.string_vars.insert(own, 0);
     }
 
     fn new_expr(&mut self, n: Node<'_>) {
@@ -2456,11 +2872,11 @@ impl<'w, 'a> FnScan<'w, 'a> {
             return;
         };
         let written = callee_text(ctor, src);
-        let canon = self.w.aliases.canonical(&written);
+        let canon = self.canonical(&written);
         let arg_nodes = call_args(n);
         let args: Vec<Arg> = arg_nodes.iter().map(|a| arg_info(*a, src)).collect();
-        let verdict = classify_js(&written, self.w.aliases, true, args.is_empty());
-        self.note_effects(format!("new {written}"), verdict);
+        let verdict = self.classify_call(ctor, &written, true, args.is_empty());
+        self.note_effects(n, format!("new {written}"), verdict);
         self.fact(n, FactInput { callee: written, canon, args, is_new: true, io: verdict.io, recv_literal: false });
         if ctor.kind() == "member_expression" {
             self.member(ctor, true);
@@ -2469,6 +2885,37 @@ impl<'w, 'a> FnScan<'w, 'a> {
         }
         for a in arg_nodes {
             self.walk(a);
+        }
+    }
+}
+
+#[cfg(test)]
+mod local_function_tests {
+    use super::*;
+
+    #[test]
+    fn collecting_bindings_preserves_nested_and_wrapped_function_names() {
+        let src = "
+            const outer = () => { function nested() {} return nested; };
+            const wrapped = memo(forwardRef(() => 0));
+            const C = class { m() { const inner = x => x; } };
+            xs.map(x => { const callback = () => x; return callback(); });
+            class D { m() { function helper() {} } }
+            const clock = Date.now;
+        ";
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()).unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let root = tree.root_node();
+        assert!(!root.has_error());
+        let mut expected = HashSet::new();
+        collect_local_fns(root, src, &mut expected);
+        let mut bound = Bound::default();
+        collect_locals(root, src, &mut bound, root, root, &ModuleInfo::default());
+        assert_eq!(bound.local_fns, expected);
+        assert_eq!(expected.len(), 6);
+        for name in ["outer", "nested", "wrapped", "inner", "callback", "helper"] {
+            assert!(expected.contains(name));
         }
     }
 }

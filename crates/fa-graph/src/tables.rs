@@ -405,18 +405,17 @@ pub(crate) fn classify_js(written: &str, aliases: &Aliases, is_new: bool, no_arg
     let mut v = Verdict::default();
 
     // The global object spellings all name the same Web Crypto entry points.
+    // Borrow the member name: this classifier runs for every JS call.
     let crypto = ["globalThis.", "self.", "window."].iter().find_map(|p| c.strip_prefix(p)).unwrap_or(c);
-    let crypto = crypto.strip_prefix("crypto.webcrypto.").map_or(crypto.to_owned(), |m| format!("crypto.{m}"));
+    let crypto = crypto.strip_prefix("crypto.webcrypto.").or_else(|| crypto.strip_prefix("crypto."));
 
     // Nondeterministic.
-    if c == "Date.now"
-        || (c == "Date" && no_args)
-        || c == "Math.random"
-        || crypto.starts_with("crypto.random")
-        || crypto == "crypto.getRandomValues"
+    let builtin = c.strip_prefix("globalThis.").unwrap_or(c);
+    if matches!(builtin, "Date.now" | "Math.random" | "process.uptime" | "process.cpuUsage" | "process.memoryUsage")
+        || (builtin == "Date" && (!is_new || no_args))
+        || builtin.starts_with("process.hrtime")
+        || crypto.is_some_and(|m| m.starts_with("random") || m == "getRandomValues")
         || c.ends_with("performance.now")
-        || c.starts_with("process.hrtime")
-        || matches!(c, "process.uptime" | "process.cpuUsage" | "process.memoryUsage")
         || (c.starts_with("uuid.") && matches!(last_segment(c), "v1" | "v4" | "v6" | "v7"))
         || c.starts_with("nanoid.")
     {
@@ -597,9 +596,16 @@ mod tests {
         assert_eq!(classify_js("fs.readFileSync", &a, false, false).io, Some(IoKind::Read));
         assert_eq!(classify_js("fs.writeFileSync", &a, false, false).io, Some(IoKind::Heavy));
         assert_eq!(classify_js("console.log", &a, false, false).io, Some(IoKind::Quiet));
-        assert!(classify_js("Date.now", &a, false, false).nondeterministic);
-        assert!(classify_js("Date", &a, true, true).nondeterministic);
-        assert!(!classify_js("Date", &a, true, false).nondeterministic);
+        for date in ["Date", "globalThis.Date"] {
+            assert!(classify_js(date, &a, false, false).nondeterministic);
+            assert!(classify_js(date, &a, true, true).nondeterministic);
+            assert!(!classify_js(date, &a, true, false).nondeterministic);
+        }
+        for call in ["Date.now", "Math.random", "process.uptime", "process.hrtime.bigint", "performance.now"] {
+            assert!(classify_js(call, &a, false, true).nondeterministic, "{call}");
+            assert!(classify_js(&format!("globalThis.{call}"), &a, false, true).nondeterministic, "{call}");
+        }
+        assert!(!classify_js("Math.sqrt", &a, false, false).nondeterministic);
         for call in [
             "crypto.randomUUID",
             "window.crypto.randomUUID",

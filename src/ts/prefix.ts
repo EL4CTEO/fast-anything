@@ -125,11 +125,14 @@ export type LiteralSplit = {
 // Parsed names also catch escaped identifiers and comments inside property reads.
 const unsafeFiles = new WeakMap<Unit, boolean>();
 const sensitive = new Set(['prototype', '__proto__', 'getPrototypeOf', 'eval']);
-function touchesBuiltins(unit: Unit, fn: NamedFunction) {
+export function touchesSplitBuiltins(unit: Unit, fn: NamedFunction, regex = false) {
+  // A read such as const Alias = RegExp can expose legacy capture state.
+  if (regex && fn.path.scope.getProgramParent().hasGlobal('RegExp')) return true;
   const cached = unsafeFiles.get(unit);
   if (cached !== undefined) return cached;
   const program = fn.path.scope.getProgramParent().path.node;
   const unsafe = t.traverseFast(program, (node) => {
+    if (t.isWithStatement(node)) return t.traverseFast.stop;
     if (t.isIdentifier(node) && sensitive.has(node.name)) return t.traverseFast.stop;
     if (t.isStringLiteral(node) && sensitive.has(node.value)) return t.traverseFast.stop;
     if (!t.isMemberExpression(node) && !t.isOptionalMemberExpression(node)) return;
@@ -146,7 +149,7 @@ function touchesBuiltins(unit: Unit, fn: NamedFunction) {
 // Collect the common evidence once for all consumers of a literal split.
 export function literalSplits(unit: Unit, fn: NamedFunction) {
   const out: LiteralSplit[] = [];
-  if (!unit.text.includes('.split') || touchesBuiltins(unit, fn)) return out;
+  if (!unit.text.includes('.split') || touchesSplitBuiltins(unit, fn)) return out;
   fn.path.traverse({
     CallExpression(p) {
       const call = p.node;

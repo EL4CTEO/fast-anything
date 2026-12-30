@@ -289,8 +289,25 @@ tclRun('retains exact strings and rejects malformed data', (t) => {
       .map((l) => JSON.parse(l)),
     samples.map((s) => ({ value: s, after: [s] })),
   );
-  for (const bad of ['[1,2]\n', '[9007199254740992]\n', '[[exit 0]]\n', '["\\uD800"]\n'])
+  const escaped = probe(t, tclRuntime, source, '["\\uD83D\\uDCE6\\u0000"]\n');
+  assert.deepEqual(JSON.parse(escaped.data), { value: '📦\0', after: ['📦\0'] });
+  for (const bad of ['[1,2]\n', '[9007199254740992]\n', '[[exit 0]]\n', '["\\uD800"]\n', '["\\uDC00"]\n'])
     probe(t, tclRuntime, source, bad, true);
+});
+tclRun('limits captured arguments and replay lines by UTF-8 bytes', (t) => {
+  const source = 'proc work x {return ok}\nwork [string repeat "\\u20ac" 699051]\nputs [work small]';
+  const capture = probe(t, tclRuntime, source);
+  assert.equal(capture.stdout, 'ok');
+  assert.deepEqual(JSON.parse(capture.data), { args: ['small'], after: ['small'], value: 'ok' });
+
+  // Count the JSON delimiters, and exclude the newline that ends each line.
+  const value = '€'.repeat(699049) + 'a';
+  const line = JSON.stringify([value]);
+  assert.equal(Buffer.byteLength(line), 2097152);
+  const row = JSON.parse(probe(t, tclRuntime, source, line + '\n').data);
+  assert.equal(row.value, 'ok');
+  assert.equal(row.after[0], value);
+  probe(t, tclRuntime, source, JSON.stringify([value + 'b']) + '\n', true);
 });
 tclRun('skips wide input, stringifies wide returns, limits capture and permits recursion', (t) => {
   const source =

@@ -1,7 +1,8 @@
 import { commands, version } from './meta.js';
 import { limitFlags } from './limits.js';
 import type { Command } from './model.js';
-import { bold, coral, ivory, muted, width, wrap, columns } from './terminal.js';
+import { printArg } from './commands.js';
+import { bold, coral, ivory, muted, width, wrap, columns, logo, plain } from './terminal.js';
 
 type HelpTopic = Command | 'mcp' | 'demo' | 'pr';
 type Guide = {
@@ -27,8 +28,8 @@ const comparison = [
 ];
 const choice = ['auto', 'native', 'port', 'focus', 'also', 'bundle', 'target', 'strategy'];
 const review = ['session', 'attempt'];
-const objective = ['goal', 'max-slowdown', ...limitFlags];
-const timing = ['runs', 'gain', ...objective];
+const objective = ['goal', 'gain', 'max-slowdown', ...limitFlags];
+const timing = ['runs', ...objective];
 const pricing = [
   'artifact',
   'downloads',
@@ -42,12 +43,12 @@ const topics: Record<HelpTopic, Guide> = {
   pr: {
     title:
       'Review a trusted pull request using the base branch policy in .github/fast-anything.json. No changes are applied.',
-    usage: 'pr --base REF --head REF [--dry-run] [--patch FILE] [--markdown]',
-    options: ['base', 'head', 'dry-run', 'patch', 'markdown'],
+    usage: 'pr (--base REF --head REF | --github) [--dry-run] [--patch FILE] [--markdown]',
+    options: ['base', 'head', 'github', 'dry-run', 'patch', 'markdown'],
     examples: [
       'pr --base main --head HEAD --dry-run',
       'pr --base main --head HEAD --patch review.patch',
-      'pr --base main --head HEAD --markdown',
+      'pr --github --markdown',
     ],
     impact: 'run',
   },
@@ -84,16 +85,32 @@ const topics: Record<HelpTopic, Guide> = {
     examples: [
       'scan --quick -- node bench.mjs',
       'scan --script bench',
-      'scan --whole -- go run ./cmd/report',
+      'scan -- go run ./cmd/report',
+      'scan -- cargo run --release --bin report -- --bench',
       'scan --inputs cases.json --focus src/main.ml -- ./catalog',
+    ],
+  },
+  scale: {
+    title: 'Run a command at several input sizes and see which function takes over as the data grows',
+    usage: 'scale --sizes N,N,N[,N...] -- COMMAND ... "{n}" ...',
+    options: ['sizes', 'no-infer'],
+    impact: 'run',
+    examples: [
+      'scale --sizes 4000,8000,16000,32000 -- node bench.mjs "{n}"',
+      'scale --sizes 5000,10000,20000,40000 --compact -- python report.py --rows "{n}"',
     ],
   },
   context: {
     title: 'Explain a saved hotspot, its callers, dependencies and checks',
-    usage: 'context [--session ID] [--focus FILE::FUNCTION | --attempt ID]',
-    options: [...review, 'focus'],
+    usage:
+      'context [--session ID] [--focus FILE::FUNCTION | --attempt ID [--lines START:END [--focus FILE]]]',
+    options: [...review, 'focus', 'lines'],
     impact: 'read',
-    examples: ['context', 'context --focus src/index.ts::rank --compact'],
+    examples: [
+      'context',
+      'context --focus src/index.ts::rank --compact',
+      'context --session s1 --attempt a1 --lines 10:25 --focus src/index.ts --compact',
+    ],
   },
   plan: {
     title: 'Compare strategies for a measured function',
@@ -110,7 +127,7 @@ const topics: Record<HelpTopic, Guide> = {
     title: 'Try optimizations and check the result in a project copy',
     usage: 'go [--session ID | --script NAME | -- COMMAND ...]',
     impact: 'run',
-    options: ['session', ...choice, ...source, ...timing, 'limit', 'agent', 'rounds'],
+    options: ['session', ...choice, ...source, ...timing, 'limit', 'agent', 'rounds', 'budget'],
     examples: [
       'go --native --script bench',
       'go --native -- python app.py',
@@ -130,7 +147,8 @@ const topics: Record<HelpTopic, Guide> = {
     ],
   },
   optimize: {
-    title: 'Compare individual and combined changes on one baseline within a time budget',
+    title:
+      'Try built-in changes within a time budget. A needs-edit draft requires editing and verification.',
     usage:
       'optimize [--autonomous] [--goal speed|balanced|memory|cpu|gpu|vram] [--objectives speed,memory] [--budget 5m] [-- COMMAND ...] | optimize --goal size|cost --artifact PATH',
     options: [
@@ -144,6 +162,7 @@ const topics: Record<HelpTopic, Guide> = {
       'quick',
       'deep',
       'autonomous',
+      'confirm',
       'objectives',
       'no-memory',
       'checks',
@@ -157,7 +176,7 @@ const topics: Record<HelpTopic, Guide> = {
     examples: [
       'optimize --autonomous --objectives speed,memory --script bench',
       'optimize --checks fast-checks.json --plan-hash HASH --workload invoices',
-      'optimize --deep --budget 5m --script bench',
+      'optimize --deep --confirm --budget 5m --script bench',
       'optimize --max-memory 512MiB --max-cpu 2s --script bench',
       'optimize --goal memory --max-slowdown 3 -- node report.mjs',
       'optimize --goal cpu --workload invoices',
@@ -177,6 +196,19 @@ const topics: Record<HelpTopic, Guide> = {
       'resources',
       'resources --max-time 1.5s --max-memory 512MiB -- python report.py',
       'resources --scenario fast-service.json',
+    ],
+    impact: 'run',
+  },
+  noise: {
+    title: 'Find out how steady a command is and which gains can be proven on this machine',
+    usage:
+      'noise [--rounds 21] [--budget 90] [--session ID | --script NAME | --workload NAME | -- COMMAND ...]',
+    options: ['rounds', 'budget', 'session', 'script', 'workspace', 'no-infer', 'workload'],
+    examples: [
+      'noise',
+      'noise --rounds 12 -- python report.py',
+      'noise --budget 60 --script bench',
+      'noise --session ID',
     ],
     impact: 'run',
   },
@@ -234,10 +266,15 @@ const topics: Record<HelpTopic, Guide> = {
   },
   verify: {
     title: 'Test the edited copy and measure it against the original',
-    usage: 'verify [--session ID] [--attempt ID]',
-    options: [...review, ...timing, 'build'],
+    usage: 'verify --session ID [--attempt ID | --whole --edits JSON] [--budget SECONDS] [--confirm]',
+    options: [...review, ...timing, 'build', 'edits', 'whole', 'budget', 'confirm'],
     impact: 'run',
-    examples: ['verify --attempt a1 --runs 9', 'verify --attempt a1 --goal memory --max-slowdown 3'],
+    examples: [
+      'verify --attempt a1 --runs 9',
+      'verify --attempt a1 --goal memory --max-slowdown 3',
+      'verify --session s1 --attempt a1 --edits ' +
+        printArg('[{"file":"main.py","oldText":"len(list(range(n)))","newText":"len(range(n))"}]'),
+    ],
   },
   status: {
     title: 'See the latest measurement, result and next step',
@@ -246,6 +283,18 @@ const topics: Record<HelpTopic, Guide> = {
     impact: 'read',
   },
   history: { title: 'List previous sessions for this project', usage: 'history', impact: 'read' },
+  compare: {
+    title: 'Compare two saved scans of one command and see which functions moved',
+    usage: 'compare [BEFORE[,MORE]] [AFTER[,MORE]] [--force]',
+    options: ['force'],
+    impact: 'read',
+    examples: [
+      'compare',
+      'compare BEFORE_ID',
+      'compare BEFORE_ID AFTER_ID --details',
+      'compare ID1,ID2,ID3 ID4,ID5,ID6',
+    ],
+  },
   diff: {
     title: 'Review a saved patch or inspect a trial in progress',
     usage: 'diff [--session ID] [--attempt ID]',
@@ -254,9 +303,10 @@ const topics: Record<HelpTopic, Guide> = {
   },
   report: {
     title: 'Generate an offline HTML and Markdown comparison',
-    usage: 'report [--session ID]',
-    options: ['session'],
+    usage: 'report [--session ID] [--profile folded|speedscope]',
+    options: ['session', 'profile'],
     impact: 'stage',
+    examples: ['report', 'report --profile speedscope', 'report --session ID --profile folded'],
   },
   apply: {
     title: 'Apply a verified winner after reviewing its diff',
@@ -292,13 +342,15 @@ const topics: Record<HelpTopic, Guide> = {
   },
 };
 const descriptions: Record<string, string> = {
+  confirm: 'Require a fresh second check of the selected patch for this and future winners in the session.',
   autonomous:
     'Try up to six local changes by default. Split rejected groups and prepare an editable draft if time allows. Never applies changes.',
   'objectives LIST': 'Compare 2–5 metrics. The first must improve. Choose speed, memory, cpu, gpu or vram.',
   'no-memory': 'Ignore past local results and exclude this search from future rankings.',
   'legacy-tools':
-    'Advertise all 24 original tool names. By default, clients see 14 tools with related actions grouped.',
-  markdown: 'Print a Markdown summary without project logs or source code',
+    'Advertise all 24 original tool names. By default, clients see 15 tools with related actions grouped.',
+  github: 'Use an owner-triggered pull request event in the same private repository',
+  markdown: 'Print a GitHub job summary without project logs or source code',
   'patch FILE': 'Save a verified patch to a new file, relative to the calling directory',
   'checks FILE': 'Project-relative plan file. For optimize, also pass --plan-hash from check --dry-run.',
   'only ID': 'Select one named check. The complete plan is validated first.',
@@ -346,18 +398,21 @@ const descriptions: Record<string, string> = {
   'workload NAME': 'Choose a command saved in fast.toml',
   'test JSON': 'Override project tests with a JSON array of arguments',
   quick: 'Map sampled files and skip argument counts for a faster JS, TS or Python scan',
+  'sizes LIST':
+    '3–8 input sizes, e.g. 2000,4000,8000. Each replaces {n} in the command. Write it in quotes ("{n}"): PowerShell turns a bare {n} into a script block. The largest size must be at least 4 times the smallest.',
   calls: 'Require function replay. Use an automatic probe or launch a trusted fast-replay.json driver.',
   'inputs FILE':
     'Run one command per stdin case. Supply a JSON array of 1–16 strings, --focus and a command after --.',
   'language NAME': 'Show support for one language name, filename or extension.',
-  whole: 'Compare the entire command without replaying individual calls',
+  whole: 'Skip function timing and replay. Omit for profiling. Use --focus FILE to select a source file.',
   'profile-command JSON': 'Supply an external profiler as a JSON argument array',
   auto: 'Consider same-language changes and suitable ports',
   native: 'Keep the current project language',
   port: 'Rank other languages for the measured function',
   'target NAME': 'Limit porting to one language',
   'focus FILE::FN': 'Choose a function or a file for a whole-command trial',
-  'also FILE::FN': 'Include another measured function, up to 7 times',
+  'also FILE::FN':
+    'Include another measured function, or use --also FILE with --whole. Repeat up to 7 times',
   bundle: 'Test up to 3 local edits together on measured functions',
   'strategy NAME': 'Choose one strategy ID from plan',
   'agent PROGRAM': 'Ask a local editor to rank or edit a trial',
@@ -369,6 +424,13 @@ const descriptions: Record<string, string> = {
   'build JSON': 'Build a port or both Git revisions with a JSON array of arguments',
   'session ID': 'Resume a saved measurement',
   'attempt ID': 'Choose a particular trial',
+  'lines START:END':
+    'Read up to 100 lines from the trial, starting at 1 and including both ends. Requires --session and --attempt. Use --focus FILE for a bundle.',
+  'edits JSON':
+    'Replace unique text in a private copy. Pass a JSON array of {file, oldText, newText} with --session and either --attempt or --whole.',
+  force: 'Compare two sessions even when they measured different commands',
+  'profile FORMAT':
+    'Also write the saved stacks next to the report. folded is collapsed stack text, speedscope is a JSON file',
   'config FORMAT': 'Print client configuration with local paths, json or toml',
   'cwd PATH': 'Use this project folder',
   details: 'Show extra measurements and diagnostics',
@@ -392,12 +454,14 @@ export function helpData(topic?: string) {
         130: 'cancelled',
       },
     };
-  if (!Object.hasOwn(topics, name))
-    throw new Error('Unknown command ' + topic + '. Run fast-anything --help.');
+  if (!Object.hasOwn(topics, name)) throw new Error('Unknown command ' + topic + '.');
   const spec = topics[name];
   const options = Object.fromEntries(
     Object.entries(descriptions).filter(([id]) =>
-      [...(spec.options ?? []), ...shared].includes(id.split(' ')[0]!),
+      // demo runs in its own copy of a bundled example and refuses a project folder
+      [...(spec.options ?? []), ...shared.filter((id) => name !== 'demo' || id !== 'cwd')].includes(
+        id.split(' ')[0]!,
+      ),
     ),
   );
   if (name === 'pr') {
@@ -413,6 +477,17 @@ export function helpData(topic?: string) {
   if (name === 'guard' || name === 'investigate')
     options['goal NAME'] = 'Always check elapsed time. Optionally add memory, cpu, gpu or vram.';
   if (name === 'resources') options['runs N'] = 'Repeat the workload 3–100 times and report median use.';
+  if (name === 'verify' || name === 'go')
+    options['budget DURATION'] =
+      'Stop after this duration, e.g. 90s. On verify, adapts the run count unless explicitly supplied.';
+  if (name === 'verify')
+    options.whole = 'Start a new file-scoped trial with --session and --edits. Compare the entire command.';
+  if (name === 'noise') {
+    options['session ID'] = 'Time the command a saved session measured. History lists the IDs';
+    options['rounds N'] = 'Rounds of three runs, 8–40. Default 21, so 63 runs';
+    options['budget DURATION'] =
+      'Most time to spend running the command, e.g. 90 or 2m. Default 90 s. Lowers the rounds, never below 8';
+  }
   if (name === 'optimize') {
     options['checks FILE'] =
       'After check --dry-run, require every reviewed check to pass on a clean copy. Requires --plan-hash.';
@@ -443,14 +518,16 @@ export function helpText(topic?: string) {
   };
   if (!('usage' in info)) {
     title('Start here');
-    pair('fast-anything', 'Open the guided menu', 29, coral);
-    pair('fast-anything demo', 'Try a built-in example', 29);
-    pair('fast-anything inspect', 'Find commands in this project', 29);
+    pair('fast', 'Open the guided menu', 29, coral);
+    pair('fast demo', 'Try a built-in example', 29);
+    pair('fast inspect', 'Find commands in this project', 29);
     title('Common tasks');
     for (const [name, description] of [
+      ['scan', 'Measure a command and find where the time goes'],
       ['check', 'Run the project’s saved limits and regression checks'],
       ['resources', 'Measure CPU, memory, I/O and GPU where available'],
       ['leaks', 'Check whether memory keeps growing'],
+      ['scale', 'See which function takes over as the input grows'],
       ['size', 'Compare builds and estimate download or storage cost'],
       ['optimize', 'Try changes in a copy and verify the result'],
       ['guard', 'Compare a change with a Git revision'],
@@ -459,28 +536,28 @@ export function helpText(topic?: string) {
     ] as const)
       pair(name, description, 16, coral);
     title('Examples');
-    paragraph('fast-anything optimize --goal memory --script bench', 4);
-    paragraph('fast-anything size --artifact dist --compare previous', 4);
-    paragraph('fast-anything scan -- python app.py', 4);
+    paragraph('fast optimize --goal memory --script bench', 4);
+    paragraph('fast size --artifact dist --compare previous', 4);
+    paragraph('fast scan ' + printArg('--') + ' python app.py', 4);
     title('All commands');
     for (const [name, group] of [
-      ['Measure', 'inspect  init  scan  context  plan'],
+      ['Measure', 'inspect  init  scan  scale  context  plan'],
       ['Optimize', 'optimize  go  prepare  verify'],
-      ['Monitor', 'check  size  resources  leaks  service  guard  investigate'],
-      ['Review', 'pr  studio  status  history  report  diff  apply  undo'],
+      ['Monitor', 'check  size  resources  noise  leaks  service  guard  investigate'],
+      ['Review', 'pr  studio  status  history  compare  report  diff  apply  undo'],
       ['Setup', 'doctor  languages  demo  mcp'],
     ] as const)
       pair(name, group, 16);
     lines.push('');
-    pair('Help', 'fast-anything <command> --help', 16);
-    pair('Agents', '--json, --compact or fast-anything mcp', 16);
+    pair('Help', 'fast <command> --help', 16);
+    pair('Agents', '--json, --compact or fast mcp', 16);
   } else {
     paragraph(info.title);
     title('Usage');
-    paragraph('fast-anything ' + info.usage, 4, coral);
+    paragraph('fast ' + info.usage, 4, coral);
     if (info.examples?.length) {
       title('Examples');
-      for (const s of info.examples) paragraph('fast-anything ' + s, 4);
+      for (const s of info.examples) paragraph('fast ' + s, 4);
     }
     title('Options');
     const entries = Object.entries(info.flags);
@@ -493,3 +570,7 @@ export function helpText(topic?: string) {
   }
   return lines.join('\n') + '\n';
 }
+// The help page as the terminal shows it. It lives here, away from the result views, so that --help
+// and --version do not load them.
+export const help = (topic?: string) =>
+  logo(topic ? 'Help  /  ' + plain(topic) : undefined, !topic) + helpText(topic);

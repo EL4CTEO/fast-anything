@@ -10,7 +10,7 @@ In a copy of `examples/v4-solidity`, install its dependencies once, then run the
 npm install --ignore-scripts --no-audit --no-fund
 node check.mjs --test
 node check.mjs
-fast-anything scan --calls --focus Tiles.sol::tileId
+fast scan --calls --focus Tiles.sol::tileId
 ```
 
 The workload prints `4295163906`. The driver in `fast-replay.json` records four calls. During verification it validates each argument pair, encodes the two unsigned integers using the compiler’s function selector and runs the bytecode in static mode. It checks for execution errors and verifies the result fits in 32 bits before returning the value and unchanged arguments.
@@ -23,10 +23,11 @@ This example covers one fixed numeric signature. Timing includes Node startup, c
 
 ## Reproduce the integration test
 
-From a built Fast Anything checkout, the test can use the example’s installed dependencies or a separate development directory under `target`.
+From a built Fast Anything checkout, install the example from its own manifest. It selects a patched `tmp` dependency for the Solidity compiler. Keep this override when preparing a separate development directory.
 
 ```sh
-npm install --prefix target/toolchains/solidity --ignore-scripts --no-audit --no-fund --save-dev --save-exact solc@0.8.30 @ethereumjs/evm@10.1.3
+npm ci --prefix examples/v4-solidity --ignore-scripts --no-fund
+npm audit --prefix examples/v4-solidity
 node --test tests/v4-solidity.test.mjs
 ```
 

@@ -75,7 +75,7 @@ impl<'a> Build<'a> {
                 || a.starts_with("--package-path=")
                 || a == "--repl"
                 || a == "--skip-build"),
-            "use fast-anything --dir to select the package and allow it to build"
+            "use fast --dir to select the package and allow it to build"
         );
         Ok(Self::Package { options, product, args: app })
     }
@@ -598,7 +598,7 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
         "the Swift app produced no profile; check the selected product and exercise its functions"
     );
     let notes = vec!["Swift timings include instrumentation overhead. Use --calibrate for a baseline.".into()];
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran) })
+    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran), called: None })
 }
 
 fn matching(text: &str, hs: &Hotspot) -> Result<Function> {

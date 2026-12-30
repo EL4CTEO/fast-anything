@@ -27,7 +27,13 @@ type Declaration = {
   classes: Classes;
 };
 
-const shapes: Record<string, Shape> = { Int: 'int', Long: 'int', Boolean: 'bool', String: 'string', Double: 'float' };
+const shapes: Record<string, Shape> = {
+  Int: 'int',
+  Long: 'int',
+  Boolean: 'bool',
+  String: 'string',
+  Double: 'float',
+};
 for (const type of ['Array[Int]', 'Array[Long]', 'List[Int]', 'List[Long]']) shapes[type] = 'ints';
 const builtins = new Set(['Int', 'Long', 'Boolean', 'String', 'Double', 'Array', 'List', 'Unit']);
 const shapeOf = (type: string, classes: Classes): Shape | undefined => {
@@ -213,7 +219,13 @@ function statementStart(t: Token[], def: number): number {
   }
 }
 
-function parameters(t: Token[], from: number, to: number, classes: Classes, fields = false): Parameter[] | undefined {
+function parameters(
+  t: Token[],
+  from: number,
+  to: number,
+  classes: Classes,
+  fields = false,
+): Parameter[] | undefined {
   const params: Parameter[] = [];
   for (let k = from; k < to; k++) {
     let end = k;
@@ -227,7 +239,12 @@ function parameters(t: Token[], from: number, to: number, classes: Classes, fiel
     const equals = words.indexOf('='); // defaults are already evaluated at entry
     const type = words.slice(2, equals < 0 ? undefined : equals).join('');
     // A field must rebuild exactly, so arrays, which can be shared and changed, stay out.
-    if (colon !== ':' || !identifier.test(name) || !shapeOf(type, classes) || (fields && type.startsWith('Array')))
+    if (
+      colon !== ':' ||
+      !identifier.test(name) ||
+      !shapeOf(type, classes) ||
+      (fields && type.startsWith('Array'))
+    )
       return;
     if (params.some((p) => p.name === name)) return;
     params.push({ name, type });
@@ -239,7 +256,7 @@ function parameters(t: Token[], from: number, to: number, classes: Classes, fiel
 /** `case class Name(a: Int, b: List[Other])`: data its constructor rebuilds. */
 function caseClasses(t: Token[]): Classes {
   const classes: Classes = new Map();
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (let i = 0; i + 3 < t.length; i++) {
       const name = t[i + 2]!.word;
@@ -330,7 +347,10 @@ function read(type: string, classes: Classes, depth = 0): string {
   const fields = classes.get(type)!;
   const names = fields.map((_, i) => `__faCallsField${depth}_${i}`);
   const takes = fields
-    .map((f, i) => `${i ? "__faCallsReader.take(','); " : ''}val ${names[i]} = ${read(f.type, classes, depth + 1)}; `)
+    .map(
+      (f, i) =>
+        `${i ? "__faCallsReader.take(','); " : ''}val ${names[i]} = ${read(f.type, classes, depth + 1)}; `,
+    )
     .join('');
   return `{ __faCallsReader.take('['); ${takes}__faCallsReader.take(']'); ${type}(${names.join(', ')}) }`;
 }

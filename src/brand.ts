@@ -1,11 +1,13 @@
 import { inflateRawSync } from 'node:zlib';
-import { graphics, mark } from './brand.generated.js';
+import { graphics } from './brand.generated.js';
 
 export type RenderMode = 'sixel' | 'blocks' | 'plain';
-export function logoMode(env: NodeJS.ProcessEnv, colors: boolean): RenderMode {
+export function logoMode(env: NodeJS.ProcessEnv, colors: boolean, menu = false): RenderMode {
   if (!colors || env.FAST_ANYTHING_LOGO === 'plain') return 'plain';
   if (env.FAST_ANYTHING_LOGO === 'blocks' || env.TMUX || env.STY) return 'blocks';
-  if (env.FAST_ANYTHING_LOGO === 'sixel' || env.TERM?.includes('sixel')) return 'sixel';
+  if (env.FAST_ANYTHING_LOGO === 'sixel') return 'sixel';
+  if (menu) return 'blocks';
+  if (env.TERM?.includes('sixel')) return 'sixel';
   if (
     process.platform === 'win32' &&
     env.WT_SESSION &&
@@ -44,19 +46,12 @@ export function graphic(size: keyof typeof graphics, light: boolean) {
   );
 }
 
+// Half blocks preserve the slant of the mark in three rows without painting
+// a background. These glyphs occupy one cell in a monospace terminal.
 export function blockIcon(light: boolean) {
-  const fg = (n: number) => (n ? '\x1b[38;2;' + color(n, light).join(';') + 'm' : '\x1b[39m');
-  const bg = (n: number) => (n ? '\x1b[48;2;' + color(n, light).join(';') + 'm' : '\x1b[49m');
-  const lines: string[] = [];
-  for (let row = 1; row < mark.length - 1; row += 2) {
-    let result = '';
-    for (let i = 0; i < mark[row]!.length; i++) {
-      const a = parseInt(mark[row]![i]!, 17);
-      const b = parseInt(mark[row + 1]![i]!, 17);
-      result +=
-        a && b ? fg(a) + bg(b) + '▀' : a ? fg(a) + bg(0) + '▀' : b ? fg(b) + bg(0) + '▄' : bg(0) + ' ';
-    }
-    lines.push(result + '\x1b[0m');
-  }
-  return lines;
+  const ink = light ? '18;18;18' : '243;240;231';
+  const accent = light ? '184;65;13' : '255;106;43';
+  return ['  ▄████████▀', ' ▄█████▀', '▄██▀'].map(
+    (bar, i) => '\x1b[38;2;' + (i === 2 ? accent : ink) + 'm' + bar.padEnd(12) + '\x1b[0m',
+  );
 }

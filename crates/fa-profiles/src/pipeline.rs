@@ -3,6 +3,7 @@
 use crate::backend::{self, Lang};
 use crate::bench::{self, BenchResult};
 use crate::hotspot::{self, Hotspot};
+use crate::measurement::attribution_notes;
 use crate::report::{self, ReportOut};
 use crate::state::{Ctx, Port, Verify};
 use crate::{agent, show, ui, util};
@@ -49,57 +50,19 @@ pub fn scan_with(
     keep_failed: bool,
 ) -> Result<ScanOut> {
     ensure!(
-        !command.is_empty(),
-        "put the command that runs your app after --, e.g.  fast-anything scan -- python app.py"
-    );
-    ensure!(
         !(calibrate && duration.is_some()),
         "--calibrate times the app until it exits, so it can't be used with --duration"
     );
     // a scan writes a new state anyway, so one that can't be read is no reason to stop it
     let mut ctx = Ctx::open_or_reset(root)?;
-    let command = match crate::python::unwrap_env_runner(&command, |argv| env_runner_output(&ctx.root, argv))? {
-        Some(unwrapped) => {
-            ui::step(format!("{} runs {}", ui::bold(command[..2].join(" ")), ui::bold(&unwrapped[0])));
-            unwrapped
-        }
-        None => command,
-    };
-    let lang = crate::cfamily::refine(Lang::detect(&command[0])?, &command[1..]);
-    let lang = crate::kotlin::refine(lang, &command[0], &ctx.root);
-    ensure!(!keep_failed || lang.supports_keep_failed(), "--keep-failed only works with Python apps for now");
-    if let Some(d) = duration {
-        ensure!(lang.stops_after_duration(), "--duration is unavailable for {} on this platform", lang.label());
-        ensure!(d.is_finite() && d > 0.0, "--duration takes a number of seconds, e.g. --duration 30");
-    }
-    // a failed scan of an Android project says why: its app runs on ART, not on a JVM (#136)
-    let android = (crate::java::runner(&command[0]) == Some(crate::java::Runner::Gradle))
-        .then(|| crate::java::android_module(&ctx.root))
-        .flatten();
-    let explain = |e: anyhow::Error| match &android {
-        Some(module) => {
-            let module =
-                if module.as_os_str().is_empty() { "this project".into() } else { module.display().to_string() };
-            e.context(format!(
-                "{module} is an Android module, and Android apps run on ART, which this scan can't profile: it scans Java and Kotlin on a desktop JVM ({})",
-                crate::device::hint(None)
-            ))
-        }
-        None => e,
-    };
-    let exe = lang.resolve(&command[0], &command[1..], &ctx.root).map_err(explain)?;
-    ctx.state.command = command.clone();
-    ui::step(format!("profiling {}", ui::bold(command.join(" "))));
-    if let Some(d) = duration.filter(|_| lang != Lang::CSharp) {
-        ui::line(format!("  stopping it after {d}s"));
-    }
     let app_output = ctx.fast.join("app.log");
     let _ = fs::remove_file(&app_output);
-    let profile = lang.profile(&ctx, &exe, &command[1..], duration, keep_failed).map_err(explain)?;
+    let (lang, exe, profile) = crate::measurement::collect(&mut ctx, command, duration, keep_failed)?;
+    let command = ctx.state.command.clone();
     let app_output = keep_output(&app_output, &profile.output)?;
     let hotspots = hotspot::rank(profile.functions, profile.wall);
     let mut notes = profile.notes;
-    notes.extend(attribution_notes(&hotspots));
+    notes.extend(attribution_notes(lang, &hotspots));
     ctx.state.lang = lang;
     ctx.state.runtime = Some(exe);
     ctx.state.base = profile.base;
@@ -136,7 +99,7 @@ pub struct Explain {
 pub fn explain(root: &Path, command: &[String]) -> Result<Explain> {
     ensure!(
         !command.is_empty(),
-        "put the command that runs your app after --, e.g.  fast-anything scan --explain -- python app.py"
+        "put the command that runs your app after --, e.g.  fast scan --explain -- python app.py"
     );
     let root = util::absolute(root);
     let android = crate::java::android_module(&root).map(|m| crate::util::forward_slashes(&m));
@@ -171,39 +134,12 @@ fn keep_output(path: &Path, printed: &str) -> Result<Option<PathBuf>> {
     Ok(Some(path.to_path_buf()))
 }
 
-/// What the ranking can't show by itself: no call counts from a sampling profiler, and a run that
-/// mostly happens outside the app's own functions (#142).
-fn attribution_notes(hotspots: &[Hotspot]) -> Vec<String> {
-    let mut notes = Vec::new();
-    if hotspots.is_empty() {
-        return notes;
-    }
-    if hotspots.iter().all(|h| h.ncalls == 0) {
-        notes.push("this profiler samples the stack instead of counting calls, so there are no call counts".into());
-    }
-    let top = hotspots.iter().map(|h| h.share).fold(0.0, f64::max);
-    if top < 0.5 {
-        notes.push(format!(
-            "your biggest function takes only {:.0}% of the run: the rest is outside your functions (top-level code, the runtime, libraries, startup), which a port can't speed up",
-            top * 100.0
-        ));
-    }
-    notes
-}
-
-/// What an env runner (uv, poetry, ...) prints for a command run in the project.
-fn env_runner_output(root: &Path, argv: &[&str]) -> Result<String> {
-    let out = util::output(std::process::Command::new(argv[0]).args(&argv[1..]).current_dir(root), argv[0])?;
-    ensure!(out.status.success(), "{} failed:\n{}", argv.join(" "), util::tail(&util::combined(&out), 10));
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 fn pick<'a>(hotspots: &'a [Hotspot], id: Option<&str>) -> Result<&'a Hotspot> {
     let Some(id) = id else {
         return hotspots
             .iter()
             .find(|h| h.worth_it())
-            .context("no function worth porting in the last scan (see  fast-anything status  for why)");
+            .context("no function worth porting in the last scan (see  fast status  for why)");
     };
     // overloads share an id: the one worth porting, else one that can be ported, else the first listed
     if let Some(h) = hotspots.iter().filter(|h| h.id == id).min_by_key(|h| h.pick_order()) {
@@ -218,7 +154,7 @@ fn pick<'a>(hotspots: &'a [Hotspot], id: Option<&str>) -> Result<&'a Hotspot> {
     }
     match (hits.iter().copied().min_by_key(|h| h.pick_order()), ids.len()) {
         (Some(h), 1) => Ok(h),
-        (None, _) => bail!("{id} wasn't in the last scan; run  fast-anything scan -- ...  again, or check the name"),
+        (None, _) => bail!("{id} wasn't in the last scan; run  fast scan -- ...  again, or check the name"),
         _ => bail!("{id} is ambiguous: {}", ids.join(", ")),
     }
 }
@@ -381,7 +317,7 @@ pub fn verify(root: &Path, id: Option<&str>) -> Result<(String, Verify)> {
         v.switched_off = true;
         // also under --json and MCP: what the app runs just changed
         ui::notice(format!(
-            "{id} was enabled; switched it back to {} because it no longer passes. Once verify passes, switch it on again with  fast-anything enable {id}",
+            "{id} was enabled; switched it back to {} because it no longer passes. Once verify passes, switch it on again with  fast enable {id}",
             port.lang.label()
         ));
     }
@@ -395,7 +331,7 @@ pub fn verify(root: &Path, id: Option<&str>) -> Result<(String, Verify)> {
 /// Verify every port; an enabled one that fails is switched back, as with a single verify.
 pub fn verify_all(root: &Path) -> Result<Vec<(String, Verify)>> {
     let ids: Vec<String> = Ctx::open(root)?.state.ports.keys().cloned().collect();
-    ensure!(!ids.is_empty(), "nothing ported yet: run  fast-anything port");
+    ensure!(!ids.is_empty(), "nothing ported yet: run  fast port");
     let mut results = Vec::with_capacity(ids.len());
     for id in &ids {
         let (id, v) = verify(root, Some(id))?;
@@ -410,7 +346,7 @@ pub fn verify_all(root: &Path) -> Result<Vec<(String, Verify)>> {
 /// What to do about a port whose original changed after it was recorded.
 pub fn stale_hint(id: &str) -> String {
     format!(
-        "its recorded calls and Rust may be out of date. Run  fast-anything port {id}  to record again, update the Rust, then verify (or --force)"
+        "its recorded calls and Rust may be out of date. Run  fast port {id}  to record again, update the Rust, then verify (or --force)"
     )
 }
 
@@ -434,7 +370,7 @@ pub fn no_candidate_hint(top_share: f64) -> &'static str {
 pub fn no_holdout_warning(recorded: usize, held_out: usize) -> Option<&'static str> {
     if held_out == 0 && (1..5).contains(&recorded) {
         Some(
-            "fewer than 5 recorded calls, so none were held out: verify only replays calls the Rust port already saw. Record more calls (re-run  fast-anything port ) for real cross-validation.",
+            "fewer than 5 recorded calls, so none were held out: verify only replays calls the Rust port already saw. Record more calls (re-run  fast port ) for real cross-validation.",
         )
     } else {
         None
@@ -475,10 +411,10 @@ pub fn enable(root: &Path, id: Option<&str>, force: bool) -> Result<String> {
     }
     let verified = port.verify.as_ref().is_some_and(Verify::ok);
     if !verified && !force {
-        bail!("{id} hasn't passed verify yet: run  fast-anything verify {id}  (or --force)");
+        bail!("{id} hasn't passed verify yet: run  fast verify {id}  (or --force)");
     }
     if !force && crate_needs_verify(&ctx, &port)? {
-        bail!("{id}'s Rust changed since it passed verify: run  fast-anything verify {id}  (or --force)");
+        bail!("{id}'s Rust changed since it passed verify: run  fast verify {id}  (or --force)");
     }
     // too cheap to time comes first: a few-ns function measures 1.0x either way, so "slower" is noise
     if let Some(v) = port.verify.as_ref().filter(|v| v.too_cheap() && !force) {
@@ -546,7 +482,7 @@ pub fn build_all(root: &Path) -> Result<()> {
         if port.enabled && crate_needs_verify(&ctx, port)? {
             failed += 1;
             ui::error(format!(
-                "{} is switched on and its Rust hasn't passed verify in its current state; run  fast-anything verify {}",
+                "{} is switched on and its Rust hasn't passed verify in its current state; run  fast verify {}",
                 port.id, port.id
             ));
             continue;
@@ -792,9 +728,9 @@ pub fn go(
             ui::bold("--agent claude")
         ));
         for id in &picks {
-            show::next(&format!("fast-anything verify {id} && fast-anything enable {id}"));
+            show::next(&format!("fast verify {id} && fast enable {id}"));
         }
-        show::next("fast-anything bench");
+        show::next("fast bench");
         return Ok(());
     };
 
@@ -812,7 +748,7 @@ pub fn go(
             enabled += 1;
         } else {
             ui::warn(format!(
-                "{id}: not right after {attempts} attempts; fix src/lib.rs by hand (see TASK.md), then  fast-anything verify {id}"
+                "{id}: not right after {attempts} attempts; fix src/lib.rs by hand (see TASK.md), then  fast verify {id}"
             ));
         }
     }
@@ -938,12 +874,13 @@ mod tests {
     #[test]
     fn scan_notes_say_what_the_ranking_cant() {
         let h = |share: f64, ncalls: u64| Hotspot { share, ncalls, ..Hotspot::default() };
-        assert!(attribution_notes(&[]).is_empty());
-        assert!(attribution_notes(&[h(0.99, 1), h(0.6, 1_000)]).is_empty(), "cProfile counts calls");
-        let sampled = attribution_notes(&[h(0.84, 0), h(0.83, 0)]);
+        assert!(attribution_notes(Lang::Go, &[]).is_empty());
+        assert!(attribution_notes(Lang::Python, &[h(0.99, 1), h(0.6, 1_000)]).is_empty(), "cProfile counts calls");
+        assert!(attribution_notes(Lang::Cpp, &[h(0.84, 0), h(0.83, 0)]).is_empty(), "measured zeros");
+        let sampled = attribution_notes(Lang::CSharp, &[h(0.84, 0), h(0.83, 0)]);
         assert_eq!(sampled.len(), 1);
         assert!(sampled[0].contains("no call counts"), "{sampled:?}");
-        let low = attribution_notes(&[h(0.203, 0), h(0.1, 0)]);
+        let low = attribution_notes(Lang::Go, &[h(0.203, 0), h(0.1, 0)]);
         assert!(low.len() == 2 && low[1].starts_with("your biggest function takes only 20% of the run"), "{low:?}");
     }
 

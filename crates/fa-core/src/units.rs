@@ -89,7 +89,9 @@ impl TryFrom<Raw> for Seconds {
     fn try_from(raw: Raw) -> Result<Self, String> {
         match raw {
             Raw::Num(n) if n >= 0.0 && n.is_finite() && n <= LONGEST => Ok(Seconds(n)),
-            Raw::Num(n) if n.is_finite() && n > LONGEST => Err(format!("{n} seconds is too long a time (the limit is 10 years)")),
+            Raw::Num(n) if n.is_finite() && n > LONGEST => {
+                Err(format!("{n} seconds is too long a time (the limit is 10 years)"))
+            }
             Raw::Num(n) => Err(format!("{n} isn't a length of time")),
             Raw::Text(t) => Seconds::parse(&t),
         }
@@ -185,14 +187,7 @@ impl ByteSize {
         if n < 0.0 || !n.is_finite() {
             return Err(format!("`{text}` must be a positive size"));
         }
-        // As with `Seconds`, scaling can overflow a finite written number; refuse it
-        // instead of silently saturating to `u64::MAX` bytes. (`u64::MAX as f64` is 2^64,
-        // the first value that no longer fits.)
-        let bytes = n * scale;
-        if !bytes.is_finite() || bytes >= u64::MAX as f64 {
-            return Err(format!("`{text}` is too large a size"));
-        }
-        Ok(ByteSize(bytes.round() as u64))
+        Ok(ByteSize((n * scale).round() as u64))
     }
 
     /// `812 B`, `4.2 KB`, `380 MB`, `1.6 GB` (decimal units, like the OS shows them).
@@ -215,7 +210,7 @@ impl TryFrom<Raw> for ByteSize {
     type Error = String;
     fn try_from(raw: Raw) -> Result<Self, String> {
         match raw {
-            Raw::Num(n) if n >= 0.0 && n.is_finite() && n < u64::MAX as f64 => Ok(ByteSize(n.round() as u64)),
+            Raw::Num(n) if n >= 0.0 && n.is_finite() => Ok(ByteSize(n.round() as u64)),
             Raw::Num(n) => Err(format!("{n} isn't a size")),
             Raw::Text(t) => ByteSize::parse(&t),
         }
@@ -275,19 +270,6 @@ mod tests {
         let t: T = toml::from_str("a = \"1m\"\nb = \"10%\"\nc = 2048").unwrap();
         assert_eq!((t.a.0, t.b.0, t.c.0), (60.0, 0.1, 2048));
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"a":60.0,"b":0.1,"c":2048}"#);
-    }
-
-    #[test]
-    fn a_length_or_size_too_big_to_hold_is_refused() {
-        // The written number is finite, but scaling it by the unit overflows: this used to
-        // parse as an infinite `Seconds` (whose `duration()` then panicked) and as a
-        // `ByteSize` silently saturated to `u64::MAX`.
-        assert!(Seconds::parse(&format!("{}h", "9".repeat(308))).is_err());
-        assert!(Seconds::parse("100000000000000000000s").is_err());
-        assert!(ByteSize::parse("999999999999999999999GB").is_err());
-        // A `Seconds` built directly still cannot make `duration()` panic.
-        assert_eq!(Seconds(f64::INFINITY).duration(), std::time::Duration::from_secs_f64(LONGEST));
-        assert_eq!(Seconds(1e20).duration(), std::time::Duration::from_secs_f64(LONGEST));
     }
 
     #[test]

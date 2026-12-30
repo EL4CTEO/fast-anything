@@ -29,7 +29,7 @@ impl SymbolRef {
 
     /// The reverse of [`SymbolRef::id`] (the line comes back as 0).
     pub fn parse_id(id: &str) -> Option<SymbolRef> {
-        let (file, name) = id.rsplit_once("::")?;
+        let (file, name) = id.split_once("::")?;
         (!file.is_empty() && !name.is_empty()).then(|| SymbolRef {
             file: file.to_string(),
             name: name.to_string(),
@@ -209,6 +209,8 @@ pub struct Import {
     pub line: u32,
     /// At the top of the file, so it runs at start-up.
     pub top_level: bool,
+    /// Only the insides of functions use what it brings, so the first of them could load it (Python).
+    pub deferrable: bool,
     /// The project file it means, when it is one.
     pub resolved: Option<String>,
 }
@@ -245,7 +247,7 @@ impl Graph {
 
     /// The symbol with this [`SymbolRef::id`].
     pub fn find(&self, id: &str) -> Option<(&FileIndex, &Symbol)> {
-        let (file, name) = id.rsplit_once("::")?;
+        let (file, name) = id.split_once("::")?;
         let f = self.file(file)?;
         f.symbols.iter().find(|s| s.name == name).map(|s| (f, s))
     }

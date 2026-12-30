@@ -1,4 +1,4 @@
-//! fast-anything languages: what it speaks, which of those runtimes are installed here, and where
+//! fast languages: what it speaks, which of those runtimes are installed here, and where
 //! the languages people asked for stand (docs/LANGUAGES.md says how a backend is added).
 
 use crate::doctor;
@@ -122,11 +122,11 @@ pub fn run() {
     let report = report();
     for l in &report.supported {
         let mark = if l.installed { green("✓") } else { yellow("·") };
-        ui::line(format!("  {mark} {:<24} {}", bold(l.name), dim(format!("fast-anything scan -- {}", l.run))));
+        ui::line(format!("  {mark} {:<24} {}", bold(l.name), dim(format!("fast scan -- {}", l.run))));
     }
     let here = report.supported.iter().filter(|l| l.installed).count();
     ui::line(format!(
-        "\n  {here} of {} are installed here (✓); fast-anything doctor says what's missing",
+        "\n  {here} of {} are installed here (✓); fast doctor says what's missing",
         report.supported.len()
     ));
     ui::line(format!("\n  {}", bold("Roadmap")));

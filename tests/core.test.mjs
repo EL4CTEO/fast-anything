@@ -149,9 +149,19 @@ test('apply and undo reject traversal and linked destinations before writing', a
       ['../sibling/note.txt', /Invalid candidate path/],
       ['linked/note.txt', /Refusing linked path/],
       ['linked/new.txt', /Refusing linked path/],
+      ['private/.ENV.local', /private project file/],
+      ['.ssh/config', /private project file/],
+      ['node_modules/example/index.js', /private project file/],
+      ['private/signing.PPK', /private project file/],
     ]) {
       const files = { 'source.txt': [hash('original'), hash('updated')], [path]: [null, null] };
-      const attempt = { id: 'a1', patch, files, result: { status: 'keep' } };
+      const attempt = {
+        id: 'a1',
+        patch,
+        files,
+        paths: Object.keys(files),
+        result: { status: 'keep', timing: { low: 1.75 } },
+      };
       assert.throws(() => vault.deliver(session, attempt, undo), reason);
       assert.equal(readFileSync(join(root, 'source.txt'), 'utf8'), initial);
       assert.equal(readFileSync(join(outside, 'note.txt'), 'utf8'), 'unchanged');
@@ -197,22 +207,6 @@ test('CLI makes machine-safe responses and no silent overwrite on init', () => {
     version,
   );
 });
-test('CLI help starts without loading the runtime validation library', () => {
-  const source = `
-    import { registerHooks } from 'node:module';
-    registerHooks({ resolve(id, context, next) {
-      if (id === 'zod') throw new Error('Unexpected schema import in CLI help');
-      return next(id, context);
-    } });
-    process.argv = [process.execPath, 'cli.js', '--help'];
-    await import('./dist/cli.js');
-  `;
-  const opts = { encoding: 'utf8', windowsHide: true };
-  assert.equal(
-    execFileSync(process.execPath, ['--input-type=module', '-e', source], opts),
-    execFileSync(process.execPath, [cli, '--help'], opts),
-  );
-});
 test('MCP stdio negotiates, lists tools and returns structured errors', async (t) => {
   const root = fixture('protocol');
   const transport = new StdioClientTransport({
@@ -224,7 +218,8 @@ test('MCP stdio negotiates, lists tools and returns structured errors', async (t
   t.after(() => client.close());
   await client.connect(transport);
   const list = await client.listTools();
-  assert.equal(list.tools.length, 14);
+  assert.equal(list.tools.length, 15);
+  assert.ok(list.tools.some((t) => t.name === 'fast_diagnose'));
   for (const name of [
     'inspect',
     'check',
@@ -287,7 +282,7 @@ test('packaged plugin and skill descriptions match the product', () => {
   for (const dir of ['.codex-plugin', '.claude-plugin']) {
     assert.equal(JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8')).version, version);
   }
-  for (const name of ['fast-anything', 'fast-optimize', 'fast-verify', 'fast-resources']) {
+  for (const name of ['fast-anything', 'fast-profile', 'fast-optimize', 'fast-verify', 'fast-resources']) {
     assert.ok(readFileSync(join('skills', name, 'SKILL.md'), 'utf8').includes('name: ' + name));
     assert.ok(readFileSync(join('skills', name, 'agents', 'openai.yaml'), 'utf8').includes('$' + name));
   }

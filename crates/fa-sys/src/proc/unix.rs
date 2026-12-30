@@ -160,6 +160,12 @@ impl Tree {
         usage
     }
 
+    /// Whether anything the program started is still running in its group. A process that made a
+    /// session of its own is not seen.
+    pub fn busy(&self) -> Option<bool> {
+        self.group().map(group_alive)
+    }
+
     /// Kills the whole group. With a grace period the group is asked to stop first (SIGTERM) and
     /// killed for good when the period ends or when everything in it has gone, whichever is first.
     pub fn kill(&mut self, grace: Option<Duration>) {

@@ -9,6 +9,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+rayon = { workspace = true }
 tempfile.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
@@ -16,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 fa-core.workspace = true
+regex.workspace = true
 fa-stats.workspace = true
 fa-measure.workspace = true
 fa-graph.workspace = true

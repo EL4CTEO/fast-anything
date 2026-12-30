@@ -8,12 +8,14 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { Vault, git } from '../dist/workspace.js';
+import { hash } from '../dist/system.js';
 import { packedSnapshot } from '../dist/snapshot.js';
 import { snapshotFiles } from '../dist/regression/git.js';
 import { relative as policyPath } from '../dist/pr/policy.js';
@@ -45,6 +47,19 @@ test('local comparisons and snapshots share credential exclusions, including tra
   git(root, ['init', '-q', '--template=']);
   const names = [
     '.NETRC',
+    '_netrc',
+    '.htpasswd',
+    '.dockercfg',
+    '.AWS/credentials',
+    '.ssh/config',
+    '.kube/config',
+    '.gnupg/private-keys-v1.d/key-1',
+    'keys/signing.PPK',
+    'keys/keystore.jks',
+    'keys/keystore.keystore',
+    'vault.kdbx',
+    'terraform.tfstate',
+    'network.tfstate.backup',
     '.git-credentials',
     '.envrc',
     'id_ed25519',
@@ -52,6 +67,10 @@ test('local comparisons and snapshots share credential exclusions, including tra
     'id_rsa',
     '.pypirc',
     'cert.PFX',
+    'keys/id_ecdsa_sk',
+    'keys/id_ed25519_sk',
+    'id_dsa',
+    '.env.local',
   ];
   for (const name of names) put('app/' + name, 'fixture');
   put('app/id_rsa.pub', 'public');
@@ -65,7 +84,23 @@ test('local comparisons and snapshots share credential exclusions, including tra
     assert.equal(existsSync(join(snap.base, file)), false, file);
   }
   assert.ok(files.has('app/id_rsa.pub'));
+  assert.ok(policyPath.safeParse('app/id_rsa.pub').success);
   assert.ok(existsSync(join(snap.base, 'app/id_rsa.pub')));
+});
+
+test('a project without a repository keeps public examples but omits private stores', async (t) => {
+  const { put, vault } = fixture(t);
+  const hidden = ['.ssh/config', 'cloud/.aws/credentials', '_NETRC', 'android/debug.keystore'];
+  const publicFiles = [
+    'example.tfstate.json',
+    'keys/example.pub',
+    'lib/aws/config.js',
+    'src/KeyStore.java',
+  ];
+  for (const file of [...hidden, ...publicFiles]) put(file, 'fixture');
+  const { base } = await vault.snapshot();
+  for (const file of hidden) assert.ok(!existsSync(join(base, file)), file);
+  for (const file of publicFiles) assert.ok(existsSync(join(base, file)), file);
 });
 
 test('small Git snapshots match a fresh private index and notice same-size edits with identical times', async (t) => {
@@ -172,17 +207,15 @@ test(
     git(root, ['init', '-q', '--template=']);
     put('bin/"é" [1]', 'run');
     chmodSync(join(root, 'bin/"é" [1]'), 0o755);
-    put('large', Buffer.alloc(300000, 42));
+    put('large', Buffer.alloc(1024 * 1024 + 1, 42));
     put('plain', 'text');
-    // Git keeps an import of fewer than 100 objects loose.
-    for (let i = 0; i < 100; i++) put('many/' + i, String(i));
     git(root, ['add', '.']);
     // The index says executable, the working tree does not.
     git(root, ['update-index', '--chmod=+x', 'plain']);
     const list = (dir) =>
       git(dir, ['ls-tree', '-r', '-z', 'HEAD'])
         .split('\0')
-        .filter((row) => row && !row.includes('\tmany/'))
+        .filter(Boolean)
         .map((row) => [row.slice(0, 6), row.slice(row.indexOf('\t') + 1)]);
     const loose = (dir) => Number.parseInt(git(dir, ['count-objects']), 10);
     const expected = [
@@ -242,6 +275,141 @@ test('an unstaged file replacing a tracked directory supersedes its old children
   assert.equal(git(snapshot.base, ['ls-files']).trim(), 'settings');
 });
 
+test('an unstaged folder can replace a tracked file without staging the refactor', async (t) => {
+  const { root, put, vault } = fixture(t);
+  git(root, ['init', '-q', '--template=']);
+  put('config', 'old');
+  git(root, ['add', 'config']);
+  const index = readFileSync(join(root, '.git', 'index'));
+  unlinkSync(join(root, 'config'));
+  put('config/settings.json', '{"new":true}');
+  put('config/.env.local', 'not for the copy');
+  const snap = await vault.snapshot();
+  assert.equal(git(snap.base, ['ls-files']).trim(), 'config/settings.json');
+  assert.equal(readFileSync(join(snap.base, 'config/settings.json'), 'utf8'), '{"new":true}');
+  assert.deepEqual(readFileSync(join(root, '.git', 'index')), index);
+});
+
+test('delivery checks the same tree after nested file and folder replacements', async (t) => {
+  const { root, put, vault } = fixture(t);
+  git(root, ['init', '-q', '--template=']);
+  for (const path of ['pkg/old', 'empty', 'src/nested/tree/a.ts', 'conflict.ts']) put(path, 'staged');
+  git(root, ['add', '--', '.']);
+  // An unmerged path has three index entries but one working file. An
+  // unpopulated submodule has a gitlink and no project files to stage.
+  const blob = git(root, ['rev-parse', ':conflict.ts']).trim();
+  const records = [
+    '0 ' + '0'.repeat(blob.length) + '\tconflict.ts',
+    ...[1, 2, 3].map((stage) => '100644 ' + blob + ' ' + stage + '\tconflict.ts'),
+    '160000 ' + '1'.repeat(blob.length) + '\tvendor/lib',
+  ];
+  git(root, ['update-index', '-z', '--index-info'], Buffer.from(records.join('\0') + '\0'));
+  const index = readFileSync(join(root, '.git', 'index'));
+  unlinkSync(join(root, 'pkg/old'));
+  unlinkSync(join(root, 'empty'));
+  rmSync(join(root, 'src/nested'), { recursive: true });
+  const file = 'pkg/old/deep/é [2].ts';
+  const initial = 'export const n = 1;\n';
+  const updated = 'export const n = 2;\n';
+  put(file, initial);
+  put('empty/.env.local', 'excluded');
+  put('src/nested', 'now a file');
+  put('conflict.ts', 'working bytes');
+  const { id, commit, tree, modules, state, base } = await vault.snapshot();
+  assert.deepEqual(git(base, ['ls-files', '-z']).split('\0'), ['conflict.ts', file, 'src/nested', '']);
+  assert.equal(readFileSync(join(base, 'conflict.ts'), 'utf8'), 'working bytes');
+
+  const a = {
+    id: 'a1',
+    focus: { file },
+    choice: { kind: 'native' },
+    result: { status: 'keep', timing: { low: 1.75 } },
+  };
+  const s = {
+    id,
+    commit,
+    tree,
+    modules,
+    root: vault.root,
+    attempts: [a],
+    request: {},
+    scan: { level: 'workload' },
+  };
+  const dir = join(state, a.id);
+  const edit = join(dir, 'edit');
+  mkdirSync(dir);
+  vault.clone(s, edit);
+  writeFileSync(join(edit, file), updated);
+  const { paths, patch } = vault.patch(s, a);
+  assert.deepEqual(paths, [file]);
+  writeFileSync(join(dir, 'change.patch'), patch);
+  a.patch = hash(patch);
+  a.paths = paths;
+  a.files = { [file]: [hash(initial), hash(updated)] };
+  const proof = join(dir, 'proof-' + a.patch.slice(0, 16), file);
+  mkdirSync(dirname(proof), { recursive: true });
+  writeFileSync(proof, updated);
+  vault.save(s);
+
+  const read = () => readFileSync(join(root, file), 'utf8');
+  put('src/nested', 'later edit');
+  assert.throws(() => vault.deliver(s, a, false), /Project changed/);
+  assert.equal(read(), initial);
+  put('src/nested', 'now a file');
+  vault.deliver(s, a, false);
+  assert.equal(read(), updated);
+  put(file, 'later edit');
+  assert.throws(() => vault.deliver(s, a, true), /Refusing to overwrite/);
+  assert.equal(read(), 'later edit');
+  put(file, updated);
+  vault.deliver(s, a, true);
+  assert.equal(read(), initial);
+  assert.deepEqual(readFileSync(join(root, '.git', 'index')), index);
+});
+
+test('a stale tracked file cannot hide a nested repository or a linked folder', async (t) => {
+  const { root, put } = fixture(t);
+  put('other/file', 'separate');
+  put('repo/.git', 'gitdir: ../other');
+  const read = (file) => Array.fromAsync(packedSnapshot(root, file + '\0', () => {}));
+  await assert.rejects(read('repo'), /Linked sources or submodules/);
+  await assert.rejects(read('repo/file'), /Linked sources or submodules/);
+  symlinkSync(join(root, 'other'), join(root, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(read('link'), /Linked sources or submodules/);
+  await assert.rejects(read('link/file'), /Linked sources or submodules/);
+});
+
+test('snapshot batches preserve file boundaries, order and stream large inputs', async (t) => {
+  const { root, put } = fixture(t);
+  const files = [];
+  for (let i = 0; i < 205; i++) {
+    const name = 'lib/' + i + '.bin';
+    const data = Buffer.alloc([0, 1, 257, 1024 * 1024 - 1, 1024 * 1024, 1024 * 1024 + 1][i] ?? 73, i);
+    files.push({ name, data });
+    put(name, data);
+  }
+  const names = [];
+  const chunks = await Array.fromAsync(
+    packedSnapshot(root, files.map((f) => f.name).join('\0'), () => {}, names),
+  );
+  assert.deepEqual(
+    names,
+    files.map((f) => f.name),
+  );
+  const body = Buffer.concat(chunks.slice(1, -1));
+  let at = 0;
+  for (const { name, data } of files) {
+    const header = Buffer.from('M 100644 inline ' + JSON.stringify(name) + '\ndata ' + data.length + '\n');
+    assert.ok(body.subarray(at, at + header.length).equals(header), name);
+    at += header.length;
+    assert.ok(body.subarray(at, at + data.length).equals(data), name);
+    at += data.length;
+    assert.equal(body[at++], 10);
+  }
+  assert.equal(at, body.length);
+  assert.ok(chunks.every((c) => c.length <= 3 * 1024 * 1024 + 16384));
+});
+
 test('standalone snapshots retain binary bytes, ignore rules and executable modes', async (t) => {
   const { root, put, vault } = fixture(t);
   put('.gitignore', 'cache/\n');
@@ -255,7 +423,7 @@ test('standalone snapshots retain binary bytes, ignore rules and executable mode
   assert.deepEqual(readFileSync(join(snap.base, 'raw.dat')), binary);
   if (process.platform !== 'win32') assert.match(git(snap.base, ['ls-tree', 'HEAD', 'tool']), /^100755 /);
   const trial = join(snap.state, 'trial');
-  vault.clone(snap, trial);
+  await vault.clone(snap, trial);
   assert.equal(git(trial, ['rev-parse', 'HEAD^{tree}']).trim(), snap.tree);
   assert.deepEqual(readFileSync(join(trial, 'raw.dat')), binary);
 });

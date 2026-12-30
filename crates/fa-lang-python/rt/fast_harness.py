@@ -212,6 +212,14 @@ def _op_load(req):
 # -- running calls -----------------------------------------------------------------------------------
 
 
+def _placeless(text):
+    """The text without the place of this copy: the original and the candidate live in different folders."""
+    root = os.getcwd()
+    for form in (json.dumps(root)[1:-1], root, root.replace("\\", "/")):
+        text = text.replace(form, "<project>")
+    return text
+
+
 def _exception_info(e):
     t = type(e)
     name = t.__qualname__ if t.__module__ == "builtins" else t.__module__ + "." + t.__qualname__
@@ -219,12 +227,109 @@ def _exception_info(e):
         message = str(e)
     except Exception:
         message = "<unprintable %s>" % t.__name__
-    return {"type": name, "message": message}
+    info = {"type": name, "message": _placeless(message)}
+    detail = {}
+    try:
+        # One text argument is the message itself.
+        if not (len(e.args) == 1 and isinstance(e.args[0], str)):
+            detail["args"] = list(e.args)
+        fields = {k: v for k, v in vars(e).items() if not k.startswith("__")}
+        if fields:
+            detail["fields"] = fields
+        if e.__cause__ is not None:
+            detail["cause"] = type(e.__cause__).__qualname__
+        if isinstance(e, OSError):
+            detail["errno"] = e.errno
+        if detail:
+            (written,), _ = fast_wire.encode_many([detail])
+            info["detail"] = json.loads(_placeless(json.dumps(written)))
+    except Exception:
+        info.pop("detail", None)  # it cannot be written down: the type and the message still count
+    return info
+
+
+# The containers the last calls returned. They are kept alive so an address is never read as another object's.
+_answered = []
+_ANSWERED_KEPT = 16
+_CHANGEABLE = (list, dict, set, bytearray)
+
+
+def _given(args):
+    """The lists, dicts and sets of a call's arguments, and those directly inside them, by identity."""
+    given = {}
+    for i, arg in enumerate(args, 1):
+        if type(arg) in _CHANGEABLE:
+            given.setdefault(id(arg), (arg, "argument %d" % i))
+        items = arg if type(arg) in (list, tuple) else arg.values() if type(arg) is dict else ()
+        for v in list(items)[:4096]:
+            if type(v) in _CHANGEABLE:
+                given.setdefault(id(v), (v, "part of argument %d" % i))
+    return given
+
+
+def _reused(result, own):
+    """Places in a result that hold a container an earlier call already returned, and those that hold an argument.
+
+    Changing one changes the other.
+    """
+    traits = []
+    places, mine = [], []
+    earlier = {id(v) for call in _answered for v in call}
+    queue, seen, at = [(result, "$")], set(), 0
+    while at < len(queue) and at < 64:
+        value, where = queue[at]
+        at += 1
+        if type(value) not in (list, dict, set, bytearray, tuple) or id(value) in seen:
+            continue
+        seen.add(id(value))
+        if id(value) in own:
+            traits.append("%s at %s" % (own[id(value)][1], where))
+        elif type(value) is not tuple:
+            if id(value) in earlier:
+                places.append(where)
+            mine.append(value)
+        if type(value) in (list, tuple):
+            queue.extend((v, "%s[%d]" % (where, i)) for i, v in enumerate(value[:8]))
+        elif type(value) is dict:
+            queue.extend((v, "%s.%s" % (where, k)) for k, v in list(value.items())[:16])
+    _answered.append(mine)
+    del _answered[:-_ANSWERED_KEPT]
+    return places, traits
+
+
+def _reuse_containers(handle, shared_args, args):
+    """Hands the call the containers the previous call got, holding this call's values.
+
+    A caller may fill the same list again and ask once more, so an answer remembered by the identity
+    of an argument is wrong here.
+    """
+    # Arguments are encoded before kwargs and the receiver, so a shared argument carries the tag.
+    # Never refill it or save it for the next call: two slots could overwrite the same container.
+    if shared_args:
+        handle.last_args = None
+        return
+    last, handle.last_args = getattr(handle, "last_args", None), args
+    if last is None:
+        return
+    for i, (old, now) in enumerate(zip(last, args)):
+        if type(old) is not type(now):
+            continue
+        if type(old) is list:
+            old[:] = now
+        elif type(old) in (dict, set):
+            old.clear()
+            old.update(now)
+        else:
+            continue
+        args[i] = old
 
 
 def _decode_case(case):
-    args, kwargs, this = fast_wire.decode_many([case.get("args") or [], case.get("kwargs") or {}, case.get("this")])
-    return args, kwargs, this
+    decoder = fast_wire.Decoder()
+    args = decoder.dec(case.get("args") or [])
+    # Snapshot before kwargs and the receiver, which may have their own internal aliases.
+    shared_args = bool(decoder.refs)
+    return args, decoder.dec(case.get("kwargs") or {}), decoder.dec(case.get("this")), shared_args
 
 
 def _encode_inputs(args, kwargs, this, with_this):
@@ -257,14 +362,19 @@ def _run_awaitable(awaitable):
 
 def _call_once(handle, case, mode):
     """Run one call on fresh inputs. Returns the reply fields for it."""
-    args, kwargs, this = _decode_case(case)
+    args, kwargs, this, shared_args = _decode_case(case)
     with_this = handle.kind == "method"
     if with_this and case.get("this") is None:
         return _fail("%s is a method but the case has no receiver" % handle.name)
+    args = list(args)
+    _reuse_containers(handle, shared_args, args)
+    given = _given(args)
+    traits = []
     room = _room(case, mode)
     before = [fast_wire.dumps(part) for part in _encode_inputs(args, kwargs, this, with_this)]
     raised = None
     result = None
+    waited = None
     spent = 0.0
     fast_pin.begin_call(case.get("pin"))
     fast_hooks.world = room
@@ -273,6 +383,7 @@ def _call_once(handle, case, mode):
         result = _invoke(handle, args, kwargs, this)
         if inspect.isawaitable(result):
             t1 = perf()
+            waited = "coroutine" if inspect.iscoroutine(result) else "awaitable"
             result, spent = _run_awaitable(result)
             t0 += perf() - t1 - spent
     except BaseException as e:
@@ -284,6 +395,13 @@ def _call_once(handle, case, mode):
         reply["raised"] = _exception_info(raised)
     else:
         (reply["result"],), _ = fast_wire.encode_many([result])
+        places, traits = _reused(result, given)
+        if places:
+            reply["reused"] = places
+    if waited:
+        traits.insert(0, waited)
+    if traits:
+        reply["traits"] = traits
     after = _encode_inputs(args, kwargs, this, with_this)
     if fast_wire.dumps(after[0]) != before[0]:
         reply["args_after"] = after[0]
@@ -327,7 +445,7 @@ def _bench(handle, case, mode, min_time_s, max_iters):
         while True:
             if inputs is None or not reusable:
                 inputs = _decode_case(case)
-            args, kwargs, this = inputs
+            args, kwargs, this, _ = inputs
             before = fast_wire.dumps(_encode_inputs(args, kwargs, this, with_this)) if reusable is None else None
             room = _room(case, mode)
             raised = None

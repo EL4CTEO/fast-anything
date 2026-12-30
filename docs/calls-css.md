@@ -10,7 +10,7 @@ From `examples/v4-css`, install the example’s development dependency once. Set
 npm install --ignore-scripts --no-audit --no-fund
 $env:CHROME_PATH = 'C:\Program Files\Google\Chrome\Application\chrome.exe'
 node check.mjs --test
-fast-anything scan --calls --focus results.css::results
+fast scan --calls --focus results.css::results
 ```
 
 On Linux, set `export CHROME_PATH=/usr/bin/chromium` if that is where the executable is installed. On macOS, a typical setting is `export CHROME_PATH='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'`. Run the same npm, Node and Fast Anything commands in that shell.

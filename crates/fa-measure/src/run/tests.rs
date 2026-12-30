@@ -216,6 +216,263 @@ fn a_workload_never_prints_on_our_own_output() {
 
 // ------------------------------------------------------------------ hygiene
 
+#[test]
+fn moving_the_branch_alone_invalidates_a_clean_checkout() {
+    let sandbox = Sandbox::new(&[("library.txt", "first")]);
+    let root = &sandbox.root;
+    let first = sandbox.git(&["rev-parse", "HEAD"]);
+    sandbox.write("library.txt", "second");
+    sandbox.commit("second");
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    let before = indexed_state(root).unwrap();
+
+    std::thread::sleep(Duration::from_millis(30));
+    sandbox.git(&["update-ref", "refs/heads/main", &first]);
+    assert_eq!(Stamp::of(&root.join(".git/HEAD")), Some(before.head));
+    assert_eq!(Stamp::of(&root.join(".git/index")), Some(before.index));
+    assert!(recorded_state(root).is_none());
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    assert_eq!(read_in(root, "library.txt"), "first");
+    assert!(sandbox.git(&["diff-index", "--cached", "--name-only", "HEAD"]).is_empty());
+}
+
+#[test]
+fn packed_refs_leave_the_commit_to_git_but_still_expose_hidden_writes() {
+    let sandbox = Sandbox::new(&[("library.txt", "safe")]);
+    let root = &sandbox.root;
+    sandbox.git(&["pack-refs", "--all", "--prune"]);
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    assert!(recorded_state(root).is_none());
+    let file = root.join("library.txt");
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    sandbox.write("library.txt", "oops");
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    assert_eq!(read_in(root, "library.txt"), "safe");
+    sandbox.git(&["checkout", "--detach", "-q"]);
+    assert!(matches!(HeadRef::read(root), Some(HeadRef::Detached)));
+}
+
+#[test]
+fn all_hidden_rewrites_are_restored_alongside_visible_changes_before_inventory() {
+    let sandbox = Sandbox::new(&[("first", "safe"), ("second", "safe"), ("gone", "original")]);
+    let root = &sandbox.root;
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    for name in ["first", "second"] {
+        let file = root.join(name);
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        sandbox.write(name, "oops");
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+    }
+    std::fs::remove_file(root.join("gone")).unwrap();
+    sandbox.write("scratch.txt", "extra");
+    sandbox.write(".fast-task/brief.md", "ignored");
+    let files = restore_tracked(root, Some(&[]), None, &NoProgress).unwrap().unwrap();
+    assert_eq!(files, ["scratch.txt".to_string()].into());
+    assert_eq!(read_in(root, "first"), "safe");
+    assert_eq!(read_in(root, "second"), "safe");
+    assert_eq!(read_in(root, "gone"), "original");
+}
+
+#[test]
+fn a_same_length_rewrite_with_the_original_timestamp_is_put_back() {
+    let sandbox = Sandbox::new(&[("library.txt", "safe")]);
+    // The cache belongs to standalone checkouts with their own .git directory.
+    let copy = sandbox.root.clone();
+    let file = copy.join("library.txt");
+    restore_tracked(&copy, Some(&[]), None, &NoProgress).unwrap();
+    let state = recorded_state(&copy).expect("a clean checkout is recorded");
+    let original = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, "oops").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(original).unwrap();
+    assert!(!tracked_changes(&copy, &state).is_empty(), "equal size and mtime hid a content change");
+    restore_tracked(&copy, Some(&[]), None, &NoProgress).unwrap();
+    assert_eq!(read_in(&copy, "library.txt"), "safe");
+}
+
+#[test]
+fn revealing_a_hard_link_never_retimes_the_other_file() {
+    let sandbox = Sandbox::new(&[("data.txt", "orig")]);
+    let root = &sandbox.root;
+    let tracked = root.join("data.txt");
+    let outside = sandbox.work.join("other.txt");
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    let original = tracked.metadata().unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    std::fs::write(&outside, "edit").unwrap();
+    std::fs::File::options().write(true).open(&outside).unwrap().set_modified(original).unwrap();
+    std::fs::remove_file(&tracked).unwrap();
+    std::fs::hard_link(&outside, &tracked).unwrap();
+
+    let result = restore_tracked(root, None, None, &NoProgress);
+    assert_eq!(outside.metadata().unwrap().modified().unwrap(), original);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"edit");
+    assert!(result.unwrap_err().to_string().contains("exactly one link"));
+}
+
+#[test]
+fn revealing_a_link_never_retimes_its_target() {
+    let sandbox = Sandbox::new(&[("data.txt", "orig")]);
+    let outside = sandbox.work.join("other.txt");
+    std::fs::write(&outside, "edit").unwrap();
+    let original = outside.metadata().unwrap().modified().unwrap();
+    let dir = sandbox.root.join("mounted");
+    if fa_sys::fs::link_dir(&sandbox.work, &dir).unwrap() == fa_sys::fs::Linked::Link {
+        assert!(reveal(&sandbox.root, "mounted/other.txt").is_err());
+    }
+    let leaf = sandbox.root.join("leaf");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside, &leaf);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&outside, &leaf);
+    // Creating a file symlink can require developer mode on Windows.
+    if linked.is_ok() {
+        assert!(reveal(&sandbox.root, "leaf").is_err());
+    }
+    assert_eq!(outside.metadata().unwrap().modified().unwrap(), original);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"edit");
+}
+
+// Git for Windows can compare mtimes in whole seconds even if the index
+// records nanoseconds. Make the file older than the index so Git won't
+// rescue the test by re-reading entries written in the index's own second.
+#[cfg(windows)]
+fn same_second_rewrite(first_run: bool) {
+    let sandbox = Sandbox::new(&[("README", "test")]);
+    let root = &sandbox.root;
+    let file = root.join("data.txt");
+    let change = |bytes: &str, millis| {
+        std::fs::write(&file, bytes).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000) + Duration::from_millis(millis);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), time);
+    };
+    change("orig", 125);
+    sandbox.commit("known mtime before the index");
+    if first_run {
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::write(root.join(".git").join(fa_sys::git::SEAL), "").unwrap();
+        assert!(fa_sys::git::Sealed::of(root).unwrap().complete);
+    } else {
+        restore_tracked(root, None, None, &NoProgress).unwrap();
+        assert!(recorded_state(root).is_some());
+    }
+
+    change("edit", 750);
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    assert_eq!(read_in(root, "data.txt"), "orig");
+    let state = recorded_state(root).expect("recorded after restoration");
+    assert!(tracked_changes(root, &state).is_empty());
+    restore_tracked(root, None, None, &NoProgress).unwrap();
+    assert_eq!(read_in(root, "data.txt"), "orig");
+}
+
+#[cfg(windows)]
+#[test]
+fn same_second_edit_is_restored_on_a_recorded_copy() {
+    same_second_rewrite(false);
+}
+
+#[cfg(windows)]
+#[test]
+fn same_second_edit_is_restored_on_the_first_run_of_a_sealed_copy() {
+    same_second_rewrite(true);
+}
+
+#[test]
+fn a_sealed_copy_is_known_clean_without_git_until_a_file_is_touched() {
+    let sandbox = Sandbox::new(&[("library.txt", "safe"), ("src/other.txt", "same")]);
+    let copy = sandbox.root.clone();
+    let seal = copy.join(".git").join(fa_sys::git::SEAL);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(&seal, "").unwrap();
+    let sealed = fa_sys::git::Sealed::of(&copy).unwrap();
+    let total = sealed.files.len();
+    if sealed.files.is_empty() {
+        return; // a file system without change times
+    }
+    assert!(sealed.complete);
+    let before = restore_tracked(&copy, Some(&[]), None, &NoProgress).unwrap().expect("an inventory");
+    assert!(!before.contains("library.txt"));
+    assert_eq!(recorded_state(&copy).expect("recorded from the seal").tracked.len(), total);
+
+    // In another process nothing is recorded yet. A rewrite that hides from Git is still put back.
+    forget_clean(&copy);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let file = copy.join("library.txt");
+    let original = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::fs::write(&file, "oops").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(original).unwrap();
+    restore_tracked(&copy, Some(&[]), None, &NoProgress).unwrap();
+    assert_eq!(read_in(&copy, "library.txt"), "safe");
+
+    // The seal is now older than that file. The next run must not take it for touched once more,
+    // write it again and ask Git for ever.
+    let state = recorded_state(&copy).expect("recorded after the file was put back");
+    assert!(tracked_changes(&copy, &state).is_empty());
+    let written = Stamp::of(&file);
+    restore_tracked(&copy, Some(&[]), None, &NoProgress).unwrap();
+    assert_eq!(Stamp::of(&file), written);
+    // And a rewrite that hides from Git is still found.
+    std::fs::write(&file, "oops").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(original).unwrap();
+    restore_tracked(&copy, Some(&[]), None, &NoProgress).unwrap();
+    assert_eq!(read_in(&copy, "library.txt"), "safe");
+}
+
+#[test]
+fn a_copy_where_a_file_was_put_back_keeps_byte_code_like_any_other() {
+    let python = need_python!();
+    let module = |x: &str| format!("X = {x}\n{}", "def f(a):\n    return [a, a, a]\n".repeat(300));
+    let main =
+        "import os, sys\nimport mod\nprint(mod.X, os.path.exists(mod.__spec__.cached), sys.dont_write_bytecode)\n";
+    let sandbox = Sandbox::new(&[("mod.py", &module("1")), ("main.py", main)]);
+    let mut project = sandbox.bare_project(Config::default());
+    project.bytecode = Some(sandbox.work.join("pyc"));
+    // The seal the coordinator leaves: from here on a file that is written is one it does not know.
+    let copy = sandbox.root.clone();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(copy.join(".git").join(fa_sys::git::SEAL), "").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let workload = Workload::new("main", py(&python, "main.py", &[]));
+    let go = |name: &str| {
+        let out = sandbox.work.join(name);
+        let run = run(&project, &RunSpec::new(&copy, &workload, Hygiene::copy(), &out), &NoProgress).unwrap();
+        assert!(run.ok, "{}", run.output_end(5));
+        (read_in(&out, "stdout.txt").trim().to_string(), run.bytecode)
+    };
+    let fine = ("1 True False".to_string(), true);
+    assert_eq!(go("first"), fine);
+    // A planted bug of the same size, its byte code, and the original text again, within one second.
+    std::fs::write(copy.join("mod.py"), module("2")).unwrap();
+    let state = recorded_state(&copy).unwrap();
+    assert!(!tracked_changes(&copy, &state).is_empty());
+    std::fs::write(copy.join("mod.py"), module("1")).unwrap();
+    for n in 0..3 {
+        assert_eq!(go(&format!("again-{n}")), fine);
+        assert!(recorded_state(&copy).is_some_and(|state| tracked_changes(&copy, &state).is_empty()), "run {n}");
+    }
+}
+
+#[test]
+fn byte_code_of_a_changed_file_never_passes_for_that_of_the_original() {
+    let python = need_python!();
+    // Changes its own module, loads the change in another process and ends: all within a second.
+    let main = "import subprocess, sys\nimport mod\nprint(mod.X)\nsys.stdout.flush()\nopen('mod.py', 'w', newline='').write('X = 2\\n')\nsubprocess.run([sys.executable, '-c', 'import mod'])\n";
+    let sandbox = Sandbox::new(&[("mod.py", "X = 1\n"), ("main.py", main)]);
+    let mut project = sandbox.bare_project(Config::default());
+    project.bytecode = Some(sandbox.work.join("pyc"));
+    let workload = Workload::new("main", py(&python, "main.py", &[]));
+    for n in 0..4 {
+        let out = sandbox.work.join(format!("run-{n}"));
+        let run = run(&project, &RunSpec::new(&sandbox.root, &workload, Hygiene::copy(), &out), &NoProgress).unwrap();
+        assert!(run.ok, "{}", run.output_end(5));
+        assert_eq!(read_in(&out, "stdout.txt").trim(), "1", "run {n}");
+    }
+}
+
 const BUMP_PY: &str = "import os\nopen('data.txt', 'a').write('x')\nprint(open('data.txt').read().strip())\nprint(os.path.exists('gone.txt'))\nif os.path.exists('gone.txt'):\n    os.remove('gone.txt')\nopen('scratch.txt', 'a').write('s')\n";
 
 #[test]
@@ -655,6 +912,45 @@ fn ready_urls_are_read_by_hand() {
 }
 
 // ------------------------------------------------------------------ checks and warm-ups
+
+#[test]
+fn private_cargo_checks_keep_build_outputs_inside_a_braced_copy() {
+    let sandbox = Sandbox::new(&[
+        ("{copy}/app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n"),
+        ("{copy}/app/src/main.rs", "fn main() {}\n"),
+    ]);
+    let tree = sandbox.root.join("{copy}");
+    let project = sandbox.bare_project(Config::default());
+    for flags in [&["--target-dir=target"][..], &["--target-dir", "./target/", "--config", "build.build-dir='outside'"]]
+    {
+        let args = ["cargo", "build", "--offline", "--manifest-path", "app/Cargo.toml"];
+        let cmd = Cmd::Argv(args.into_iter().chain(flags.iter().copied()).map(str::to_owned).collect());
+        let check = run_check(&project, &tree, &cmd, Duration::from_secs(60), None).unwrap();
+        assert!(check.ok, "{}", check.summary);
+        assert!(tree.join("target/debug/build").is_dir());
+        assert!(!tree.join("outside").exists());
+    }
+}
+
+#[test]
+fn private_cargo_options_respect_custom_paths_and_application_inputs() {
+    let end = |args: &[&str]| private_cargo_options(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    assert_eq!(end(&["cargo", "+stable", "b", "--target-dir", "target"]), Some(5));
+    assert_eq!(end(&["cargo", "test", "--target-dir=./target", "--", "--config=app"]), Some(3));
+    assert_eq!(end(&["cargo", "r", "--target-dir=target", "--bin", "app", "data", "--config=app"]), Some(5));
+    for args in [
+        &["cargo", "run", "--", "--target-dir=target"][..],
+        &["cargo", "run", "+input", "--target-dir", "target"],
+        &["cargo", "build", "--config", "--target-dir=target"],
+        &["cargo", "build", "--target-dir", "--target-dir=target"],
+        &["cargo", "build", "--target-dir=../target"],
+        &["cargo", "build", "--target-dir", "target/custom"],
+        &["cargo", "build", "--target-dir=target", "--target-dir=custom"],
+        &["other", "build", "--target-dir=target"],
+    ] {
+        assert_eq!(end(args), None, "{args:?}");
+    }
+}
 
 #[test]
 fn a_check_gets_ci_and_reports_the_end_of_its_output_when_it_fails() {
@@ -1155,4 +1451,37 @@ fn a_project_inside_a_bigger_repository_is_put_back_below_its_own_folder() {
         "origxx",
         "what is outside the project folder is not the project's to restore"
     );
+}
+
+#[test]
+fn files_a_later_run_can_read_back_and_work_left_running_are_reported() {
+    let python = need_python!();
+    let script = "import os, subprocess, sys, tempfile\nos.makedirs('.cache/answers', exist_ok=True)\nopen('.cache/answers/7', 'w').write('x')\n\
+                  open(os.path.join(tempfile.gettempdir(), 'myapp-7.json'), 'w').write('x')\n\
+                  if len(sys.argv) > 1:\n    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nprint('done')\n";
+    let sandbox = Sandbox::new(&[("make.py", script), (".gitignore", ".cache/\n")]);
+    let project = sandbox.bare_project(Config::default());
+    let copy = sandbox.work.join("copy");
+    copies::make(&project, &copy, "HEAD", "fa/kept", &NoProgress).unwrap();
+    let go = |args: &[&str], name: &str| {
+        let workload = Workload::new("make", py(&python, "make.py", args));
+        let out = sandbox.work.join(name);
+        let mut spec = RunSpec::new(&copy, &workload, Hygiene::copy(), &out);
+        spec.temp = Some(sandbox.work.join(format!("{name}-temp")));
+        run(&project, &spec, &NoProgress).unwrap()
+    };
+    let quiet = go(&[], "k1");
+    assert!(quiet.ok && quiet.outlived.is_some(), "{:?}", quiet.problems);
+    let kept: Vec<&str> = quiet.kept.iter().map(String::as_str).collect();
+    assert_eq!(kept, [".cache/answers", "the temporary folder, myapp"]);
+    assert!(go(&["leave"], "k2").outlived.is_none());
+}
+
+#[test]
+fn scratch_names_keep_only_what_every_run_shares() {
+    assert_eq!(stem_of("tmpab12cd/x"), "tmp");
+    assert_eq!(stem_of("1234.bin"), "tmp");
+    assert_eq!(stem_of("myapp-77/x"), "myapp");
+    assert_eq!(cache_of("web/node_modules/.cache/babel-1/x.json").as_deref(), Some("web/node_modules/.cache/babel"));
+    assert_eq!(cache_of("src/a.txt"), None);
 }

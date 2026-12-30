@@ -242,9 +242,9 @@ pub fn markdown(project: &str, b: &BenchResult, s: &State, on_device: &[Evidence
         // ports switched off after the bench: there's no switch to describe (#142)
         let with =
             if b.ports.is_empty() { String::new() } else { format!(", with {} switched on", b.ports.join(", ")) };
-        md.push_str(&format!("\nNo port is switched on now, so the app runs its original code: the numbers above are from the last bench{with}. `fast-anything enable <id>` switches a port back on.\n"));
+        md.push_str(&format!("\nNo port is switched on now, so the app runs its original code: the numbers above are from the last bench{with}. `fast enable <id>` switches a port back on.\n"));
     } else {
-        md.push_str("\nThe original code stays in place: set `FAST_ANYTHING_DISABLE=1` to run it, or `fast-anything disable <id>` to remove the switch.\n");
+        md.push_str("\nThe original code stays in place: set `FAST_ANYTHING_DISABLE=1` to run it, or `fast disable <id>` to remove the switch.\n");
     }
     if !on_device.is_empty() {
         md.push_str(&android::markdown(on_device, true));
@@ -263,14 +263,14 @@ pub fn write(ctx: &Ctx, include_android: bool) -> Result<ReportOut> {
     let on_device = android::load(&ctx.fast)?;
     ensure!(
         !include_android || !on_device.is_empty(),
-        "no on-device evidence in .fast/android yet: run  fast-anything import gfxinfo --input gfxinfo.txt ...  first"
+        "no on-device evidence in .fast/android yet: run  fast import gfxinfo --input gfxinfo.txt ...  first"
     );
     let project = ctx.root.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "your app".into());
     let md_path = ctx.fast.join("report.md");
     let android: Vec<PathBuf> = on_device.iter().map(|e| e.path.clone()).collect();
     let Some(b) = ctx.state.bench.as_ref() else {
         if on_device.is_empty() {
-            bail!("no benchmark yet: run  fast-anything bench");
+            bail!("no benchmark yet: run  fast bench");
         }
         let text = on_device_only(&project, &on_device);
         fs::write(&md_path, &text)?;

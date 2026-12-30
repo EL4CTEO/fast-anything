@@ -176,7 +176,8 @@ export const readJson = 'local function __fa_probe_invalid() os.exit(86) end\n' 
 export const writeJson =
   "local function __fa_probe_integer(v) return math.type(v)=='integer' end\n" + writer;
 export const luauReadJson =
-  'local __fa_classes = {}\nlocal function __fa_probe_invalid() error("Invalid call input",0) end\n' + reader;
+  'local __fa_classes = {}\nlocal function __fa_probe_invalid() error("Invalid call input",0) end\n' +
+  reader;
 // Luau uses binary64 numbers. Results outside the safe range have already
 // lost precision and cannot be recovered as decimal strings.
 export const luauWriteJson =

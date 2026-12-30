@@ -40,7 +40,7 @@ function median(xs: readonly number[]): number {
 
 // Conservative ratio (>1 is better) and point estimate for one axis, or undefined when unusable.
 // A gain is credited only beyond the control drift, as in the worker gate. A loss is kept as measured.
-function ratioOf(timing: Record<string, unknown> | undefined, axis: Axis): Reading | undefined {
+export function ratioOf(timing: Record<string, unknown> | undefined, axis: Axis): Reading | undefined {
   const raw = axis === 'speed' ? timing : rec(rec(timing?.['resources'])?.[axis]);
   const unit = UNIT[axis];
   if (!raw || (unit !== undefined && raw['unit'] !== unit)) return undefined;
@@ -61,6 +61,9 @@ function ratioOf(timing: Record<string, unknown> | undefined, axis: Axis): Readi
   if (!pos(center) || (low > center && !close(low, center)) || (high < center && !close(high, center)))
     return undefined;
   if (typeof noise !== 'number' || !Number.isFinite(noise) || noise < 0) return undefined;
+  // The worker's control interval includes its observed median ratio.
+  // A drift larger than the claimed noise contradicts that interval.
+  if (Math.abs(before / median(control) - 1) > noise + 1e-10) return undefined;
   if (axis !== 'speed') {
     const elapsedBase = rec(timing?.['samples'])?.['base'];
     if (!series(elapsedBase) || elapsedBase.length !== base.length) return undefined;

@@ -8,29 +8,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The `.scala` files under `root`, as paths from it with forward slashes.
+/// The Scala files under `root`.
 pub fn sources(root: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut folders = vec![root.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() {
-                if !name.starts_with('.') && !matches!(name.as_str(), "target" | "node_modules") {
-                    folders.push(path);
-                }
-            } else if name.ends_with(".scala") || name.ends_with(".sc") {
-                if let Ok(relative) = path.strip_prefix(root) {
-                    found.push(relative.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-        if found.len() > 5000 {
-            break;
-        }
-    }
-    found
+    super::sources(root, &["scala", "sc"])
 }
 
 /// Which file defines each object, class or trait, and the top-level methods of a file
@@ -133,7 +113,8 @@ pub fn profile(argv: &[String], root: &Path, envs: Vec<(String, String)>, limit:
     let mut envs = envs;
     // One recording a JVM: a launcher may start more than one.
     let folder = dir.path().to_string_lossy().replace('\\', "/");
-    let record = format!("\"-XX:StartFlightRecording=settings=profile,filename={folder},jdk.ExecutionSample#period=1ms\"");
+    let record =
+        format!("\"-XX:StartFlightRecording=settings=profile,filename={folder},jdk.ExecutionSample#period=1ms\"");
     // Options the user or the project already set stay in force.
     let set = envs.iter().rev().find(|(key, _)| key == "JAVA_TOOL_OPTIONS").map(|(_, value)| value.clone());
     let options = match set.or_else(|| std::env::var("JAVA_TOOL_OPTIONS").ok()) {
@@ -141,16 +122,13 @@ pub fn profile(argv: &[String], root: &Path, envs: Vec<(String, String)>, limit:
         _ => record,
     };
     envs.push(("JAVA_TOOL_OPTIONS".into(), options));
-    let run = fa_sys::proc::Command::new(program, root)
-        .args(rest)
-        .envs(envs)
-        .timeout(limit)
-        .keep_tail(64 * 1024)
-        .run()?;
+    let run =
+        fa_sys::proc::Command::new(program, root).args(rest).envs(envs).timeout(limit).keep_tail(64 * 1024).run()?;
     ensure!(run.success(), "the profiling run failed. {}", run.failure_summary(6));
     let owners = owners(root);
     let jfr = java_tool("jfr", program, root);
     let mut rows: BTreeMap<(String, String), (u64, u64, u64)> = BTreeMap::new();
+    let mut lines: HashMap<(String, String), BTreeMap<u32, f64>> = HashMap::new();
     let mut all = 0u64;
     // Listed before the loop writes its own files beside them.
     let recordings: Vec<PathBuf> = std::fs::read_dir(dir.path())?.flatten().map(|entry| entry.path()).collect();
@@ -176,9 +154,14 @@ pub fn profile(argv: &[String], root: &Path, envs: Vec<(String, String)>, limit:
                 let class = class.rsplit(['/', '.']).next().unwrap_or(class);
                 let method = written(&frame.method.name);
                 // `Outer$Inner$`, a lambda class `Outer$$Lambda` or a top-level `app$package$`.
-                let path: Vec<&str> = class.trim_end_matches('$').split("$$").next().unwrap_or_default().split('$').collect();
+                let path: Vec<&str> =
+                    class.trim_end_matches('$').split("$$").next().unwrap_or_default().split('$').collect();
                 let file_level = path.last() == Some(&"package") && path.len() > 1;
-                let key = if file_level { format!("{}$package", path[path.len() - 2]) } else { path[path.len() - 1].to_string() };
+                let key = if file_level {
+                    format!("{}$package", path[path.len() - 2])
+                } else {
+                    path[path.len() - 1].to_string()
+                };
                 let Some(file) = owners.get(&key) else { continue };
                 if method.is_empty() || method.starts_with('<') {
                     continue;
@@ -188,6 +171,7 @@ pub fn profile(argv: &[String], root: &Path, envs: Vec<(String, String)>, limit:
                     continue;
                 }
                 let line = frame.line_number.and_then(|line| u64::try_from(line).ok()).unwrap_or(0);
+                let name_at = name.clone();
                 let row = rows.entry((file.clone(), name)).or_insert((0, 0, line));
                 row.1 += 1;
                 // The innermost project frame owns the sample, with the library code it called.
@@ -195,6 +179,11 @@ pub fn profile(argv: &[String], root: &Path, envs: Vec<(String, String)>, limit:
                     row.0 += 1;
                 }
                 row.2 = row.2.min(line);
+                *lines
+                    .entry((file.clone(), name_at))
+                    .or_default()
+                    .entry(u32::try_from(line).unwrap_or(0))
+                    .or_default() += 1.0;
             }
         }
     }
@@ -203,9 +192,11 @@ pub fn profile(argv: &[String], root: &Path, envs: Vec<(String, String)>, limit:
         .into_iter()
         .map(|((file, name), (own, total, line))| {
             let text = std::fs::read_to_string(root.join(&file)).unwrap_or_default();
+            let at = lines.get(&(file.clone(), name.clone()));
+            let at = at.map(|lines| super::hottest(lines, total as f64, all as f64));
             let line = declared(&text, name.rsplit('.').next().unwrap_or(&name)).unwrap_or(line);
             json!({"file":file,"name":name,"line":line,"self":own as f64 / 1000.0,
-                "total":total as f64 / 1000.0,"calls":0,"share":own as f64 / all as f64})
+                "total":total as f64 / 1000.0,"share":own as f64 / all as f64,"lines":at})
         })
         .collect();
     Ok(json!({ "functions": functions }))

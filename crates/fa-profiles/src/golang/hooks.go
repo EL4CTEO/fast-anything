@@ -24,8 +24,7 @@ func init() {
 	// scan --duration: a server or GUI runs until closed, so end it after that long, profile saved
 	if ms, err := strconv.Atoi(os.Getenv("FAST_ANYTHING_STOP_AFTER_MS")); err == nil && ms > 0 {
 		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
-			fastAnythingDone()
-			os.Exit(0)
+			fastAnythingExit(0)
 		})
 	}
 }
@@ -42,4 +41,10 @@ func fastAnythingDone() {
 			save()
 		}
 	})
+}
+
+// Stands in for os.Exit in this package, which would end the program without the deferred call.
+func fastAnythingExit(code int) {
+	fastAnythingDone()
+	os.Exit(code)
 }

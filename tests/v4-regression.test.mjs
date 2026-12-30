@@ -97,6 +97,43 @@ test('slowdown uses reversed reciprocal bounds, uncertainty and independent cont
   assert.equal(judge({ ...timing, samples: { ...samples, trial: [1, 0, 1] } }, 1).status, 'inconclusive');
 });
 
+test('guard runs build and test scripts forwarded with npm -w', async (t) => {
+  const { root, put, commit } = fixture(t);
+  mkdirSync(join(root, 'pkg'));
+  put(
+    'package.json',
+    JSON.stringify({
+      private: true,
+      workspaces: ['pkg'],
+      scripts: {
+        bench: 'npm run -w pkg bench',
+        build: 'npm run -w pkg build',
+        test: 'npm run -w pkg test',
+      },
+    }),
+  );
+  put(
+    'pkg/package.json',
+    JSON.stringify({
+      name: 'pkg',
+      scripts: { bench: 'node main.mjs', build: 'node build.mjs', test: 'node test.mjs' },
+    }),
+  );
+  put('pkg/build.mjs', "import {copyFileSync} from 'node:fs'; copyFileSync('src.mjs', 'app.mjs')");
+  put('pkg/main.mjs', "import {price} from './src.mjs'; console.log(price(21))");
+  put(
+    'pkg/test.mjs',
+    "import {price} from './app.mjs'; import assert from 'node:assert/strict'; assert.equal(price(0),0)",
+  );
+  put('pkg/src.mjs', 'export const price=qty=>(qty??1)*2');
+  const base = commit('original');
+  put('pkg/src.mjs', 'export const price=qty=>(qty||1)*2');
+  const head = commit('break zero quantity');
+  const result = await runRegression(root, 'guard', { base, head, script: 'bench', runs: 3 });
+  assert.equal(result.status, 'mismatch');
+  assert.match(result.comparisons[0].reason, /test command passes .* and fails on the candidate/);
+});
+
 test('guard compares working bytes, runs a common build and leaves staged, dirty and untracked files intact', async (t) => {
   const { root, git, put, commit, original, clean } = fixture(t);
   put('.env', 'excluded even when tracked');
@@ -164,7 +201,10 @@ test('investigate pins a local named workload, tests the tip first and identifie
       'workload="job"',
       'max_regression="100%"',
       '[proof]',
-      'runs=3',
+      // Check exactly seven samples on each side, even when a noisy midpoint
+      // would normally extend an uncertain comparison to 21.
+      'runs=7',
+      'max_runs=7',
     ].join('\n'),
   );
   const before = original();
@@ -188,7 +228,7 @@ test('investigate pins a local named workload, tests the tip first and identifie
   );
   for (const comparison of result.comparisons) {
     assert.equal(comparison.observed.files, 1);
-    for (const row of Object.values(comparison.samples)) assert.equal(row.length, 3);
+    for (const row of Object.values(comparison.samples)) assert.equal(row.length, 7);
     assert.ok(comparison.low <= comparison.high);
     assert.ok(comparison.noise > 0);
   }
@@ -244,7 +284,7 @@ test('a bounded investigation reports its remaining range without guessing a cul
     base,
     head: bad,
     steps: 1,
-    runs: 3,
+    runs: 7,
     argv: ['node', 'bench.mjs'],
   });
   assert.equal(r.status, 'regression', r.summary);
@@ -261,7 +301,10 @@ test('invalid inputs, unrelated history and linked source entries fail before ru
   commit('start');
   for (const base of ['--help', ':app/bench.mjs', 'HEAD..HEAD', '../outside', 'HEAD^{tree}'])
     await assert.rejects(runRegression(root, 'guard', { base, argv }), /Invalid Git ref/);
-  await assert.rejects(runRegression(root, 'guard', { base: 'missing', argv }), /Git rev-parse failed/);
+  await assert.rejects(
+    runRegression(root, 'guard', { base: 'missing', argv }),
+    /Git does not know the revision missing/,
+  );
   await assert.rejects(runRegression(root, 'investigate', { argv }), /known good/);
   await assert.rejects(runRegression(root, 'investigate', { argv, base: 'HEAD' }), /first-parent/);
   await assert.rejects(runRegression(root, 'guard', { runs: 2, argv }), /--runs/);

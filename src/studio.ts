@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { View, Session } from './model.js';
-import { trialName, version } from './meta.js';
+import { replayWarning, subject, timingWarning, trialName, version } from './meta.js';
 import { choose, rankedTradeoffs } from './optimizer.js';
 import { explainTradeoffs } from './decision.js';
 import { atomic, read, nonce } from './system.js';
@@ -12,6 +12,7 @@ import { labels, measuredRows, quantity, type Metric } from './measurements.js';
 import { money } from './size/cost.js';
 import { limitText, limitTitle } from './limits.js';
 import { recheckLabel } from './calibration.js';
+import { confirmationRequired } from './confirmation.js';
 
 type Activity = {
   id: string;
@@ -307,12 +308,34 @@ function checks(v: Vault) {
   }
 }
 
-function summary(s: Session, report: boolean) {
-  const win = choose(s);
+function hasReport(s: Session, dir: string, winner?: string) {
+  if (s.delivery || !existsSync(join(dir, 'report.html'))) return false;
+  if (!confirmationRequired(s)) return true;
+  // A recheck can change the decision without rewriting an older report.
+  if (!s.confirmation || s.confirmation.status === 'pending') return false;
+  try {
+    const saved = read<Partial<Session> & { session?: string; winner?: string }>(join(dir, 'report.json'));
+    return (
+      saved.session === s.id &&
+      saved.winner === winner &&
+      saved.currentAttempt === s.currentAttempt &&
+      JSON.stringify(saved.confirmation) === JSON.stringify(s.confirmation) &&
+      saved.attempts?.find((a) => a.id === s.currentAttempt)?.verifiedAt ===
+        s.attempts.find((a) => a.id === s.currentAttempt)?.verifiedAt
+    );
+  } catch {
+    return false;
+  }
+}
+function summary(s: Session, dir: string) {
+  const win = s.delivery ? undefined : choose(s);
   const a = s.currentAttempt ? s.attempts.find((t) => t.id === s.currentAttempt) : s.attempts.at(-1);
   const comparison = rankedTradeoffs(s);
   const decision = comparison && explainTradeoffs(comparison, s.attempts, s.search);
   const scan = s.scan;
+  // Session totals are independent of both the latest search and the
+  // bounded history below. A prepared copy has no verification result.
+  const resultCount = s.attempts.reduce((n, t) => n + Number(!!t.result), 0);
   const recent = s.attempts.slice(-80);
   for (const item of [win, a]) if (item && !recent.includes(item)) recent.push(item);
   const title = s.request.scenario
@@ -327,7 +350,7 @@ function summary(s: Session, report: boolean) {
     date: s.created,
     kind: 'optimization',
     title: title.slice(0, 100),
-    report,
+    report: hasReport(s, dir, win?.id),
     level: scan.level,
     state: s.delivery
       ? 'interrupted'
@@ -344,12 +367,15 @@ function summary(s: Session, report: boolean) {
     seconds: scan.seconds,
     index: scan.index,
     phases: scan.phases,
+    resultCount,
+    draftCount: s.attempts.length - resultCount,
     // Do not embed plan paths, input names or raw command text in Studio.
     search: s.search && {
       goal: s.search.goal,
       elapsed: s.search.elapsed,
       budget: s.search.budget,
       stop: s.search.stop,
+      tried: Number.isSafeInteger(s.search.tried) && s.search.tried >= 0 ? s.search.tried : undefined,
     },
     currentAttempt: a?.id,
     decision: decision?.headline,
@@ -371,7 +397,7 @@ function summary(s: Session, report: boolean) {
       return {
         id: t.id,
         label: trialName(t),
-        focus: t.focus.name,
+        focus: subject(t.focus),
         state: r?.status ?? 'prepared',
         passing: r?.testCounts ? { before: r.testCounts.before, after: r.testCounts.after } : undefined,
         suite: r?.suite
@@ -384,9 +410,16 @@ function summary(s: Session, report: boolean) {
         status: r?.status === 'keep' ? 'passed' : (r?.status ?? 'prepared'),
         replay: r?.replay ? r.replay.recorded + r.replay.generated + (r.replay.provided ?? 0) : undefined,
         commandReplay: r?.replay?.adapter === 'command',
-        sensitivity: r?.replay?.mutants
-          ? r.replay.caught + '/' + r.replay.mutants + ' planted errors caught'
-          : undefined,
+        sensitivity:
+          [
+            replayWarning(r) ??
+              (r?.replay?.mutants
+                ? r.replay.caught + '/' + r.replay.mutants + ' planted errors caught'
+                : undefined),
+            timingWarning(r),
+          ]
+            .filter(Boolean)
+            .join(' ') || undefined,
         timing: time
           ? {
               before: time.before,
@@ -398,7 +431,7 @@ function summary(s: Session, report: boolean) {
               noise: time.noise,
               resources: measuredRows(time),
               limits: time.limits?.checks.map(limitText),
-              recheck: time.recheck ? recheckLabel(time.recheck) : undefined,
+              recheck: time.recheck ? recheckLabel(time.recheck, time) : undefined,
               disagreement: time.recheck?.agrees === false,
               goal: time.goal,
               slowdown: time.maxSlowdown,
@@ -414,7 +447,7 @@ export function studio(v: Vault) {
   let skipped = 0;
   for (const id of v.list().slice(0, 40)) {
     try {
-      sessions.push(summary(v.load(id), existsSync(join(v.dir(id), 'report.html'))));
+      sessions.push(summary(v.load(id), v.dir(id)));
     } catch {
       skipped++;
     }

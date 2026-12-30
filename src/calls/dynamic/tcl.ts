@@ -1,12 +1,17 @@
 // Tcl values have a string representation. Only canonical decimal tokens and
 // canonical multi-element decimal lists can change representation losslessly.
+// Tcl 9 removed string bytelength. Limit the character count before allocating
+// the UTF-8 bytes that the probe actually reads and writes on either version.
 export const encoder = String.raw`
     set ::__fa_probe_escapes [list "\\" "\\\\" "\"" "\\\""]
     for {set __fa_probe_i 0} {$__fa_probe_i < 32} {incr __fa_probe_i} {
         lappend ::__fa_probe_escapes [format %c $__fa_probe_i] [format {\u%04x} $__fa_probe_i]
     }
+    proc ::__fa_probe_fits {value limit} {
+        return [expr {[string length $value] <= $limit && [string length [encoding convertto utf-8 $value]] <= $limit}]
+    }
     proc ::__fa_probe_encode {value before} {
-        if {[string bytelength $value] > ($before ? 2097152 : 8388608)} {return ""}
+        if {![::__fa_probe_fits $value [expr {$before ? 2097152 : 8388608}]]} {return ""}
         if {[regexp {^(?:0|-?[1-9][0-9]*)(?: (?:0|-?[1-9][0-9]*))*$} $value]} {
             if {[llength $value] > 300000} {return ""}
             set wide 0

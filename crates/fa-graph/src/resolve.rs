@@ -15,6 +15,10 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// Bump whenever resolution can produce different edges for the same file
+/// indexes. The full disk cache can reuse those edges on unchanged scans.
+pub(crate) const RESOLVER_VERSION: u32 = 3;
+
 /// Re-export hops followed before giving up.
 const MAX_REEXPORT_DEPTH: u8 = 8;
 
@@ -41,11 +45,17 @@ struct FileFacts {
     scopes: HashMap<String, ScopeInfo>,
     /// The symbol (or imported name) the file exports as its default.
     default_export: Option<String>,
+    /// Local and public spellings of aliased JS exports.
+    local_exports: Vec<(String, String)>,
 }
 
 fn read_facts(file: &FileIndex) -> FileFacts {
     let facts = Facts::from_imports(&file.imports);
-    let mut out = FileFacts { default_export: facts.default_export, ..FileFacts::default() };
+    let mut out =
+        FileFacts { default_export: facts.default_export, local_exports: facts.local_exports, ..FileFacts::default() };
+    // Group by source spelling, with its direct export (if any) first.
+    // Repeated calls into a large module can then use a binary search.
+    out.local_exports.sort_unstable_by(|(a, x), (b, y)| a.cmp(b).then_with(|| (a != x).cmp(&(b != y))));
     for (class, bases) in facts.bases {
         out.bases.insert(class, bases);
     }
@@ -118,15 +128,54 @@ enum Target {
     Module(usize),
 }
 
+#[derive(Debug)]
+enum JsExport {
+    Local(usize),
+    Forward(Bound),
+    /// The public name is explicit but ambiguous or unavailable. A star
+    /// export must not silently supply a different value for it.
+    Unknown,
+}
+
+/// The same terminal binding can be reached through several barrels.
+/// Keep its spelling too: a distinct public binding on the same symbol
+/// need not refer to the same live value (e.g. `export default f`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Hit<'a> {
+    target: Target,
+    name: &'a str,
+}
+
+/// One re-export query. Most imports resolve in the first file, so keep
+/// the first pair inline and allocate only when a second file is visited.
+struct Lookup<'a> {
+    root: (usize, &'a str),
+    seen: HashMap<(usize, &'a str), Option<Hit<'a>>>,
+    /// A deep branch may also be reached by a shorter path in a cyclic
+    /// barrel. An unvisited branch could hide a conflicting definition.
+    deferred: HashSet<(usize, &'a str)>,
+    /// An ambiguous or missing explicit export behind a star cannot be
+    /// treated as absent just because a different star has a matching name.
+    uncertain: bool,
+}
+
 #[derive(Debug, Default)]
 struct FileBindings {
     names: HashMap<String, Bound>,
     /// Python `import a.b.c` (no alias): the dotted name and the file it is.
     dotted: Vec<(String, usize)>,
-    /// Python `from m import *`.
+    /// Python `from m import *` or JS `export * from ...`.
     stars: Vec<usize>,
+    /// JS aliases and named re-exports, indexed once per file.
+    exports: HashMap<String, JsExport>,
     /// A partial map lacks a source of Python wildcard imports or JS re-exports.
     missing_star: bool,
+}
+
+impl FileBindings {
+    fn export(&mut self, public: &str, target: JsExport) {
+        self.exports.entry(public.into()).and_modify(|e| *e = JsExport::Unknown).or_insert(target);
+    }
 }
 
 struct Resolver<'g> {
@@ -304,6 +353,12 @@ impl<'g> Resolver<'g> {
     fn bindings_of(&self, fi: usize, f: &FileIndex) -> FileBindings {
         let mut b = FileBindings::default();
         let py = is_python(f);
+        for (local, public) in &self.facts[fi].local_exports {
+            if local != public {
+                let target = self.sym_by_name[fi].get(local.as_str()).copied().map(JsExport::Local);
+                b.export(public, target.unwrap_or(JsExport::Unknown));
+            }
+        }
         for (ii, imp) in f.imports.iter().enumerate() {
             if is_fact_import(imp) {
                 continue;
@@ -361,11 +416,22 @@ impl<'g> Resolver<'g> {
                     }
                 }
             } else {
-                let Some(t) = target else { continue };
                 for entry in &imp.names {
-                    if entry.starts_with("export") {
+                    if let Some(export) = entry.strip_prefix("export ") {
+                        if export == "*" {
+                            b.stars.extend(target);
+                        } else {
+                            let (orig, alias) = split_alias(export);
+                            let value = match target {
+                                Some(t) if orig == "*" => JsExport::Forward(Bound::Module(t)),
+                                Some(t) => JsExport::Forward(Bound::Symbol(t, orig.into())),
+                                None => JsExport::Unknown,
+                            };
+                            b.export(alias.unwrap_or(orig), value);
+                        }
                         continue;
                     }
+                    let Some(t) = target else { continue };
                     let (orig, alias) = split_alias(entry);
                     match (orig, alias) {
                         ("*", Some(a)) => {
@@ -384,63 +450,107 @@ impl<'g> Resolver<'g> {
 
     // -- exports and classes -------------------------------------------------------------------
 
+    fn alias_only(&self, file: usize, name: &str) -> bool {
+        let names = &self.facts[file].local_exports;
+        let start = names.partition_point(|(local, _)| local.as_str() < name);
+        names.get(start).is_some_and(|(local, public)| local == name && public != name)
+    }
+
     /// What `name` means when taken from `file`: a symbol it defines, or one it re-exports.
     fn lookup(&self, file: usize, name: &str) -> Option<Target> {
-        self.lookup_in(file, name, 0, &mut HashSet::new())
+        let mut query = Lookup { root: (file, name), seen: HashMap::new(), deferred: HashSet::new(), uncertain: false };
+        let hit = self.lookup_one(file, name, 0, &mut query)?;
+        (!query.uncertain && query.deferred.iter().all(|k| query.seen.contains_key(k))).then_some(hit.target)
     }
 
     /// [`Resolver::lookup`] with the (file, name) pairs already visited by this query, so a cycle of
     /// re-exports ends at once and a barrel reached by two paths is explored once.
-    fn lookup_in(&self, file: usize, name: &str, depth: u8, seen: &mut HashSet<(usize, String)>) -> Option<Target> {
-        if depth > MAX_REEXPORT_DEPTH || !seen.insert((file, name.to_string())) {
+    fn lookup_in<'q>(&'q self, file: usize, name: &'q str, depth: u8, query: &mut Lookup<'q>) -> Option<Hit<'q>> {
+        let key = (file, name);
+        if key == query.root {
             return None;
         }
+        if let Some(hit) = query.seen.get(&key) {
+            return *hit;
+        }
+        if depth > MAX_REEXPORT_DEPTH {
+            query.deferred.insert(key);
+            return None;
+        }
+        // A cycle sees no binding until this visit finishes. Later paths
+        // need the true result to distinguish a diamond from a missing name.
+        query.seen.insert(key, None);
+        let hit = self.lookup_one(file, name, depth, query);
+        query.seen.insert(key, hit);
+        hit
+    }
+
+    fn lookup_one<'q>(&'q self, file: usize, name: &'q str, depth: u8, query: &mut Lookup<'q>) -> Option<Hit<'q>> {
+        let local = |target| Some(Hit { target, name });
         let f = &self.files[file];
         let js = !is_python(f);
-        if let Some(&i) = self.sym_by_name[file].get(name)
-            && (!js || f.symbols[i].exported)
-        {
-            return Some(Target::Symbol(file, i));
+        let direct = self.sym_by_name[file]
+            .get(name)
+            .copied()
+            .filter(|&i| !js || (f.symbols[i].exported && !self.alias_only(file, name)));
+        let b = &self.bindings[file];
+        if let Some(export) = b.exports.get(name) {
+            if direct.is_some() {
+                query.uncertain = true;
+                return None;
+            }
+            return match export {
+                JsExport::Local(i) => local(Target::Symbol(file, *i)),
+                JsExport::Forward(Bound::Module(m)) => local(Target::Module(*m)),
+                JsExport::Forward(Bound::Symbol(m, n)) => {
+                    let hit = self.lookup_in(*m, n, depth + 1, query);
+                    // This is an explicit export even if its runtime value
+                    // has no indexed symbol. A sibling star cannot replace it.
+                    query.uncertain |= hit.is_none();
+                    hit
+                }
+                JsExport::Unknown => {
+                    query.uncertain = true;
+                    None
+                }
+            };
+        }
+        if let Some(i) = direct {
+            return local(Target::Symbol(file, i));
         }
         if !js {
             return match self.bindings[file].names.get(name)? {
-                Bound::Symbol(f2, n2) => self.lookup_in(*f2, n2, depth + 1, seen),
-                Bound::Module(m) => Some(Target::Module(*m)),
+                Bound::Symbol(f2, n2) => self.lookup_in(*f2, n2, depth + 1, query),
+                Bound::Module(m) => local(Target::Module(*m)),
             };
         }
-        if name == "default"
-            && let Some(local) = self.facts[file].default_export.as_deref()
-        {
-            if let Some(&i) = self.sym_by_name[file].get(local) {
-                return Some(Target::Symbol(file, i));
+        if name == "default" {
+            // ECMAScript star exports never forward the default binding.
+            let source = self.facts[file].default_export.as_deref()?;
+            if let Some(&i) = self.sym_by_name[file].get(source) {
+                return local(Target::Symbol(file, i));
             }
-            match self.bindings[file].names.get(local) {
-                Some(Bound::Symbol(f2, n2)) => return self.lookup_in(*f2, n2, depth + 1, seen),
-                Some(Bound::Module(m)) => return Some(Target::Module(*m)),
-                None => {}
+            return match b.names.get(source)? {
+                Bound::Symbol(f2, n2) => self.lookup_in(*f2, n2, depth + 1, query),
+                Bound::Module(m) => local(Target::Module(*m)),
+            };
+        }
+        if b.missing_star {
+            query.uncertain = true;
+            return None;
+        }
+        let mut found = None;
+        for &m in &b.stars {
+            if let Some(target) = self.lookup_in(m, name, depth + 1, query)
+                && found.replace(target).is_some_and(|earlier| earlier != target)
+            {
+                query.uncertain = true;
+            }
+            if query.uncertain {
+                return None;
             }
         }
-        let mut stars: Vec<Target> = Vec::new();
-        for (ii, imp) in f.imports.iter().enumerate() {
-            let Some(tf) = self.import_targets[file][ii] else { continue };
-            for entry in imp.names.iter().filter_map(|e| e.strip_prefix("export ")) {
-                if entry == "*" {
-                    if let Some(t) = self.lookup_in(tf, name, depth + 1, seen) {
-                        stars.push(t);
-                    }
-                } else if let Some(ns) = entry.strip_prefix("* as ") {
-                    if ns == name {
-                        return Some(Target::Module(tf));
-                    }
-                } else {
-                    let (orig, alias) = split_alias(entry);
-                    if alias.unwrap_or(orig) == name {
-                        return self.lookup_in(tf, orig, depth + 1, seen);
-                    }
-                }
-            }
-        }
-        (stars.len() == 1 && !self.bindings[file].missing_star).then(|| stars[0])
+        found
     }
 
     /// `helpers.double` where `helpers` is an object literal: the member symbol, when it is exported.
@@ -553,7 +663,11 @@ impl<'g> Resolver<'g> {
                 if class.kind != SymbolKind::Class {
                     return None;
                 }
-                let class_name = rest[..rest.len() - 1].join(".");
+                let mut class_name = class.name.clone();
+                for part in &rest[1..rest.len() - 1] {
+                    class_name.push('.');
+                    class_name.push_str(part);
+                }
                 self.sym_by_name[cf]
                     .get(class_name.as_str())
                     .filter(|&&i| self.files[cf].symbols[i].kind == SymbolKind::Class)?;
@@ -685,6 +799,7 @@ impl<'g> Resolver<'g> {
         let (target, is_member) = match self.bindings[file].names.get(first) {
             Some(Bound::Symbol(f2, n2)) => match self.lookup(*f2, n2) {
                 Some(t) => (t, false),
+                None if self.alias_only(*f2, n2) || self.bindings[*f2].exports.contains_key(n2) => return None,
                 None => (self.object_member(*f2, n2, &segs[1..])?, true),
             },
             _ => match self.sym_by_name[file].get(first) {
@@ -722,7 +837,7 @@ impl<'g> Resolver<'g> {
             Some(Bound::Symbol(f2, n2)) => self.finish_target(self.lookup(*f2, n2)?),
             Some(Bound::Module(m)) if !python => self.finish_target(self.lookup(*m, "default")?),
             Some(Bound::Module(_)) => None,
-            None if self.bindings[file].missing_star => None,
+            None if !python || self.bindings[file].missing_star => None,
             None => {
                 let found: Vec<Target> =
                     self.bindings[file].stars.iter().filter_map(|s| self.lookup(*s, name)).collect();

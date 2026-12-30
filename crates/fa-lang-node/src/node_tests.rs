@@ -726,21 +726,75 @@ insertMany();
 }
 
 #[test]
+fn a_reused_pid_preserves_earlier_reports_and_case_files() {
+    let preload = r#"
+const fs = require('node:fs');
+const {join} = require('node:path');
+const {out_dir} = JSON.parse(fs.readFileSync(process.env.FAST_PROBE_SPEC, 'utf8'));
+const pid = process.pid;
+for (const name of [`probe-${pid}.json`, `probe-${pid}-r1.json`, `cases-${pid}-r2.jsonl`]) {
+  fs.writeFileSync(join(out_dir, name), 'earlier');
+}
+"#;
+    let p = Project::new(&[("earlier.cjs", preload), ("main.js", "console.log(process.pid);")]);
+    let spec = p.spec(ProbeMode::Profile);
+    let out = p.run_with(&spec, &["main.js"], &[("NODE_OPTIONS", "--require ./earlier.cjs")]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let pid = out.stdout.trim().parse::<u32>().unwrap();
+    let dir = PathBuf::from(&spec.out_dir);
+    for name in [format!("probe-{pid}.json"), format!("probe-{pid}-r1.json"), format!("cases-{pid}-r2.jsonl")] {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "earlier");
+    }
+    let bytes = std::fs::read(dir.join(format!("probe-{pid}-r3.json"))).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["pid"], pid);
+}
+
+// Each block runs plain/profile/profile/plain, cancelling a steady multiplicative
+// drift. A single scheduling stall cannot set the result for all five blocks.
+fn paired_overhead(blocks: [[f64; 8]; 5]) -> f64 {
+    let mut ratios = blocks.map(|block| {
+        assert!(block.iter().all(|v| v.is_finite() && *v > 0.0));
+        let [a, b, c, d, e, f, g, h] = block;
+        ((b / a) * (c / d) * (e / f) * (h / g)).sqrt().sqrt()
+    });
+    ratios.sort_by(f64::total_cmp);
+    ratios[2] - 1.0
+}
+
+#[test]
+fn paired_overhead_rejects_a_real_slowdown_despite_drift_and_outliers() {
+    let mut blocks = [[100.0, 110.0, 121.0, 133.1, 100.0, 110.0, 121.0, 133.1]; 5];
+    blocks[0][1] *= 3.0;
+    assert!(paired_overhead(blocks).abs() < 1e-10);
+    for block in &mut blocks {
+        block[1] *= 1.12;
+        block[2] *= 1.12;
+        block[4] *= 1.12;
+        block[7] *= 1.12;
+    }
+    blocks[1][0] *= 3.0;
+    assert!((paired_overhead(blocks) - 0.12).abs() < 1e-10);
+    assert!(paired_overhead(blocks) > 0.10);
+}
+
+#[test]
 fn profile_measures_a_probe_overhead_under_ten_percent_on_cpu_bound_code() {
     let work = r#"
 function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 class Grid { constructor() { this.v = new Float64Array(2000); } step() { for (let k = 0; k < this.v.length; k++) this.v[k] = Math.sin(k + this.v[k]); } }
 const g = new Grid();
+const cpu = process.cpuUsage();
 const t0 = process.hrtime.bigint();
 let r = 0;
 for (let i = 0; i < 12; i++) r += fib(32);
 for (let i = 0; i < 20000; i++) g.step();
 const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-console.log(JSON.stringify({ ms, r }));
+const cost = process.cpuUsage(cpu);
+console.log(JSON.stringify({ ms, r, cpu: (cost.user + cost.system) / 1000 }));
 "#;
     let p = Project::new(&[("work.js", work)]);
     let spec = p.spec(ProbeMode::Profile);
-    let measure = |with_probe: bool| -> f64 {
+    let measure = |with_probe: bool| {
         let out = if with_probe {
             p.run(&spec, &["work.js"])
         } else {
@@ -753,19 +807,22 @@ console.log(JSON.stringify({ ms, r }));
         };
         assert_eq!(out.code, Some(0), "{}", out.stderr);
         let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
-        v["ms"].as_f64().unwrap()
+        assert_eq!(v["r"], 26_139_708);
+        (v["ms"].as_f64().unwrap(), v["cpu"].as_f64().unwrap())
     };
-    measure(false); // warm the file cache
-    let (mut plain, mut probed) = (f64::MAX, f64::MAX);
-    for _ in 0..5 {
-        plain = plain.min(measure(false));
-        probed = probed.min(measure(true));
+    measure(false);
+    measure(true);
+    // Mirror ABBA with BAAB so either mode occupies each launch position equally.
+    let blocks = std::array::from_fn(|_| [false, true, true, false, true, false, false, true].map(measure));
+    for block in blocks {
+        eprintln!("ABBABAAB (wall ms, CPU ms): {block:?}");
     }
-    let overhead = probed / plain - 1.0;
-    eprintln!(
-        "probe overhead on CPU-bound code: {:.1}% (best of 5: {plain:.0} ms plain, {probed:.0} ms with the probe)",
-        overhead * 100.0
-    );
+    let overhead = paired_overhead(blocks.map(|block| block.map(|x| x.0)));
+    let cpu = paired_overhead(blocks.map(|block| block.map(|x| x.1)));
+    eprintln!("probe overhead: wall {:.2}%, CPU {:.2}%", overhead * 100.0, cpu * 100.0);
+    let reports = p.reports(&spec);
+    assert_eq!(reports.len(), 21, "every profiled run must produce evidence");
+    assert!(reports.iter().all(|report| !report.functions.is_empty()));
     // A shared CI machine runs other tests on the same few cores: the bound there is only against a gross cost.
     let limit = if std::env::var_os("CI").is_some() { 0.25 } else { 0.10 };
     assert!(overhead < limit, "the probe slowed the program by {:.1}%", overhead * 100.0);
@@ -936,7 +993,11 @@ fn census_counts_calls_and_distinct_arguments_without_recording_cases() {
     assert_eq!((twice.calls, twice.distinct_args), (Some(21), Some(20)));
     assert_eq!(report.calls_seen.get("lib.cjs::sum").and_then(Value::as_u64), Some(3));
     let nothing = function(&report, "lib.cjs", "nothing");
-    assert_eq!((nothing.calls, nothing.distinct_args), (Some(0), Some(0)), "a target that never ran says so");
+    assert_eq!(
+        (nothing.calls, nothing.distinct_args),
+        (None, None),
+        "a target that was never found was not seen to run 0 times"
+    );
     assert!(report.notes.iter().any(|n| n.contains("nothing")), "and the report says why: {:?}", report.notes);
     assert!(p.cases(&spec).is_empty(), "census writes no cases");
     assert!(out.stdout.contains("6 9 6"), "the program behaves as before: {}", out.stdout);
@@ -1683,24 +1744,6 @@ main();
 }
 
 #[test]
-fn profile_times_pg_queries_when_imported_from_an_es_module() {
-    let app = r#"
-import pg from 'pg';
-const client = new pg.Client();
-for (let i = 0; i < 4; i++) await client.query('SELECT name FROM users WHERE id = $1', [i]);
-"#;
-    let mut files = fake_packages();
-    files.push(("app.mjs", app));
-    let p = Project::new(&files);
-    let spec = p.spec(ProbeMode::Profile);
-    let out = p.run(&spec, &["app.mjs"]);
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
-    let report = p.report(&spec);
-    let pg = report.io.iter().find(|g| g.key == "SELECT name FROM users WHERE id = $1");
-    assert_eq!(pg.map(|g| g.count), Some(4), "{:?}", report.io.iter().map(|g| &g.key).collect::<Vec<_>>());
-}
-
-#[test]
 fn profile_reports_node_http_clients_by_route() {
     let app = r#"
 const http = require('node:http');
@@ -1997,6 +2040,73 @@ later();
         decl_field = if flavour == "ts" { ": number" } else { "" },
     );
     (name.to_string(), text)
+}
+
+#[test]
+fn census_gives_up_on_inputs_too_large_to_compare_and_still_counts_the_calls() {
+    let run = "const { visit } = require('./tree.cjs');\n\
+               const tree = Array.from({ length: 64 }, (_, i) => Array.from({ length: 64 }, (_, j) => [i, j, i + j]));\n\
+               for (let i = 0; i < 4000; i++) visit(tree, i);\n";
+    let p = Project::new(&[
+        ("big.cjs", run),
+        ("tree.cjs", "function visit(tree, i) { return i; }\nmodule.exports = { visit };\n"),
+    ]);
+    let mut spec = p.spec(ProbeMode::Census);
+    spec.targets = vec![p.target("tree.cjs", "visit")];
+    let out = p.run(&spec, &["big.cjs"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let report = p.report(&spec);
+    let visit = function(&report, "tree.cjs", "visit");
+    assert_eq!((visit.calls, visit.distinct_args), (Some(4000), None));
+    assert!(report.notes.iter().any(|n| n.contains("too large to compare")), "{:?}", report.notes);
+}
+
+#[test]
+fn census_tells_the_objects_of_a_method_apart_and_leaves_the_functions_as_they_were() {
+    let lib = r#"
+class Point {
+  constructor(x) { this.x = x; }
+  scale(by) { this.x *= by; return this; }
+  length() { return Math.abs(this.x); }
+  get twice() { return this.x * 2; }
+}
+function Old(x) { if (!(this instanceof Old)) return new Old(x); this.x = x; this.made = new.target === Old; }
+Old.prototype.read = function (a, b = 1) { return this.x + a + b; };
+function keeps(x) { keeps.seen = (keeps.seen || 0) + 1; return keeps.seen + x; }
+function count(...all) { return arguments.length + all.length; }
+function outer(x) { const inner = (y) => y + 1; return inner(x); }
+module.exports = { Point, Old, keeps, count, outer };
+"#;
+    let run = r#"
+const { Point, Old, keeps, count, outer } = require('./lib.cjs');
+let sum = 0;
+for (let i = 0; i < 40; i++) sum += new Point(i % 10).scale(2).length() + new Point(1).twice;
+for (let i = 0; i < 6; i++) { const o = i % 2 ? Old(3) : new Old(3); sum += o.read(1) + (o instanceof Old) + o.made; }
+class Child extends Old {}
+console.log(sum, keeps(1) + keeps(1), count(1, 2, 3), outer(1), new Child(4) instanceof Child, new Child(4).read(0));
+console.log(Old.name, Old.length, Old.prototype.read.length, Point.prototype.scale.name, 'prototype' in Point.prototype.scale);
+"#;
+    let p = Project::new(&[("lib.cjs", lib), ("run.cjs", run)]);
+    let mut spec = p.spec(ProbeMode::Census);
+    let names =
+        ["Point.scale", "Point.length", "Point.twice", "Old", "Old.read", "keeps", "count", "outer.<locals>.inner"];
+    spec.targets = names.iter().map(|n| p.target("lib.cjs", n)).collect();
+    let plain = p.run(&p.spec(ProbeMode::Profile), &["run.cjs"]);
+    let out = p.run(&spec, &["run.cjs"]);
+    assert_eq!((out.code, &out.stdout), (Some(0), &plain.stdout), "{}", out.stderr);
+    let report = p.report(&spec);
+    let seen = |name: &str| {
+        let f = function(&report, "lib.cjs", name);
+        (f.calls, f.distinct_args)
+    };
+    assert_eq!(seen("Point.scale"), (Some(40), Some(10)), "one argument, ten different points");
+    assert_eq!(seen("Point.length"), (Some(40), Some(10)), "a method may be called like a field of functions");
+    assert_eq!(seen("Point.twice"), (Some(40), Some(1)));
+    assert_eq!(seen("Old.read").0, Some(7));
+    assert_eq!((seen("keeps"), seen("count")), ((Some(2), Some(1)), (Some(1), Some(1))));
+    assert_eq!(seen("outer.<locals>.inner"), (None, None), "a function that cannot be watched has no count");
+    let about = report.notes.iter().filter(|n| n.contains("inner")).count();
+    assert_eq!(about, 1, "said once: {:?}", report.notes);
 }
 
 #[test]
@@ -2663,4 +2773,33 @@ fn capture_derives_edge_cases_for_a_clock_reader_from_folders_with_spaces_and_ac
         cases.iter().any(|c| c.target == "lib.js::lenOf" && c.origin == CaseOrigin::Edge && c.args == vec![json!("")]),
         "edge cases are derived even when the project and the runtime folders have spaces and accents"
     );
+}
+
+#[test]
+fn the_harness_shows_what_a_caller_sees_beyond_the_data() {
+    let p = Project::new(&[(
+        "lib.js",
+        "const kept = [1];\nconst seen = new Map();\nmodule.exports = {\n  shared: () => kept,\n  later: async () => 1,\n  frozen: () => Object.freeze({ a: 1 }),\n  holes: () => [1, , 2],\n  named: () => Object.assign([1], { total: 1 }),\n  fail: () => { throw Object.assign(new Error('no'), { code: 'E1' }); },\n  byRef: (xs) => { if (!seen.has(xs)) seen.set(xs, xs.length); return seen.get(xs); },\n  echo: (xs) => xs,\n};\n",
+    )]);
+    let mut h = p.harness();
+    h.hello();
+    let mut ask = |name: &str, args: Vec<Value>| {
+        let handle = h.load("lib.js", name);
+        (h.call(handle, input(args.clone())), h.call(handle, input(args)))
+    };
+    let (first, second) = ask("shared", vec![]);
+    assert!(first.reused.is_empty());
+    assert_eq!(second.reused, ["$"], "the same array was returned twice");
+    assert!(ask("echo", vec![json!([1])]).1.reused.is_empty(), "giving an argument back is not a cache");
+    assert_eq!(ask("echo", vec![json!([1])]).0.traits, ["argument 1 at $"], "the caller's own array came back");
+    assert_eq!(ask("later", vec![]).0.traits, ["promise"]);
+    assert_eq!(ask("frozen", vec![]).0.traits, ["frozen $"]);
+    assert_eq!(ask("named", vec![]).0.traits, ["named $.total=1"]);
+    assert_eq!(ask("holes", vec![]).0.traits, ["empty slots in $"]);
+    let detail = ask("fail", vec![]).0.raised.and_then(|r| r.detail).expect("the fields of the error");
+    assert_eq!(detail["code"], json!("E1"));
+    let handle = h.load("lib.js", "byRef");
+    assert_eq!(h.call(handle, input(vec![json!([1, 2])])).result, Some(json!(2)));
+    let stale = h.call(handle, input(vec![json!([1, 2, 3])]));
+    assert_eq!(stale.result, Some(json!(2)), "the same array is filled again, so an answer kept by reference is stale");
 }

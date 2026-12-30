@@ -1,12 +1,14 @@
+import { recountRounds } from './calibration.js';
 import { passedReview } from './checks/binding.js';
 import { lstatSync, opendirSync } from 'node:fs';
-import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { savesStorage } from './insights.js';
-import { sameCaps, trialLimits } from './limits.js';
-import { idSchema, symbolId, type Attempt, type Objective, type Session, type Timing } from './model.js';
-import { objective, type Experiment } from './optimizer.js';
+import { trialLimits } from './limits.js';
+import type { Attempt, Objective, Session, Timing } from './model.js';
+import { idPattern, symbolId } from './meta.js';
+import { objective, sameObjective, type Experiment } from './optimizer.js';
 import { intervalStatus, judgeResource } from './regression/resources.js';
+import { sessionFile } from './session-storage.js';
 import type { Vault } from './workspace.js';
 
 export type PerformanceMemory = {
@@ -42,8 +44,7 @@ function* recent(vault: Vault, current: string) {
       const row = dir.readSync();
       if (!row) break;
       if (n === 1024) return;
-      if (row.isDirectory() && row.name !== current && idSchema.safeParse(row.name).success)
-        ids.push(row.name);
+      if (row.isDirectory() && row.name !== current && idPattern.test(row.name)) ids.push(row.name);
     }
   } finally {
     dir.closeSync();
@@ -58,7 +59,8 @@ function* recent(vault: Vault, current: string) {
       const folder = vault.dir(id);
       // Do not rely on the directory entry type for links and junctions.
       if (!owned(folder, 'isDirectory')) continue;
-      const file = owned(join(folder, 'session.json'), 'isFile');
+      const path = sessionFile(folder);
+      const file = path && owned(path, 'isFile');
       if (!file) continue;
       slots--;
       if (file.size > Math.min(bytes, 4 * 1024 * 1024)) continue;
@@ -159,7 +161,13 @@ function consistent(s: Session, t: Timing) {
   const start = s.request.runs ?? s.scan.runs;
   if (t.extendedFrom !== undefined && (s.request.runs !== undefined || t.extendedFrom >= runs))
     return false;
-  if ((t.extendedFrom ?? runs) !== start || runs < 3 || runs > 100) return false;
+  // A verdict settled early took fewer rounds than planned. It is only possible without a fixed count.
+  if (
+    t.settled &&
+    (s.request.runs !== undefined || t.extendedFrom !== undefined || t.settled.after !== runs)
+  )
+    return false;
+  if ((t.extendedFrom ?? t.settled?.planned ?? runs) !== start || runs < 3 || runs > 100) return false;
   const close = (x: number, y: number) => positive(y) && Math.abs(x - y) <= 1e-10 * Math.max(x, y);
   return (
     t.minGain === (s.request.gain ?? s.scan.gain) &&
@@ -173,12 +181,10 @@ function consistent(s: Session, t: Timing) {
     close(t.before, median(t.samples.base)) &&
     close(t.after, median(t.samples.trial)) &&
     close(t.speedup, t.before / t.after) &&
-    (t.recheck === undefined || t.recheck.agrees === true)
+    (t.recheck === undefined || t.recheck.agrees === true) &&
+    // A stored round count must be the one the saved runs give.
+    (t.paired === undefined || recountRounds(t)?.matches === true)
   );
-}
-
-function sameObjective(a: Objective | undefined, b: Objective) {
-  return a?.goal === b.goal && a.slowdown === b.slowdown && sameCaps(a, b);
 }
 
 // Only the latest measured result counts. In particular a rejected build,
@@ -225,7 +231,9 @@ function evidence(s: Session, a: Attempt, desired: Objective, since: number, unt
   if (limits?.status === 'exceeded') return status === 'rejected' ? status : undefined;
   const clears = (low: number, noise: number) => low > Math.max(1 + noise, 1 / (1 - t.minGain));
   if (goal === 'speed' || goal === 'balanced') {
-    if (status === 'keep' && clears(t.low, t.noise)) return status;
+    // A change kept on the rounds it won counts too, once the count is confirmed from the runs.
+    const rounds = t.paired?.proves ? recountRounds(t) : undefined;
+    if (status === 'keep' && (clears(t.low, t.noise) || (rounds?.proves && rounds.matches))) return status;
     if (status === 'rejected' && t.high < 1 / (1 + t.noise)) return status;
   } else {
     if (slowdown === undefined) return;

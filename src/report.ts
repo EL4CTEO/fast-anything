@@ -2,18 +2,31 @@ import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename } from 'node:path';
-import { trialName, uncertainTiming, replayLabel, replayTitle, sensitivity } from './meta.js';
+import {
+  commandLabel,
+  replayLabel,
+  replayWarning,
+  timingWarning,
+  replayTitle,
+  scopeId,
+  sensitivity,
+  subject,
+  trialName,
+  uncertainTiming,
+  wholeFile,
+} from './meta.js';
 import { recheckLabel } from './calibration.js';
-import { rankedTradeoffs } from './optimizer.js';
+import { choose, rankedTradeoffs } from './optimizer.js';
+import { confirmationText } from './confirmation.js';
+import { coverageText } from './engine/coverage.js';
 import { explainTradeoffs } from './decision.js';
 import { architecture } from './architecture.js';
-import { consistentReview, passedReview } from './checks/binding.js';
 import { limitText } from './limits.js';
 import { distribution, distributionStyle } from './report-timing.js';
 import { labels, measuredRows, memoryScope, targetMetric } from './measurements.js';
 import { opportunity, priorities, costName, outputWarnings } from './insights.js';
 import { atomic, clean } from './system.js';
-import { symbolId, type Attempt, type Session } from './model.js';
+import type { Attempt, Session } from './model.js';
 const esc = (x: unknown) =>
   clean(String(x))
     .replaceAll('&', '&amp;')
@@ -106,12 +119,14 @@ function targetDetails(a: Attempt) {
   const evidence = a.result?.replay?.targets ?? [];
   return [{ focus: a.focus, runtime: a.runtime, rewrite: a.choice.rewrite }, ...(a.additional ?? [])]
     .map((row) => {
-      const name = symbolId(row.focus);
+      const name = scopeId(row.focus);
       const counts = evidence.find((x) => x.source === name)?.counts;
-      const built = row.runtime ? `<div>Executed as <code>${esc(symbolId(row.runtime))}</code></div>` : '';
+      const built = row.runtime ? `<div>Executed as <code>${esc(scopeId(row.runtime))}</code></div>` : '';
       const explanation =
         a.implementation === 'custom' || a.implementation === 'editor'
-          ? 'Custom implementation. Review the saved patch for the exact change.'
+          ? a.patch
+            ? 'Custom implementation. Review the saved patch for the exact change.'
+            : 'No patch saved for this attempt.'
           : (row.rewrite?.reason ?? a.choice.reason);
       const proof = counts
         ? `<div class="tested">${counts.recorded} recorded calls · ${counts.heldOut} held out · ${counts.generated} generated${counts.skipped ? ' · ' + counts.skipped + ' skipped' : ''}</div>`
@@ -120,28 +135,32 @@ function targetDetails(a: Attempt) {
     })
     .join('');
 }
+function deliveryStatus(s: Session) {
+  if (s.delivery)
+    return 'Interrupted ' + s.delivery.operation + '. Run undo to recover the original files.';
+  return s.applied ? 'Applied ' + s.applied : s.undone ? 'Original files restored' : undefined;
+}
 function summary(s: Session, trial: Attempt | undefined, verified: boolean) {
   const replay = trial?.result?.replay,
     checks = trial?.result?.checks ?? [];
   const values = trial?.result?.timing;
-  const current = s.applied
-    ? 'Applied ' + s.applied
-    : s.undone
-      ? 'Original files restored'
-      : verified
-        ? 'Ready for review'
-        : trial?.result
-          ? 'Patch withheld'
-          : 'Original files unchanged';
+  const current =
+    deliveryStatus(s) ??
+    (verified ? 'Ready for review' : trial?.result ? 'Patch withheld' : 'Original files unchanged');
   const lead =
     trial?.implementation === 'custom' || trial?.implementation === 'editor'
-      ? 'Custom change to ' + trial.focus.name
+      ? 'Custom change to ' + subject(trial.focus)
       : (trial?.choice.rewrite?.title ?? trial?.choice.strategy);
+  const unit = trial?.focus.name === wholeFile ? 'files' : 'functions';
   const narrative = !trial
     ? ''
-    : trial.additional?.length
-      ? `${trial.additional.length + 1} functions changed together`
-      : lead;
+    : !trial.result && !trial.patch
+      ? trial.additional?.length
+        ? `Draft for ${trial.additional.length + 1} ${unit}`
+        : 'Draft for ' + subject(trial.focus)
+      : trial.additional?.length
+        ? `${trial.additional.length + 1} ${unit} changed together`
+        : lead;
   const columns = [
     ['Status', current],
     [
@@ -190,12 +209,12 @@ function trialChecks(a: Attempt) {
 const htmlLines = (lines: readonly string[]) => lines.map((line) => '<p>' + esc(line) + '</p>').join('');
 
 export function report(s: Session, dir: string, winner?: string) {
-  const tradeoffs = rankedTradeoffs(s);
+  const tradeoffs = s.delivery ? undefined : rankedTradeoffs(s);
   const decision = tradeoffs && explainTradeoffs(tradeoffs, s.attempts, s.search);
   const structure = architecture(s.scan);
   const experiments =
     structure?.opportunities.map((o) => ({
-      title: o.title + ' · ' + symbolId(o.focus),
+      title: o.title + ' · ' + scopeId(o.focus),
       rows: [
         (o.basis === 'sampled' ? 'Sampled calls' : 'Resolved source') + ' · ' + o.evidence,
         o.experiment,
@@ -203,30 +222,40 @@ export function report(s: Session, dir: string, winner?: string) {
         o.validation,
       ],
     })) ?? [];
-  const valid = consistentReview(s) && (!tradeoffs || tradeoffs.preferred === winner);
-  const a = valid
-    ? s.attempts.find(
-        (a) =>
-          a.id === winner &&
-          a.result?.status === 'keep' &&
-          a.result.timing &&
-          passedReview(s.reviewPlan, a),
-      )
-    : undefined;
+  // A stale caller-supplied ID must not override the same eligibility
+  // checks used by selection and delivery.
+  const valid = winner && !s.delivery && (tradeoffs ? tradeoffs.preferred : choose(s)?.id) === winner;
+  const a = valid ? s.attempts.find((a) => a.id === winner) : undefined;
+  const warning = replayWarning(a?.result);
+  const interference = timingWarning(a?.result);
+  const warnings = outputWarnings(s.scan);
+  if (warning) warnings.push(warning);
+  if (interference) warnings.push(interference);
   const current = s.attempts.find((x) => x.id === s.currentAttempt) ?? s.attempts.at(-1);
   const active = s.attempts.filter((x) => !s.comparison || s.comparison.includes(x.id));
   const lead = tradeoffs?.frontier[0]?.id;
   const featured =
+    (s.delivery && s.attempts.find((x) => x.id === s.delivery?.attempt)) ??
     a ??
     active.find((x) => x.id === lead) ??
     (current?.result ? current : (active.findLast((x) => x.result) ?? current));
+  const wholeOnly =
+    featured?.result?.level === 'workload' && s.scan.level === 'replay'
+      ? 'Whole-workload verification. No per-call replay or write trace.'
+      : undefined;
   const choiceLines = decision
     ? [...decision.measurements, ...decision.details, ...(decision.stop ? [decision.stop] : [])]
     : [];
   const reviewed = s.reviewPlan
     ? ['Plan · ' + s.reviewPlan.checks, 'SHA-256 · ' + s.reviewPlan.planHash]
     : [];
-  const proofLines = [...reviewed, ...(featured ? trialChecks(featured) : [])];
+  const proofLines = [
+    ...(featured?.result?.fallback ? [featured.result.fallback] : []),
+    ...(s.search?.coverage ? [coverageText(s.search.coverage)] : []),
+    ...(s.confirmation && !s.delivery ? [confirmationText(s.confirmation, a?.id)] : []),
+    ...reviewed,
+    ...(featured ? trialChecks(featured) : []),
+  ];
   if (s.reviewPlan && !featured?.result?.suite) proofLines.push('No complete plan result for this trial.');
   const measured = featured?.result?.timing;
   const resources = measuredRows(measured);
@@ -266,8 +295,9 @@ export function report(s: Session, dir: string, winner?: string) {
             ? 'Prepared'
             : 'Baseline';
   const uncertain = uncertainTiming(featured?.result);
-  const note =
-    state === 'keep' && !a
+  const note = s.delivery
+    ? undefined
+    : state === 'keep' && !a
       ? (decision?.headline ?? 'This trial is outside the current comparison.')
       : uncertain
         ? uncertain.promising
@@ -339,7 +369,10 @@ export function report(s: Session, dir: string, winner?: string) {
     .map((x) => {
       const r = x.result,
         p = r?.replay;
-      return `<details><summary>${esc(x.id + '  /  ' + symbolId(x.focus) + '  /  ' + trialName(x))}</summary><p>${esc(uncertainTiming(r)?.message ?? r?.reason ?? 'Awaiting implementation or verification')}</p> ${r?.observed ? `<p>Standard output ${esc(r.observed.stdout)} · ${r.observed.files} output files · ${r.observed.state} state checks</p>` : ''}${p?.adapter ? `<code>${esc(replayLabel(p))} · ${esc(r?.checks?.join(', ') || 'no project checks configured')}</code>` : p ? `<code>${p.recorded} recorded (${p.heldOut} held out) · ${p.generated} generated · ${p.skipped} skipped · ${p.mutants ? p.caught + '/' + p.mutants + ' planted errors caught · ' : ''}${r?.writes} observed writes · ${esc(r?.checks?.join(', ') || 'no project checks configured')}</code>` : ''}${
+      // The winner's coverage warning is already next to the verdict.
+      let reason = uncertainTiming(r)?.message ?? r?.reason ?? 'Awaiting implementation or verification';
+      if (x === a && warning) reason = reason.replace(warning, '').trimEnd();
+      return `<details><summary>${esc(x.id + '  /  ' + scopeId(x.focus) + '  /  ' + trialName(x))}</summary><p>${esc(reason)}</p> ${r?.observed ? `<p>Standard output ${esc(r.observed.stdout)} · ${r.observed.files} output files · ${r.observed.state} state checks</p>` : ''}${p?.adapter ? `<code>${esc(replayLabel(p))} · ${esc(r?.checks?.join(', ') || 'no project checks configured')}</code>` : p ? `<code>${p.recorded} recorded (${p.heldOut} held out) · ${p.generated} generated · ${p.skipped} skipped · ${p.mutants ? p.caught + '/' + p.mutants + ' planted errors caught · ' : ''}${r?.writes} observed writes · ${esc(r?.checks?.join(', ') || 'no project checks configured')}</code>` : ''}${
         r?.timing
           ? Object.entries(r.timing.samples)
               .map(
@@ -352,7 +385,7 @@ export function report(s: Session, dir: string, winner?: string) {
               )
               .join('')
           : ''
-      }${x.id === featured?.id ? '' : htmlLines(trialChecks(x))}${r?.timing?.recheck ? '<p>' + esc(recheckLabel(r.timing.recheck)) + '</p>' : ''}${(r?.timing?.limits?.checks ?? []).map((c) => '<p>' + esc(limitText(c)) + '</p>').join('')}${sensitivity(
+      }${x.id === featured?.id ? '' : htmlLines(trialChecks(x))}${r?.timing?.recheck ? '<p>' + esc(recheckLabel(r.timing.recheck, r.timing)) + '</p>' : ''}${(r?.timing?.limits?.checks ?? []).map((c) => '<p>' + esc(limitText(c)) + '</p>').join('')}${sensitivity(
         p,
       )
         .map((line) => '<p class="raw">' + esc(line) + '</p>')
@@ -385,16 +418,14 @@ export function report(s: Session, dir: string, winner?: string) {
   const doc = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-${digest}'; style-src 'unsafe-inline'">
 <title>${esc(title)} · Fast Anything</title><style>${style}${distributionStyle}</style>
 <header>${mark}<small>Performance report  &nbsp; / &nbsp;  ${esc(s.created.slice(0, 10))}</small></header>
-<div class="hero"><div><small>${esc(title)} &nbsp; / &nbsp; ${esc(s.scan.workload === 'adhoc' ? 'Custom command' : s.scan.workload)}</small><h1>${esc(featured?.additional?.length ? 'Combined changes' : (featured?.focus.name ?? 'Profile'))}</h1><code class="command">${esc(s.scan.command)}</code></div>
+<div class="hero"><div><small>${esc(title)} &nbsp; / &nbsp; ${esc(s.scan.workload === 'adhoc' ? 'Custom command' : s.scan.workload)}</small><h1>${esc(featured?.additional?.length ? (featured.result || featured.patch ? 'Combined changes' : 'Combined draft') : ((featured && subject(featured.focus)) ?? 'Profile'))}</h1><code class="command">${esc(commandLabel(s.scan.command))}</code></div>
 <div><small class="${tone}">${label}</small>
 <em class="${a ? '' : tone}">${esc(headline)}</em>
 <p>${esc(caption)}</p></div></div>
 ${summaryView.facts}
 ${note && !a ? `<p class="result-note">${esc(note)}</p>` : ''}
-<p>${s.scan.callReplay ? replayTitle(s.scan.callReplay.adapter) + ' available for ' + esc(symbolId(s.scan.callReplay.target)) + '. Each trial lists the checks it passed. No write trace.' : s.scan.level === 'workload' ? 'Whole-workload evidence only. Source files are unranked. No per-call replay or write trace.' : s.scan.level === 'profile' ? 'Function profile with whole-workload verification. No per-call replay or write trace.' : 'Function replay and whole-workload verification.'}</p>
-${outputWarnings(s.scan)
-  .map((w) => '<p><strong>' + esc(w) + '</strong></p>')
-  .join('')}
+<p>${wholeOnly ?? (s.scan.callReplay ? replayTitle(s.scan.callReplay.adapter) + ' available for ' + esc(scopeId(s.scan.callReplay.target)) + '. Each trial lists the checks it passed. No write trace.' : s.scan.level === 'workload' ? 'Whole-workload evidence only. Source files are unranked. No per-call replay or write trace.' : s.scan.level === 'profile' ? 'Function profile with whole-workload verification. No per-call replay or write trace.' : 'Function replay and whole-workload verification.')}</p>
+${warnings.map((w) => '<p><strong>' + esc(w) + '</strong></p>').join('')}
 <nav aria-label="Report sections"><a href="#runtime">Runtime</a>
 ${resources.length ? '<a href="#resources">Resources</a>' : ''}
 ${summaryView.change ? '<a href="#change">Change</a>' : ''}
@@ -437,7 +468,7 @@ ${s.scan.hot
   .map((h) =>
     s.scan.level === 'workload'
       ? '<p><code>' + esc(h.symbol.file) + '</code></p>'
-      : track(symbolId(h.symbol), h.self, h.share),
+      : track(scopeId(h.symbol), h.self, h.share),
   )
   .join('')}</section>
 <footer>${esc(s.id)} · Observations apply to this workload and these cases. They cannot establish equivalence for all inputs.</footer>
@@ -450,6 +481,9 @@ ${s.scan.hot
       {
         schema: 1,
         session: s.id,
+        delivery: s.delivery,
+        applied: s.applied,
+        undone: s.undone,
         winner: a?.id,
         featured: featured?.id,
         level: s.scan.level,
@@ -457,6 +491,8 @@ ${s.scan.hot
         phases: s.scan.phases,
         index: s.scan.index,
         search: s.search,
+        objective: s.objective,
+        confirmation: s.confirmation,
         currentAttempt: s.currentAttempt,
         reviewPlan: s.reviewPlan,
         tradeoffs,
@@ -467,7 +503,7 @@ ${s.scan.hot
         quick: !!s.scan.quick,
         stdoutChecks: s.scan.stdoutChecks,
         stdoutPolicy: s.scan.stdoutPolicy,
-        warnings: outputWarnings(s.scan),
+        warnings,
         opportunities,
         attempts: s.attempts,
       },
@@ -475,24 +511,21 @@ ${s.scan.hot
       2,
     ),
   );
-  // Entities keep punctuation literal without exposing delimiters to the table parser.
-  const md = (str: string) =>
-    esc(str.replace(/\r\n?|\n/g, ' ')).replace(
-      /[\\|`*~[\]]|(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/gu,
-      (ch) => '&#' + ch.charCodeAt(0) + ';',
-    );
+  const md = (str: string) => esc(str).replaceAll('|', '\\|').replaceAll('\n', ' ');
+  const delivered = deliveryStatus(s);
   atomic(
     join(dir, 'PROOF.md'),
     [
       '# Fast Anything · ' + md(title),
       '',
       'Workload  ' + md(s.scan.command),
-      ...outputWarnings(s.scan).map((w) => '> ' + md(w)),
+      ...(delivered ? ['', 'Status  ' + md(delivered)] : []),
+      ...warnings.map((w) => '> ' + md(w)),
       ...(featured
         ? [
             '',
             ...[featured.focus, ...(featured.additional ?? []).map((h) => h.focus)].map(
-              (h) => '- ' + md(symbolId(h)) + ' (line ' + h.line + ')',
+              (h) => '- ' + md(scopeId(h)) + ' (line ' + h.line + ')',
             ),
             '',
             'Project checks  ' +
@@ -515,14 +548,15 @@ ${s.scan.hot
             '',
           ]
         : []),
-      s.scan.callReplay
-        ? replayTitle(s.scan.callReplay.adapter) +
-          ' available for ' +
-          md(symbolId(s.scan.callReplay.target)) +
-          '. No write trace.'
-        : s.scan.level === 'workload' || s.scan.level === 'profile'
-          ? 'Whole-workload verification. No per-call replay or write trace.'
-          : 'Function replay and whole-workload verification.',
+      wholeOnly ??
+        (s.scan.callReplay
+          ? replayTitle(s.scan.callReplay.adapter) +
+            ' available for ' +
+            md(scopeId(s.scan.callReplay.target)) +
+            '. No write trace.'
+          : s.scan.level === 'workload' || s.scan.level === 'profile'
+            ? 'Whole-workload verification. No per-call replay or write trace.'
+            : 'Function replay and whole-workload verification.'),
       '',
       t
         ? '**' + t.speedup.toFixed(2) + '×**  ' + ms(t.before) + ' → ' + ms(t.after) + '  ·  ' + winner
@@ -614,7 +648,7 @@ ${s.scan.hot
       ...s.attempts.flatMap((x) => {
         const lines = sensitivity(x.result?.replay);
         if (x.id !== featured?.id) lines.push(...trialChecks(x));
-        if (x.result?.timing?.recheck) lines.push(recheckLabel(x.result.timing.recheck));
+        if (x.result?.timing?.recheck) lines.push(recheckLabel(x.result.timing.recheck, x.result.timing));
         for (const c of x.result?.timing?.limits?.checks ?? []) lines.push(limitText(c));
         return lines.length
           ? ['### Sensitivity checks for ' + md(x.id), '', ...lines.map((line) => '- ' + md(line)), '']
@@ -640,7 +674,7 @@ ${s.scan.hot
             '',
             ...(scope ? [scope, ''] : []),
             ...opportunities.flatMap((o) => [
-              '- ' + md(symbolId(o.focus)) + ' (line ' + o.focus.line + ') · ' + md(o.evidence),
+              '- ' + md(scopeId(o.focus)) + ' (line ' + o.focus.line + ') · ' + md(o.evidence),
               '  ' + md(o.suggestion) + ' ' + md(o.caution),
             ]),
             '',

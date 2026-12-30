@@ -106,3 +106,27 @@ test('the Python squares algorithm keeps the rest of a CRLF file byte-identical'
   assert.match(edited.slice(prefix.length), /if type\(n\) is int:/);
   assert.equal(edited.match(/if type\(n\) is int:/g)?.length, 1);
 });
+
+test('both squares recipes preserve CRLF inside a replacement between two namesakes', async (t) => {
+  const block = source
+    .slice(0, source.indexOf('def second'))
+    .replace('first', 'squares')
+    .replaceAll('\n', '\r\n');
+  const prefix = '# header\r\n' + block;
+  const suffix = block + '# footer\r\n';
+  for (const choice of [
+    { kind: 'local', strategy: 'algorithm' },
+    { kind: 'port', language: 'cpp', tool: 'g++' },
+  ]) {
+    const root = mkdtempSync(join(tmpdir(), 'fast-anything-recipes-'));
+    t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+    const file = join(root, 'lib.py');
+    writeFileSync(file, prefix + block + suffix);
+    // The focus is line 7, one line before the middle definition.
+    assert.equal(await recipe(root, attempt('squares', choice)), true);
+    const edited = readFileSync(file, 'utf8');
+    assert.ok(edited.startsWith(prefix) && edited.endsWith(suffix));
+    assert.match(edited.slice(prefix.length, -suffix.length), /if type\(n\) is int/);
+    assert.ok(!edited.replaceAll('\r\n', '').includes('\n'));
+  }
+});

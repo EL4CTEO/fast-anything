@@ -14,10 +14,19 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { Engine } from '../dist/engine.js';
+import { withoutTexts } from '../dist/engine/state.js';
+import { issueTitle, subject, symbolId } from '../dist/meta.js';
 import { Vault, git, commit } from '../dist/workspace.js';
 import { snapshot } from '../dist/checkout.js';
 import { packedSnapshot } from '../dist/snapshot.js';
-import { focusContext, opportunity, priorities } from '../dist/insights.js';
+import {
+  focusContext,
+  nothingToEdit,
+  opportunity,
+  overshadowing,
+  priorities,
+  usedLibraries,
+} from '../dist/insights.js';
 import { LiveProgress } from '../dist/progress.js';
 import { columns, plain, sampleBar, location } from '../dist/terminal.js';
 import { plan } from '../dist/planner.js';
@@ -78,6 +87,381 @@ const facts = {
   io: [],
   allocation: null,
 };
+
+test('a function answers for the library calls it makes', () => {
+  const plain = hot('plain', 0.1),
+    caller = hot('caller', 0.02, { charged: 0.3, total: 0.3 });
+  const data = scan([plain, caller]);
+  assert.equal(priorities(data)[0], caller);
+  const insight = opportunity(data, caller);
+  assert.equal(insight.share, 0.3);
+  assert.equal(insight.selfShare, 0.02);
+  assert.match(insight.evidence, /30.0% with the library calls it makes/);
+  assert.doesNotMatch(opportunity(data, plain).evidence, /library calls/);
+});
+
+test('a function that waits for one outside call gets advice on that call, not on its loops', () => {
+  const load = hot('load', 0.3);
+  const data = {
+    ...scan([load]),
+    links: { [symbolId(load.symbol)]: { ...facts, patterns: [{ kind: 'nested-loop', line: 30 }] } },
+  };
+  assert.match(opportunity(data, load).suggestion, /Index repeated lookups/);
+  data.notes = ['main.load spends 97% of its time in os.ReadFile'];
+  data.issues = [issue(load, 'nested-loop', 0.3, ['algorithm'])];
+  const insight = opportunity(data, load);
+  assert.equal(insight.kind, 'hot-compute');
+  assert.equal(
+    insight.suggestion,
+    'Check whether load can call os.ReadFile less often or keep its result.',
+  );
+  assert.match(insight.evidence, /97% of it in os\.ReadFile/);
+  assert.doesNotMatch(insight.evidence, /nested loop/);
+  // Two functions with one name: the note does not say which of them it means.
+  data.hot.push(hot('load', 0.1, { symbol: { file: 'src/other.ts', name: 'load', line: 3 } }));
+  assert.match(opportunity(data, load).suggestion, /Index repeated lookups/);
+});
+
+test('advice starts at the line that takes the time', () => {
+  const work = hot('work', 0.1, {
+    total: 0.6,
+    lines: [
+      [41, 0.5],
+      [33, 0.05],
+    ],
+  });
+  const data = scan([work]);
+  const at = (patterns, sites = []) => {
+    data.links = { [symbolId(work.symbol)]: { ...facts, patterns, sites } };
+    return opportunity(data, work);
+  };
+  assert.match(at([]).suggestion, /^Start at line 41, 50\.0% of the run\./);
+  const call = { line: 41, name: 'overlaps', target: null, loopDepth: 2, awaited: false };
+  assert.match(at([], [call]).suggestion, /Check whether overlaps can run less often inside the loop/);
+  assert.deepEqual(at([], [call]).lines[0], { line: 41, share: 0.5, call: 'overlaps', loopDepth: 2 });
+  // Two calls on one line: neither is blamed.
+  assert.equal(at([], [call, { ...call, name: 'price' }]).lines[0].call, undefined);
+  // A slow pattern on a line without samples is not what is slow. One on the hot line is, wherever it is listed.
+  assert.equal(at([{ kind: 'sort-in-loop', line: 12 }]).kind, 'hot-compute');
+  const two = [
+    { kind: 'sort-in-loop', line: 33 },
+    { kind: 'linear-search-in-loop', line: 41 },
+  ];
+  assert.equal(at(two).kind, 'linear-search-in-loop');
+  // Without lines, or with too few to go by, the pattern is still told.
+  work.lines = [[33, 0.05]];
+  assert.equal(at([{ kind: 'sort-in-loop', line: 12 }]).kind, 'sort-in-loop');
+  delete work.lines;
+  assert.equal(at([{ kind: 'sort-in-loop', line: 12 }]).kind, 'sort-in-loop');
+});
+
+test('advice says what the hot line does where the map knows it', () => {
+  const work = hot('work', 0.1, { total: 0.6, lines: [[41, 0.5]] });
+  const data = scan([work]);
+  const site = (name, more = {}) => ({
+    line: 41,
+    name,
+    target: null,
+    loopDepth: 0,
+    awaited: false,
+    ...more,
+  });
+  const said = (sites, file = 'src/work.ts', io = []) => {
+    work.symbol = { ...work.symbol, file };
+    data.links = { [symbolId(work.symbol)]: { ...facts, patterns: [], sites, io } };
+    return opportunity(data, work).suggestion;
+  };
+  const start = 'Start at line 41, 50.0% of the run. ';
+  assert.equal(
+    said([site('one.query_row', { loopDepth: 1 }), site('r.get')], 'src/main.rs'),
+    start +
+      'It runs a database query on every pass of a loop. Ask for many rows in one query, or keep an answer that repeats.',
+  );
+  assert.equal(
+    said([site('os.ReadFile')], 'meta.go'),
+    start +
+      'It works with files each time it runs. Do it once and keep the result, or handle many files at once.',
+  );
+  for (const [names, file, words] of [
+    [['regexp.MustCompile'], 'a.go', /compiles a regular expression/],
+    [['json.dumps'], 'a.py', /converts data/],
+    [['open'], 'a.py', /works with files/],
+    [['os.stat', 'os.path.lexists'], 'a.py', /works with files/],
+    [['subprocess.run'], 'a.py', /starts a program/],
+    [['fetch'], 'a.ts', /makes a web request/],
+    [['rows.toSorted'], 'a.ts', /It sorts/],
+    [['fmt.Fprintf'], 'a.go', /builds text from a format/],
+    [['array.map', 'join'], 'a.ts', /builds a new list/],
+    [['make'], 'a.go', /allocates new memory/],
+  ])
+    assert.match(
+      said(
+        names.map((n) => site(n)),
+        file,
+      ),
+      words,
+      names[0],
+    );
+  // What was measured there counts whatever the call is called.
+  const io = [{ kind: 'sql', line: 41, count: 900, seconds: 0.2, distinct: 900 }];
+  assert.match(said([site('load')], 'a.ts', io), /runs a database query/);
+  for (const [sites, file] of [
+    // A function of the project is not what its name says.
+    [[site('sorted', { target: 'src/work.ts::sorted' })], 'a.py'],
+    // Its own time is where the line goes, not the list built around it.
+    [[site('array.map'), site('price', { target: 'a.ts::price' })], 'a.ts'],
+    // The same name means something else in another language.
+    [[site('open')], 'a.ts'],
+    [[site('make')], 'a.py'],
+    [[site('this.queryRowHeight')], 'a.ts'],
+    [[site('os.replace')], 'a.go'],
+    [[site('pool.fetch')], 'a.ts'],
+  ])
+    assert.doesNotMatch(said(sites, file), / It (runs|reads|sorts|builds|allocates) /, file);
+  assert.match(said([]), /Check how often it runs and whether each pass is needed/);
+});
+
+test('a cost that is larger than every function is told first', () => {
+  const work = hot('work', 0.12);
+  const data = scan(
+    [work],
+    [issue({ symbol: { file: 'a.py', name: '<module>', line: 1 } }, 'slow-startup', 0.45, [])],
+  );
+  data.issues[0].title = '603ms spent loading libraries before any work starts';
+  data.issues[0].locations = [
+    { file: 'a.py', line: 3, end_line: 3, note: 'loads `heavy` (300ms) at start-up' },
+  ];
+  data.account = [
+    { kind: 'loading', share: 0.45 },
+    { kind: 'outside', share: 0.3 },
+    { kind: 'project', share: 0.24 },
+    { kind: 'collector', share: 0.01 },
+  ];
+  const view = guide({
+    action: 'scan',
+    session: 's',
+    scan: { ...data, opportunities: [opportunity(data, work)] },
+  });
+  assert.match(
+    view.summary,
+    /^Loading modules takes 45% of the run, more than any function\..* Start with work\./,
+  );
+  const text = render(view);
+  assert.match(text, /The whole run[\s\S]*45\.0% +Loading modules[\s\S]*24\.0% +Your functions/);
+  assert.doesNotMatch(text, /Garbage/);
+  assert.match(text, /603ms spent loading[\s\S]*a\.py:3 +loads heavy[\s\S]*First place to look/);
+  data.account = [
+    { kind: 'project', share: 0.9 },
+    { kind: 'loading', share: 0.1 },
+  ];
+  assert.match(guide({ action: 'scan', session: 's', scan: data }).summary, /^Start with work\./);
+});
+
+test('a startup-heavy scan keeps a small function in context without making it the first recommendation', () => {
+  const data = scan([hot('report', 0.008)]);
+  data.account = [{ kind: 'loading', share: 0.7 }];
+  const view = guide({ action: 'scan', session: 's', scan: data });
+  assert.match(view.summary, /^Loading modules takes 70%/);
+  assert.doesNotMatch(view.summary, /Start with report/);
+  assert.ok(view.actions.some((a) => a.command === 'context' && a.args.focus === 'src/shop.ts::report'));
+  data.gain = 0.005;
+  assert.match(guide({ action: 'scan', session: 's', scan: data }).summary, /Start with report/);
+});
+
+test('a library that takes more than any function is named with its caller', () => {
+  const lead = { symbol: { file: 'a.py', name: 'work', line: 1 }, self: 0.1, total: 0.1, share: 0.05 };
+  const scan = (share, name = 'tokens') => ({
+    level: 'replay',
+    seconds: 1,
+    hot: [lead],
+    issues: [],
+    notes: [],
+    account: [{ kind: 'project', share: 0.95 }],
+    libraries: [{ name, share, callers: [{ symbol: { file: 'a.py', name: 'read', line: 9 }, share }] }],
+  });
+  const said = overshadowing(scan(0.31), lead);
+  assert.equal(said.kind, 'library');
+  assert.match(said.text, /tokens takes 31% of the run.*called mostly by read\./);
+  assert.equal(overshadowing(scan(0.06), lead), undefined, 'too small to lead with');
+  assert.deepEqual(usedLibraries(scan(0.06)), [{ name: 'tokens', share: 0.06, caller: 'read' }]);
+  assert.deepEqual(usedLibraries({ hot: [] }), []);
+});
+
+test('a quoted line does not repeat the texts in it', () => {
+  assert.equal(withoutTexts('db.run("select name from users", (id,))'), 'db.run("…", (id,))');
+  assert.equal(withoutTexts('x = a["id"] + "it\'s a \\" secret" + b'), 'x = a["id"] + "…" + b');
+  assert.equal(withoutTexts('rows = db.execute(f"""select secret'), 'rows = db.execute(f"""…');
+  assert.equal(withoutTexts('const q = sql`select ${a} from t`;'), 'const q = sql`…`;');
+  assert.equal(
+    withoutTexts("fn first<'a>(s: &'a str) -> &'a str {"),
+    "fn first<'a>(s: &'a str) -> &'a str {",
+  );
+  assert.equal(withoutTexts('for (const x of rows) n += x.size;'), 'for (const x of rows) n += x.size;');
+});
+
+test('a low cost per call leaves both the call count and the work per call worth checking', () => {
+  const at = (name, line = 1) => ({ file: 'a.py', name, line });
+  const scan = (calls, charged) => ({
+    level: 'replay',
+    seconds: 5,
+    issues: [],
+    notes: [],
+    hot: [
+      {
+        symbol: at('prefix'),
+        self: charged,
+        total: charged,
+        charged,
+        share: 0.05,
+        calls,
+        known: true,
+        pure: true,
+      },
+    ],
+    links: {
+      'a.py::prefix': {
+        callers: [
+          { symbol: at('append'), seconds: 0.02 },
+          { symbol: at('render'), seconds: 0.1 },
+        ],
+        callees: [],
+        effects: [],
+        io: [],
+        sites: [],
+        patterns: [],
+      },
+    },
+  });
+  const often = scan(800_000, 0.16);
+  const said = opportunity(often, often.hot[0]);
+  assert.match(said.evidence, /800,000 calls · about 200 ns each/);
+  assert.match(said.suggestion, /^It runs 800,000 times at about 200 ns each.*from render and append\.$/);
+  assert.match(said.suggestion, /avoid repeated calls or reduce the work per call/);
+  const unknown = opportunity(often, { ...often.hot[0], pure: undefined });
+  assert.doesNotMatch(unknown.suggestion, /avoid repeated calls/);
+  assert.match(unknown.suggestion, /preserving call order/);
+  assert.doesNotMatch(said.suggestion, /saves little|Most of the time/);
+  const large = scan(30_000, 0.6);
+  assert.match(opportunity(large, large.hot[0]).evidence, /about 20\.0 µs each/);
+  assert.doesNotMatch(opportunity(large, large.hot[0]).suggestion, /avoid repeated calls/);
+  large.hot[0].waits = [
+    { command: 'hg', seconds: 0.01, count: 1 },
+    { command: 'git', seconds: 0.4, count: 40 },
+  ];
+  assert.match(opportunity(large, large.hot[0]).evidence, /waits 400 ms for git in 40 runs of it/);
+  const rare = scan(3, 0.1);
+  assert.doesNotMatch(opportunity(rare, rare.hot[0]).evidence, /each/);
+});
+
+test('top-level code is named by its file', () => {
+  const at = (file) => ({ file, name: '<module>', line: 1 });
+  assert.equal(subject(at('step1.py')), 'step1.py');
+  assert.equal(subject({ file: 'a.py', name: 'work', line: 1 }), 'work');
+  const title = '24% of the run goes to converting data (json) in `<module>`';
+  assert.equal(
+    issueTitle({ title, targets: [at('step1.py')] }),
+    '24% of the run goes to converting data (json) in `step1.py`',
+  );
+  assert.equal(issueTitle({ title, targets: [at('a.py'), at('b.py')] }), title, 'no single file to name');
+});
+
+test('a plan gives the facts for keeping the language or porting, and leaves the choice open', () => {
+  const dir = create('decision');
+  mkdirSync(join(dir, 'src'));
+  writeFileSync(join(dir, 'src/shop.ts'), 'export function work(rows) {\n  return rows.length;\n}\n');
+  const tools = { rustc: 'available', go: 'available' };
+  const work = hot('work', 0.5);
+  const data = { ...scan([work]), ports: true };
+  const view = (p) => guide({ action: 'plan', session: 's', scan: data, plan: p });
+
+  const open = plan(data, dir, {}, tools);
+  assert.equal(open.decision.favors, 'open');
+  assert.equal(open.decision.ceiling, 2);
+  assert.ok(open.decision.ports.some((x) => x.language === 'rust'));
+  assert.ok(!open.decision.ports.some((x) => x.language === 'zig'), 'only toolchains that are here');
+  assert.match(view(open).summary, /^Keep \w+ or port this function\./);
+  assert.match(open.decision.ask, /let the user choose/);
+
+  const state = { ...data, hot: [hot('work', 0.5, { pure: false })] };
+  const kept = plan(state, dir, { mode: 'port' }, tools);
+  assert.equal(kept.decision.favors, 'keep');
+  const shown = view(kept);
+  assert.match(shown.summary, /^Keep \w+ first\./);
+  assert.equal(shown.actions[0].args.mode, 'native', 'the same language comes first');
+  assert.match(plain(render(shown)), /Or port to +.*rust/);
+
+  const small = plan({ ...data, hot: [hot('work', 0.06)] }, dir, {}, tools);
+  assert.equal(small.decision.favors, 'keep');
+  for (const o of [{ target: 'rust' }, { mode: 'native' }])
+    assert.equal(plan(data, dir, o, tools).decision, undefined, 'already chosen');
+  assert.equal(plan({ ...data, ports: false }, dir, {}, tools).decision, undefined);
+});
+
+test('recorded inputs of a function too small to matter do not choose where to start', () => {
+  const large = hot('resize', 0.2),
+    small = hot('filter', 0.02);
+  const callReplay = { target: small.symbol, adapter: 'rust', recorded: 16, provided: 0, distinct: 16 };
+  const guided = (rows, replay = callReplay) =>
+    guide({ action: 'scan', session: 's', scan: { ...scan(rows), level: 'profile', callReplay: replay } });
+  const first = guided([small, large]);
+  assert.match(first.summary, /^Start with resize, 20% of the run\. The recorded inputs are for filter,/);
+  assert.equal(first.actions[0].args.focus, symbolId(large.symbol));
+  // What it calls can be worth an edit, a person chose it, or nothing larger is there.
+  for (const guidedHere of [
+    guided([hot('filter', 0.02, { total: 0.3 }), large]),
+    guided([small, large], { ...callReplay, provided: 2 }),
+    guided([small]),
+  ])
+    assert.match(guidedHere.summary, /^An edit to filter will be checked on 16/);
+});
+
+test('a scan without project functions shows where a built program spends its time', () => {
+  const note =
+    'The time goes to functions whose source is not in this project: resize 53%. Scan from the folder that holds it to edit them.';
+  const view = (notes) =>
+    guide({ action: 'scan', session: 's', scan: { ...scan([]), level: 'workload', notes } });
+  assert.match(plain(render(view([note]))).replace(/\s+/g, ' '), /not in this project: resize 53%/);
+  assert.match(plain(render(view([]))), /Try a longer command/);
+});
+
+test('without a function to edit, the scan says where the time is', () => {
+  const outside = (file, name, share) =>
+    hot(name, share, { known: false, symbol: { file, name, line: 1 } });
+  assert.match(nothingToEdit(scan([])), /Try a longer command/);
+  assert.throws(
+    () => focusContext({ ...scan([]), level: 'workload', files: 0 }),
+    /No editable source files were found/,
+  );
+  assert.match(
+    nothingToEdit(scan([outside('yaml/dist/parser.js', 'next', 0.2)])),
+    /in yaml\/dist, .*build output/,
+  );
+  assert.match(
+    nothingToEdit(
+      scan([], [{ kind: 'library-hotspot', title: '42% of the run is spent inside x, mostly in `visit`' }]),
+    ),
+    /^42% of the run is spent inside x, mostly in visit\. No function of your own/,
+  );
+});
+
+test('scan and context explain a hidden compiler or an unmapped bundle before suggesting more work', () => {
+  const note =
+    'Time goes to programs that were not seen from inside: tsc.exe up to 472 ms. Scan such a program on its own to see its functions.';
+  const data = scan([
+    hot('(module)', 0.4, { known: false }),
+    hot('candidate', 0.3, { known: false, sampled: false }),
+    hot('visit', 0.02, { known: false }),
+    hot('format', 0.03, { known: false, symbol: { file: 'runtime/doc.mjs', name: 'format', line: 42 } }),
+  ]);
+  const summary = () => guide({ action: 'scan', session: 's', scan: data }).summary;
+  data.notes.push(note);
+  assert.equal(summary(), note);
+  assert.throws(() => focusContext(data), /tsc\.exe up to 472 ms/);
+  data.notes.length = 0;
+  assert.match(summary(), /runtime\/doc\.mjs::format.*editable source.*--whole/);
+  assert.throws(() => focusContext(data), /runtime\/doc\.mjs::format.*editable source/);
+  assert.match(nothingToEdit(scan(data.hot.slice(0, 2))), /Try a longer command/);
+});
 
 test('a measured CPU region can explain dispersed costs without attributing them to one function', () => {
   const outer = hot('cluster', 0.003, { total: 0.56 }),
@@ -206,6 +590,11 @@ test('context separates sampled edges from static sites, handles emitted modules
   };
   const p = plan(data, temp, {});
   assert.ok(!p.choices.some((c) => c.strategy === 'cache'));
+  const project = create('stateful-port');
+  mkdirSync(join(project, 'src'));
+  writeFileSync(join(project, h.symbol.file), 'export function format() { return this.value; }');
+  const automatic = plan({ ...data, ports: true }, project, {});
+  assert.ok(automatic.choices.every((c) => c.kind === 'local'));
   const c = focusContext(data);
   assert.equal(c.runtime.line, 34);
   assert.match(c.opportunity.suggestion, /lookup at line 43/);
@@ -218,7 +607,7 @@ test('context separates sampled edges from static sites, handles emitted modules
   assert.doesNotMatch(output, /95% interval/);
   const clone = structuredClone(data);
   clone.hot.push({ ...h, symbol: { ...h.symbol, file: 'src/report.ts' } });
-  assert.throws(() => focusContext(clone, 'format'), /Select one/);
+  assert.throws(() => focusContext(clone, 'format'), /--focus format matches 2 measured functions/);
   assert.equal(priorities(scan([{ ...h, symbol: { ...h.symbol, file: 'tests/test.ts' } }])).length, 0);
 });
 
@@ -360,6 +749,44 @@ test('repository benchmark excludes the driver, unknown frames and library code,
   assert.equal(median([100, 400, 200, 300]), 250);
 });
 
+test('a folder outside any repository gets the snapshot that a repository gets', async () => {
+  const files = {
+    '.gitignore': 'private/\n*.log\n',
+    'app.py': 'a\r\nb\n',
+    'src/résumé [1].txt': 'text',
+    'private/x': 'no',
+    'run.log': 'no',
+    '.env': 'no',
+    'target/app': 'no',
+    'node_modules/x/index.js': 'no',
+  };
+  const trees = [];
+  for (const name of ['with-repository', 'plain-folder']) {
+    const root = create(name);
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(root, path, '..'), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    if (name === 'with-repository') git(root, ['init', '-q']);
+    const progress = [];
+    const snap = await new Vault(root).snapshot((line) => progress.push(line));
+    trees.push(git(snap.base, ['ls-tree', '-r', '-z', 'HEAD']));
+    assert.equal(git(snap.base, ['status', '--porcelain']), '');
+    assert.equal(existsSync(join(root, '.git')), name === 'with-repository');
+    // Both take the one import stream, which reports the files it reads.
+    if (process.platform === 'win32') assert.ok(progress.some((line) => line.includes('project files')));
+  }
+  assert.equal(trees[0], trees[1]);
+  assert.equal(trees[1].split('\0').filter(Boolean).length, 3);
+  const nested = create('nested-repository');
+  mkdirSync(join(nested, 'inner'));
+  writeFileSync(join(nested, 'app.py'), '');
+  writeFileSync(join(nested, 'inner', 'a.txt'), '');
+  git(join(nested, 'inner'), ['init', '-q']);
+  commit(join(nested, 'inner'), 'inner');
+  await assert.rejects(new Vault(nested).snapshot(), /narrower project root/);
+});
+
 test('large Windows snapshots preserve dirty working bytes, skipped paths, Unicode, binary data and long paths', async () => {
   const root = create('tree');
   git(root, ['init', '-q']);
@@ -398,7 +825,7 @@ test('large Windows snapshots preserve dirty working bytes, skipped paths, Unico
   assert.equal(git(snap.base, ['rev-parse', 'HEAD^{tree}']).trim(), snap.tree);
   if (process.platform === 'win32') assert.ok(progress.some((s) => s.includes('project files')));
   const second = join(snap.state, 'trial');
-  vault.clone(snap, second);
+  await vault.clone(snap, second);
   assert.deepEqual(readFileSync(join(second, sub, 'binary.dat')), binary);
   const dest = create('other');
   writeFileSync(join(dest, 'secret'), 'unrelated');
@@ -554,4 +981,16 @@ test('a human can read saved evidence while another writer owns the project', as
   });
   assert.equal(writer.hasWriter(), false);
   assert.equal((await reader.execute('status')).outcome, 'measured');
+});
+
+test('a function whose time goes to a library is told to ask less of it', () => {
+  const report = hot('report', 0.9, { lines: [[24, 0.8]] });
+  const data = scan([report]);
+  data.libraries = [{ name: 'rusqlite', share: 0.9, callers: [{ symbol: report.symbol, share: 0.9 }] }];
+  const insight = opportunity(data, report);
+  assert.match(insight.suggestion, /inside rusqlite, from line 24\. Ask less of it/);
+  assert.match(insight.evidence, /90\.0% of the run in rusqlite/);
+  // A small part of what it does: the function's own work is still the thing to look at.
+  data.libraries[0].callers[0].share = 0.2;
+  assert.doesNotMatch(opportunity(data, report).suggestion, /rusqlite/);
 });

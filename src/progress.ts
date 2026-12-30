@@ -16,6 +16,7 @@ import type { Command, Options } from './model.js';
 const jobs: Partial<Record<Command, string>> = {
   check: 'Check the project',
   scan: 'Profile the workload',
+  scale: 'Measure growth with input size',
   verify: 'Verify a change',
   go: 'Test optimizations',
   size: 'Inspect build size',
@@ -25,6 +26,7 @@ const jobs: Partial<Record<Command, string>> = {
   leaks: 'Check memory growth',
   service: 'Measure the service',
   resources: 'Measure resource use',
+  noise: 'Measure run-to-run noise',
   prepare: 'Prepare a copy',
   doctor: 'Check installed tools',
   apply: 'Apply a patch',
@@ -109,7 +111,11 @@ export class LiveProgress {
     this.since = started;
   }
   update(text: string, now = Date.now()) {
-    this.message = plain(text).trim() || 'Working';
+    // The worker's own name for a command typed after --.
+    this.message =
+      plain(text)
+        .trim()
+        .replace(/\badhoc\b/, 'the command') || 'Working';
     const current = phase(this.message.replace(/^[a-f0-9]{7,12} · /, ''));
     if (current && current !== this.stage) {
       if (this.stage) this.history.push(this.stage);

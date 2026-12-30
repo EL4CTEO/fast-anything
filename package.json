@@ -1,6 +1,6 @@
 {
   "name": "@el4cteo/fast-anything",
-  "version": "4.0.1",
+  "version": "4.5.0",
   "description": "Find what is slow in a real command, test a fix in a private copy and ship a verified patch. Keep your language or compare a port.",
   "keywords": [
     "performance",
@@ -29,6 +29,7 @@
   "type": "module",
   "license": "MIT OR Apache-2.0",
   "bin": {
+    "fast": "dist/cli.js",
     "fast-anything": "dist/cli.js"
   },
   "engines": {
@@ -36,7 +37,10 @@
   },
   "files": [
     "dist",
-    "bin",
+    "bin/fa-worker",
+    "bin/fa-worker.exe",
+    "bin/fa-profiler",
+    "bin/fa-profiler.exe",
     "README.md",
     "CHANGELOG.md",
     "LICENSE-*",
@@ -47,6 +51,8 @@
     ".mcp.json",
     "examples",
     "scripts/qa/guard-summary.mjs",
+    "scripts/qa/release-evidence.mjs",
+    "scripts/qa/check-delivery.mjs",
     "scripts/qa/recount.mjs",
     "scripts/qa/feats/validate.mjs",
     "scripts/qa/history",
@@ -56,8 +62,11 @@
     "scripts/qa/feats/count-lines/*.json",
     "scripts/qa/feats/ram/README.md",
     "scripts/qa/feats/ram/*.json",
+    "fast.cmd",
     "fast-anything.cmd",
-    "CONTRIBUTORS.md"
+    "CONTRIBUTORS.md",
+    "!bin/.harness-key",
+    "!dist/.harness-key"
   ],
   "scripts": {
     "brand": "node scripts/brand.mjs",
@@ -67,10 +76,11 @@
     "dev": "node dist/cli.js",
     "test": "npm run build:ts && node --test --test-concurrency=1 tests/*.test.mjs",
     "check": "tsc --noEmit -p tsconfig.json",
+    "test:preflight": "node scripts/qa/test-preflight.mjs",
     "benchmark": "node scripts/qa/benchmarks.mjs",
     "benchmark:repos": "node scripts/qa/corpus/run.mjs",
     "benchmark:v4": "node scripts/qa/corpus/compare-v4.mjs",
-    "evidence:verify": "node scripts/qa/feats/validate.mjs && node scripts/qa/history/report.mjs --verify",
+    "evidence:verify": "node scripts/qa/release-evidence.mjs && node scripts/qa/feats/validate.mjs && node scripts/qa/history/report.mjs --verify",
     "evidence:render": "node scripts/qa/feats/render.mjs",
     "fmt": "prettier --write src tests scripts",
     "prepack": "npm run build",

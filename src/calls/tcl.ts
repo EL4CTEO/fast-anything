@@ -123,7 +123,7 @@ function emit(site: Site, mode: ProbeMode) {
           lappend __fa_probe_parts $__fa_probe_text
       }
       set __fa_probe_before [format {[%s]} [join $__fa_probe_parts ,]]
-      if {[llength $__fa_probe_parts] == ${site.names.length} && [string bytelength $__fa_probe_before] <= 2097152} {
+      if {[llength $__fa_probe_parts] == ${site.names.length} && [::__fa_probe_fits $__fa_probe_before 2097152]} {
           set __fa_probe_value [::${site.binding.name} {*}$__fa_probe_args]
           set __fa_probe_encoded [::__fa_probe_encode $__fa_probe_value 0]
           if {$__fa_probe_encoded ne ""} {
@@ -137,7 +137,7 @@ function emit(site: Site, mode: ProbeMode) {
       set __fa_probe_file [open $::env(FAST_ANYTHING_INPUT) r]
       fconfigure $__fa_probe_file -encoding utf-8 -translation auto
       while {[gets $__fa_probe_file __fa_probe_line] >= 0} {
-          if {[string bytelength $__fa_probe_line] > 2097152} {exit 86}
+          if {![::__fa_probe_fits $__fa_probe_line 2097152]} {exit 86}
           if {[catch {::__fa_probe_read $__fa_probe_line} __fa_probe_args]} {exit 86}
           if {[llength $__fa_probe_args] != ${site.names.length}} {exit 86}
           set __fa_probe_value [::${site.binding.name} {*}$__fa_probe_args]

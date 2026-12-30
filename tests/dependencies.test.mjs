@@ -63,7 +63,7 @@ test('workspace dependencies resolve in each trial and never execute original pa
   const vault = new Vault(root),
     snap = await vault.snapshot();
   const trial = join(snap.state, 'temp');
-  vault.clone(snap, trial);
+  await vault.clone(snap, trial);
   const file = 'packages/items/index.js';
   put(join(trial, file), `export const version='candidate'\n`);
   assert.equal(launch(trial), 'candidate 3');
@@ -98,7 +98,7 @@ test('a checkout preserves file bytes in projects with Git normalization rules',
   const v = new Vault(root),
     snap = await v.snapshot(),
     trial = join(snap.state, 'trial');
-  v.clone(snap, trial);
+  await v.clone(snap, trial);
   assert.deepEqual(readFileSync(join(snap.base, 'lib.ts')), readFileSync(path));
   assert.deepEqual(readFileSync(join(trial, 'lib.ts')), readFileSync(path));
 });
@@ -125,6 +125,6 @@ test('tracked ignored sources keep the latest unstaged bytes while secrets and c
   assert.deepEqual(names, ['package.json', 'src/[active].ts']);
   assert.equal(git(root, ['ls-files', '-s']), before);
   const trial = join(snap.state, 'test-edit');
-  vault.clone(snap, trial);
+  await vault.clone(snap, trial);
   assert.deepEqual(readFileSync(join(trial, 'src', '[active].ts')), readFileSync(path));
 });

@@ -1,5 +1,17 @@
-import type { Hot, Scan, Opportunity, FocusContext, Options, Rewrite, SymbolRef } from './model.js';
-import { symbolId, protectedSource } from './meta.js';
+import type {
+  Hot,
+  HotLine,
+  Scan,
+  Opportunity,
+  FocusContext,
+  Options,
+  Rewrite,
+  SymbolRef,
+} from './model.js';
+import { costly, whole } from './hot-lines.js';
+import { subject, symbolId } from './meta.js';
+export { reach } from './hot-lines.js';
+import { applicationSource, protectedSource } from './languages.js';
 
 const waits = new Set(['n-plus-one', 'sequential-waits', 'repeated-io']);
 const pct = (n: number) => (n * 100).toFixed(1) + '%';
@@ -29,17 +41,32 @@ export function outputWarnings(scan: Scan) {
     );
   return warnings;
 }
-export function cacheable(scan: Scan, h: Hot) {
+// A fingerprint describes the inputs, never the effects of another call.
+// Quick and native profiles can lack a purity verdict altogether.
+export function preserveCalls(scan: Scan, h: Hot) {
+  const facts = factsFor(scan, h);
+  return !!(
+    (scan.level === 'replay' && !scan.quick && h.pure === false) ||
+    h.waits?.length ||
+    facts?.effects.length ||
+    facts?.io.length ||
+    scan.issues.some(
+      (f) =>
+        (waits.has(f.kind) || (f.kind === 'repeated-call' && f.blockers?.length)) &&
+        f.targets.some((t) => matches(h, t) || (h.runtime && symbolId(h.runtime) === symbolId(t))),
+    )
+  );
+}
+function reusable(scan: Scan, h: Hot) {
   return (
     !!h.pure &&
     !scan.quick &&
-    !!h.distinct &&
     !Object.values(scan.stdoutChecks ?? {}).includes(false) &&
-    !factsFor(scan, h)?.effects.length &&
-    !scan.issues.some(
-      (f) => f.kind === 'repeated-call' && f.targets.some((t) => matches(h, t)) && f.blockers?.length,
-    )
+    !preserveCalls(scan, h)
   );
+}
+export function cacheable(scan: Scan, h: Hot) {
+  return !!h.distinct && reusable(scan, h);
 }
 export function issueFor(scan: Scan, h: Hot) {
   const relevant = scan.issues.filter((f) => f.targets.some((t) => matches(h, t)));
@@ -51,6 +78,27 @@ export function issueFor(scan: Scan, h: Hot) {
   );
 }
 
+// The part of the run in a function and in what it called outside the project. A Python function that
+// only calls built-ins has next to no time of its own, and still it is the one that asked for theirs.
+function chargedShare(scan: Scan, h: Hot) {
+  if (!h.charged || h.charged <= h.self) return h.share;
+  const known = h.self > 0 && h.share > 0 ? h : scan.hot.find((x) => x.self > 0 && x.share > 0);
+  if (known) return Math.min(1, Math.max(h.share, (h.charged * known.share) / known.self));
+  // Every project sample may be in an external call. The clean run has a different clock.
+  const wall = scan.profileSeconds;
+  if (
+    scan.level === 'replay' &&
+    h.sampled &&
+    h.self === 0 &&
+    h.share === 0 &&
+    wall &&
+    Number.isFinite(wall) &&
+    h.charged <= h.total &&
+    h.total <= wall
+  )
+    return h.charged / wall;
+  return h.share;
+}
 // Stack totals overlap. Use only a region actually identified by the worker,
 // never a wrapper's raw inclusive time. When the self samples are dispersed
 // across many helpers the enclosing algorithm can be the best place to edit.
@@ -63,10 +111,11 @@ function shareOf(scan: Scan, h: Hot) {
     issue.share > h.share &&
     h.total > h.self &&
     issue.targets.length === 1 &&
-    !scan.hot.some((child) => child !== h && child.known && child.share * 2 >= issue.share)
+    !scan.hot.some((child) => child !== h && child.known && chargedShare(scan, child) * 2 >= issue.share)
   )
     return issue.share;
-  return issue && waits.has(issue.kind) ? Math.max(h.share, issue.share) : h.share;
+  const own = chargedShare(scan, h);
+  return issue && waits.has(issue.kind) ? Math.max(own, issue.share) : own;
 }
 // An allocation can be large even if the operation takes very little time.
 // Prefer edits that remove storage to indexes and caches that add it. This
@@ -89,6 +138,7 @@ const storageEdits = new Set([
   'python-append',
   'python-split-count',
   'python-split-edge',
+  'python-stream',
 ]);
 export const savesStorage = (rule?: Rewrite) => !!rule && storageEdits.has(rule.id);
 
@@ -142,7 +192,7 @@ export function priorities(
 // A runtime may inline a function into its caller: the samples then land on the caller, often the
 // module's own top-level code. A CPU cost that the scan located inside this function counts for it.
 function locatedShare(scan: Scan, h: Hot) {
-  let share = h.share;
+  let share = chargedShare(scan, h);
   for (const issue of scan.issues) {
     if (issue.kind !== 'hot-compute') continue;
     for (const at of issue.locations ?? []) {
@@ -212,8 +262,8 @@ const guidance: Record<string, [string, string]> = {
     'Check duplicate keys, missing rows, transaction boundaries and query counts.',
   ],
   'repeated-io': [
-    'Reuse identical reads within one request, or batch related reads.',
-    'Check freshness, permissions, retries and write ordering before reusing data.',
+    'Test batching independent reads only if it preserves each request and its result.',
+    'Check freshness, permissions, retries and write ordering.',
   ],
   'sequential-waits': [
     'Identify independent waits and test a small concurrency limit.',
@@ -244,8 +294,8 @@ const guidance: Record<string, [string, string]> = {
     'Rerun the affected tests individually and in a different order.',
   ],
   'nested-loop': [
-    'Check whether both loops traverse related collections. Try indexing the inner one once.',
-    'Compare duplicate matches, stable order and the memory cost of the index.',
+    'Index repeated lookups. For grids, hoist invariant work and traverse in storage order.',
+    'Preserve duplicates, stable ordering and floating-point summation order.',
   ],
   'linear-search-in-loop': [
     'Build a lookup once outside the loop and reuse it across iterations.',
@@ -337,10 +387,10 @@ function operationFor(scan: Scan, h: Hot, issue: ReturnType<typeof issueFor>): O
     : 'Trace the work passed to ' +
       name +
       location +
-      '. Check for repeated passes and see whether one traversal can produce all required results.';
+      '. Check whether one pass can replace repeated traversals.';
   const validation = nested
     ? 'Compare every result, including missing matches, ordering, ties, offsets and boundary cases.'
-    : 'Check order, repeated items, empty inputs and shared state. Compare the complete output and peak memory.';
+    : 'Check order, duplicates, empty inputs and shared state. Compare output and peak memory.';
   return {
     profileShare: Math.min(fraction, 1),
     callee: callee.symbol,
@@ -351,22 +401,400 @@ function operationFor(scan: Scan, h: Hot, issue: ReturnType<typeof issueFor>): O
   };
 }
 
+// A profiler that sees the runtime names the one call outside the project that a function mostly waits
+// for ("main.load spends 97% of its time in os.ReadFile"). The shape of the function's own loops says
+// little then. Without a file in the note, a name that two functions share says nothing.
+function mostlyIn(scan: Scan, h: Hot) {
+  if (scan.hot.filter((x) => x.symbol.name === h.symbol.name).length !== 1) return;
+  const found = (scan.notes ?? []).flatMap((note) => {
+    const match = /^(\S+) spends (\d+)% of its time in (\S+)$/.exec(note);
+    return match && match[1]!.endsWith('.' + h.symbol.name) ? [{ share: match[2]!, call: match[3]! }] : [];
+  });
+  return found.length === 1 ? found[0] : undefined;
+}
+const parts: Record<string, string> = {
+  project: 'Your functions, with the libraries they call',
+  loading: 'Loading modules',
+  'top-level': 'Top-level code of your files',
+  collector: 'Garbage collection',
+  idle: 'Waiting',
+  library: 'Library code no function of yours called',
+  runtime: 'Work of the runtime itself',
+  outside: 'Starting and ending the runtime',
+};
+/** Where all of the run went, in words. Parts too small to act on are left out. */
+export const wholeRun = (scan: Scan) =>
+  (scan.account ?? [])
+    .filter((part) => part.share >= 0.02 && parts[part.kind])
+    .map((part) => ({ ...part, title: parts[part.kind]! }));
+const instead: Record<string, string> = {
+  loading: 'Load less, or load it later.',
+  'top-level': 'Separate work in the entry script from module initialization.',
+  collector: 'Look for objects made and dropped in a loop.',
+  idle: 'Look at what the run waits for.',
+  outside: 'Give the command more work before judging its functions.',
+};
+/** The libraries that take a part of the run worth acting on, with the function that uses each most. */
+export const usedLibraries = (scan: Scan) =>
+  (scan.libraries ?? [])
+    .filter((row) => row.share >= 0.05)
+    .slice(0, 3)
+    .map((row) => ({
+      name: row.name,
+      share: row.share,
+      caller: row.callers[0] ? subject(row.callers[0].symbol) : undefined,
+    }));
+/** The part of the run that no edit to a function reaches and that costs more than the best function to edit. */
+export function overshadowing(scan: Scan, lead: Hot) {
+  const part = wholeRun(scan).find((row) => instead[row.kind]);
+  const library = usedLibraries(scan)[0];
+  if (library && library.share >= 0.1 && library.share > Math.max(part?.share ?? 0, lead.share)) {
+    const caller = library.caller ? ' It is called mostly by ' + library.caller + '.' : '';
+    return {
+      kind: 'library',
+      title: library.name,
+      share: library.share,
+      text:
+        'The library ' +
+        library.name +
+        ' takes ' +
+        Math.round(library.share * 100) +
+        '% of the run, more than any function of the project.' +
+        caller +
+        ' Profile the work inside each library call and compare compatible alternatives.',
+    };
+  }
+  if (!part || part.share <= shareOf(scan, lead) || part.share < 0.1) return;
+  return {
+    ...part,
+    text:
+      part.title +
+      ' takes ' +
+      Math.round(part.share * 100) +
+      '% of the run, more than any function. ' +
+      instead[part.kind],
+  };
+}
+function hotLines(scan: Scan, h: Hot): HotLine[] {
+  const sites = factsFor(scan, h)?.sites ?? [];
+  return (h.lines ?? []).slice(0, 3).map(([line, share]) => {
+    const calls = sites.filter((s) => s.line === line);
+    // Two calls on a line: the samples do not say which of them it was.
+    const only = calls.length === 1 ? calls[0] : undefined;
+    return {
+      line,
+      share,
+      ...(only ? { call: only.name, loopDepth: only.loopDepth } : {}),
+      ...(calls.length > 1 ? { calls: [...new Set(calls.map((s) => s.name))].slice(0, 4) } : {}),
+    };
+  });
+}
+/** Thresholds for suggesting that the user check repeated work at call sites. */
+const manyCalls = 20_000;
+const smallCall = 3e-6;
+// Keep partial input evidence out of cacheable(), priorities and rewrite selection.
+// Old sessions might have no prefix or might combine more than one process.
+function countedPrefix(scan: Scan, h: Hot) {
+  const p = h.inputPrefix;
+  if (
+    !p ||
+    h.distinct != null ||
+    !h.calls ||
+    !h.known ||
+    scan.quick ||
+    Object.values(scan.stdoutChecks ?? {}).includes(false) ||
+    !Number.isSafeInteger(h.calls) ||
+    !Number.isSafeInteger(p.calls) ||
+    !Number.isSafeInteger(p.distinct) ||
+    p.calls < 64 ||
+    p.calls >= h.calls ||
+    p.distinct < 1 ||
+    p.distinct > p.calls
+  )
+    return;
+  return p;
+}
+function measuredCallers(scan: Scan, h: Hot) {
+  return [...(factsFor(scan, h)?.callers ?? [])]
+    .filter(
+      (row) =>
+        Number.isFinite(row.seconds) &&
+        row.seconds > 0 &&
+        symbolId(row.symbol) !== symbolId(h.runtime ?? h.symbol) &&
+        !protectedSource(row.symbol.file),
+    )
+    .sort((a, b) => b.seconds - a.seconds);
+}
+
+// Several cheap helpers can point to the same place to avoid work. Report
+// two examples at most, without adding shares or assuming identical inputs
+// across helpers. These observations never participate in rewrite selection.
+export function repeatedInputs(scan: Scan): Scan['repeatedInputs'] {
+  if (!scan.links || scan.level === 'workload' || scan.callReplay || scan.quick || scan.prebuilt) return;
+  const allowed = applicationSource([scan.profileArgv]);
+  const leads = [];
+  for (const h of scan.hot) {
+    if (
+      !h.inputPrefix ||
+      h.sampled === false ||
+      !(h.self > 0) ||
+      !(h.share >= 0.02 && h.share <= 1) ||
+      !h.calls ||
+      h.calls < manyCalls ||
+      h.waits?.length ||
+      protectedSource(h.symbol.file)
+    )
+      continue;
+    const prefix = countedPrefix(scan, h);
+    if (!prefix || prefix.calls < 256 || prefix.distinct * 3 > prefix.calls) continue;
+    if (!reusable(scan, h)) continue;
+    const parent = measuredCallers(scan, h)[0]?.symbol;
+    if (!parent || !allowed(parent.file) || !(parent.line > 0)) continue;
+    leads.push({ parent, h, prefix });
+  }
+  leads.sort((a, b) => b.h.share - a.h.share);
+  const file = leads[0]?.parent.file;
+  if (!file) return;
+  const sites: NonNullable<Scan['repeatedInputs']>['sites'] = [];
+  for (const { parent, h, prefix } of leads) {
+    if (parent.file !== file || sites.some((s) => s.line === parent.line && s.callee === h.symbol.name))
+      continue;
+    sites.push({
+      caller: parent.name,
+      line: parent.line,
+      callee: h.symbol.name,
+      selfShare: Math.round(h.share * 1000) / 1000,
+      firstCalls: prefix.calls,
+      estimatedDistinct: prefix.distinct,
+    });
+    if (sites.length === 2) break;
+  }
+  return { file, sites };
+}
+const words = (names: string[]) =>
+  names.length < 2 ? (names[0] ?? '') : names.slice(0, -1).join(', ') + ' and ' + names.at(-1);
+/** A low cost per call does not bound the savings across all calls. */
+function callAdvice(
+  scan: Scan,
+  h: Hot,
+  prefix: Hot['inputPrefix'],
+): { each: string; text: string } | undefined {
+  if (!h.calls || h.calls < manyCalls || h.sampled === false) return;
+  const each = Math.max(h.charged ?? 0, h.self) / h.calls;
+  if (!(each > 0)) return;
+  const time = each >= 1e-6 ? (each * 1e6).toFixed(1) + ' µs' : Math.max(Math.round(each * 1e9), 1) + ' ns';
+  // Where most of the time is spent below it, the work there is the thing to look at.
+  if (each > smallCall || shareOf(scan, h) > chargedShare(scan, h) * 1.5) return { each: time, text: '' };
+  const callers = measuredCallers(scan, h);
+  const reuse = reusable(scan, h);
+  if (reuse && prefix && prefix.distinct * 3 <= prefix.calls) {
+    const parent = callers[0]?.symbol;
+    const where = parent ? ' in ' + symbolId(parent) : ' at the caller';
+    return {
+      each: time,
+      text:
+        'Inputs repeat early. Check if that holds later. Try computing once per item' +
+        where +
+        ' only if state and side effects allow it.',
+    };
+  }
+  const from = callers.length
+    ? ' Check calls from ' + words(callers.slice(0, 2).map((row) => subject(row.symbol))) + '.'
+    : '';
+  return {
+    each: time,
+    text:
+      'It runs ' +
+      label(h.calls) +
+      ' times at about ' +
+      time +
+      (reuse
+        ? ' each. Check whether you can avoid repeated calls or reduce the work per call.'
+        : ' each. Reduce the work within each call while preserving call order.') +
+      from,
+  };
+}
+// What the work on a line is, and what to try about it.
+type Deed = [does: string, instead: string];
+const deeds = {
+  query: ['runs a database query', 'Ask for many rows in one query, or keep an answer that repeats.'],
+  request: ['makes a web request', 'Ask for many items in one request, or keep an answer that repeats.'],
+  files: ['works with files', 'Do it once and keep the result, or handle many files at once.'],
+  program: ['starts a program', 'Start it once and hand it many items.'],
+  regex: [
+    'compiles a regular expression',
+    'Reuse a compiled expression only for fixed patterns and flags. Preserve match state.',
+  ],
+  encode: ['converts data to or from text', 'Convert once and pass the result on.'],
+  sort: ['sorts', 'Sort once and keep the order, or pick only the few items that are needed.'],
+  copy: ['copies a whole structure', 'Copy only what changes.'],
+  search: ['searches a list item by item', 'Build a set or a map once when the same list is asked often.'],
+  memory: ['allocates new memory', 'Give it its full size once, or reuse a buffer.'],
+  format: ['builds text from a format', 'Write the parts directly when the format is fixed.'],
+  list: ['builds a new list', 'Keep the list while its input does not change, or do the work in one pass.'],
+} satisfies Record<string, Deed>;
+// Calls whose name leaves no doubt about what they do. A heavy one says where the time is even next
+// to other calls; a light one only where the line calls no function of the project.
+const byName: [name: RegExp, deed: keyof typeof deeds, heavy: boolean, files?: RegExp][] = [
+  [
+    /(^|\.)(query_row|query_map|QueryRow|QueryRowContext|QueryContext|ExecContext|executemany|fetchone|fetchall)$/,
+    'query',
+    true,
+  ],
+  [
+    /^(os\.(ReadFile|ReadDir|Open|OpenFile|Create|Stat|Lstat|WriteFile)|ioutil\.(ReadFile|ReadDir|WriteFile)|(fs\.)?(readFile|writeFile|appendFile|readdir|stat|lstat|exists|open)Sync|File\.(Read|Write|Open)\w*|(std::)?fs::(read|write|read_to_string|read_dir|metadata)|File::(open|create))$/,
+    'files',
+    true,
+  ],
+  [
+    /^(open|os\.(stat|lstat|listdir|scandir|walk|remove|unlink|rename|replace|makedirs|mkdir)|os\.path\.(exists|lexists|isfile|isdir|getsize|getmtime)|shutil\.\w+)$/,
+    'files',
+    true,
+    /\.py$/,
+  ],
+  [/^subprocess\.(run|call|check_call|check_output|Popen)$/, 'program', true, /\.py$/],
+  [
+    /^(execSync|execFileSync|spawnSync|(child_process|cp)\.(exec|execFile|spawn)Sync|exec\.Command)$/,
+    'program',
+    true,
+  ],
+  [
+    /^(requests\.(get|post|put|patch|delete|head|request)|fetch|http\.(Get|Post|PostForm|Head))$/,
+    'request',
+    true,
+  ],
+  [/^(re\.compile|regexp\.(Must)?Compile(POSIX)?|RegExp|(regex::)?Regex::new)$/, 'regex', true],
+  [
+    /^(JSON\.(parse|stringify)|json\.(loads?|dumps?|Marshal|MarshalIndent|Unmarshal)|pickle\.(loads?|dumps?)|serde_json::(from|to)_\w+)$/,
+    'encode',
+    true,
+  ],
+  [/^(structuredClone|copy\.deepcopy|deepcopy|(_\.)?cloneDeep)$/, 'copy', true],
+  [
+    /^(sorted|sort\.(Slice|SliceStable|Sort|Stable|Strings|Ints|Float64s)|slices\.Sort\w*)$|\.(sort|toSorted|sort_by|sort_by_key|sort_unstable\w*)$/,
+    'sort',
+    false,
+  ],
+  [/^slices\.(Contains|ContainsFunc|Index|IndexFunc)$/, 'search', false],
+  [/^make$/, 'memory', false, /\.go$/],
+  [/^fmt\.(Sprintf|Sprint|Sprintln|Fprintf|Appendf|Errorf)$/, 'format', false],
+  [
+    /^(Array\.from|Object\.(keys|values|entries))$|\.(map|filter|flatMap)$/,
+    'list',
+    false,
+    /\.[cm]?[jt]sx?$/,
+  ],
+];
+const measured: Record<string, keyof typeof deeds> = {
+  sql: 'query',
+  http: 'request',
+  'file-read': 'files',
+  'file-write': 'files',
+  subprocess: 'program',
+};
+/** What the map and the run know a line does: input or output seen there, or a call with a telling name. */
+function deedAt(scan: Scan, h: Hot, line: number) {
+  const facts = factsFor(scan, h);
+  const sites = facts?.sites.filter((s) => s.line === line) ?? [];
+  const inLoop = sites.some((s) => s.loopDepth > 0);
+  const seen = facts?.io.find((op) => op.line === line && Object.hasOwn(measured, op.kind));
+  if (seen) return { deed: deeds[measured[seen.kind]!], inLoop };
+  // A function of the project is not what its name says, and it is likely where the line's time is.
+  const outside = sites.filter((s) => !s.target);
+  const own = sites.length > outside.length;
+  for (const [name, deed, heavy, files] of byName) {
+    if (own && !heavy) continue;
+    if (files && !files.test(h.symbol.file)) continue;
+    if (outside.some((s) => name.test(s.name))) return { deed: deeds[deed], inLoop };
+  }
+}
+// One line that takes most of a function's time is where to look, whatever else the function holds.
+function lineAdvice(scan: Scan, h: Hot, lines: HotLine[]): string | undefined {
+  const [first, second] = lines;
+  if (!first || first.share < whole(h) * 0.4) return;
+  const where = 'Start at line ' + first.line + ', ' + pct(first.share) + ' of the run.';
+  const found = deedAt(scan, h, first.line);
+  if (found) {
+    const [does, instead] = found.deed;
+    const when = found.inLoop ? ' on every pass of a loop. ' : ' each time it runs. ';
+    return where + ' It ' + does + when + instead;
+  }
+  if (first.call)
+    return (
+      where +
+      ' Check whether ' +
+      first.call +
+      (first.loopDepth
+        ? ' can run less often inside the loop or do less each time.'
+        : ' can do less, or be skipped when nothing changed.')
+    );
+  return (
+    where +
+    (second && second.share >= whole(h) * 0.2
+      ? ' Line ' + second.line + ' takes ' + pct(second.share) + '.'
+      : '') +
+    (first.calls ? ' It calls ' + words(first.calls) + '.' : '') +
+    ' Check how often it runs and whether each pass is needed.'
+  );
+}
+/** The library this function's time goes to, when most of it does. */
+function mostlyLibrary(scan: Scan, h: Hot) {
+  const own = shareOf(scan, h);
+  for (const row of scan.libraries ?? []) {
+    const asked = row.callers.find((caller) => matches(h, caller.symbol))?.share ?? 0;
+    if (asked >= 0.1 && asked >= own * 0.6) return { name: row.name, share: asked };
+  }
+}
 export function opportunity(scan: Scan, h: Hot): Opportunity {
   const facts = factsFor(scan, h);
   const issue = issueFor(scan, h);
-  const pattern = facts?.patterns.find((p) => Object.hasOwn(guidance, p.kind));
+  const outside = mostlyIn(scan, h);
+  const said = (kind: string) => !(outside && kind === 'nested-loop');
+  const lines = hotLines(scan, h);
+  const pattern = costly(h, facts?.patterns ?? []).find(
+    (p) => Object.hasOwn(guidance, p.kind) && said(p.kind),
+  );
   const rewrite = !waits.has(issue?.kind ?? '') ? h.rewrites?.[0] : undefined;
-  const specific = issue && !['hot-compute', 'repeated-call'].includes(issue.kind) ? issue : undefined;
-  const kind = specific?.kind ?? pattern?.kind ?? issue?.kind ?? 'hot-compute';
+  const specific =
+    issue && !['hot-compute', 'repeated-call'].includes(issue.kind) && said(issue.kind) ? issue : undefined;
+  const kind = specific?.kind ?? pattern?.kind ?? (issue && said(issue.kind) ? issue.kind : 'hot-compute');
   const share = shareOf(scan, h);
   const operation = operationFor(scan, h, issue);
   const base = h.sampled === false ? 'No CPU samples' : pct(h.share) + ' self time';
   const evidence = [base];
+  const charged = chargedShare(scan, h);
+  if (charged >= h.share + 0.01) evidence.push(pct(charged) + ' with the library calls it makes');
+  if (outside) evidence.push(outside.share + '% of it in ' + outside.call);
   if (operation) {
     evidence.unshift(pct(operation.profileShare) + ' of samples including callees');
     evidence.push(pct(operation.calleeShare) + ' through ' + operation.callee.name);
-  } else if (issue?.kind === 'hot-compute' && share > h.share)
+  } else if (issue?.kind === 'hot-compute' && share > charged)
     evidence.unshift(pct(share) + ' in this operation including the functions it calls');
+  // A measured region can point to a useful caller with almost no local work.
+  const wall = scan.profileSeconds;
+  if (
+    issue?.kind === 'hot-compute' &&
+    share > charged &&
+    share > scan.gain &&
+    charged < scan.gain &&
+    !rewrite &&
+    scan.level === 'replay' &&
+    !scan.quick &&
+    !scan.prebuilt &&
+    !scan.callReplay &&
+    scan.stdoutChecks?.profile === true &&
+    !Object.values(scan.stdoutChecks).includes(false) &&
+    h.sampled &&
+    h.charged != null &&
+    wall &&
+    Number.isFinite(wall) &&
+    h.self >= 0 &&
+    h.self <= h.charged &&
+    h.charged <= h.total &&
+    h.total <= wall &&
+    h.charged / wall < scan.gain
+  )
+    evidence.push('Local and library samples below ' + pct(scan.gain) + ' target. Trace callees first');
   if (specific && waits.has(kind)) evidence.push(pct(issue!.share) + ' in the measured wait pattern');
   else if (pattern && !specific)
     evidence.push(pattern.kind.replaceAll('-', ' ') + ' at line ' + pattern.line);
@@ -380,6 +808,24 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
             (h.distinct === 1 ? ' distinct argument set' : ' distinct argument sets')
           : ''),
     );
+  const prefix = countedPrefix(scan, h);
+  if (prefix)
+    evidence.push(
+      '~' + label(prefix.distinct) + ' distinct inputs in first ' + label(prefix.calls) + ' calls',
+    );
+  const often = callAdvice(scan, h, prefix);
+  if (often) evidence.push('about ' + often.each + ' each');
+  const library = outside || often?.text ? undefined : mostlyLibrary(scan, h);
+  if (library) evidence.push(pct(library.share) + ' of the run in ' + library.name);
+  const wait = h.waits?.toSorted((a, b) => b.seconds - a.seconds)[0];
+  if (wait)
+    evidence.push(
+      'waits ' +
+        Math.round(wait.seconds * 1000) +
+        ' ms for ' +
+        wait.command +
+        (wait.count > 1 ? ' in ' + label(wait.count) + ' runs of it' : ''),
+    );
   if (facts?.allocation) evidence.push(label(facts.allocation.bytes) + ' bytes attributed');
   const op = facts?.io[0];
   if (op)
@@ -387,41 +833,181 @@ export function opportunity(scan: Scan, h: Hot): Opportunity {
       label(op.count) + ' ' + op.kind + ' operations · ' + Math.round(op.seconds * 1000) + ' ms',
     );
   const site = facts?.sites.find((s) => s.loopDepth);
+  const measured = {
+    focus: h.symbol,
+    kind,
+    share,
+    selfShare: h.share,
+    evidence: evidence.join(' · '),
+    ...(lines.length ? { lines } : {}),
+  };
+  // Line, library and nested-loop advice can also suggest skipping calls.
+  // Keep the measurements and any resolved edge, but respect observable work.
+  if (!waits.has(kind) && kind !== 'memory-churn' && preserveCalls(scan, h)) {
+    const first = lines[0];
+    const deed = first && deedAt(scan, h, first.line)?.deed[0];
+    const location = first
+      ? 'Line ' + first.line + ' accounts for ' + pct(first.share) + ' of the run. '
+      : site
+        ? 'Inspect ' + site.name + ' at line ' + site.line + '. '
+        : '';
+    const call = first?.call;
+    const trace = first?.calls
+      ? 'Measure the calls on this line separately.'
+      : call && call.length <= 80 && /^[\w.$]+$/.test(call)
+        ? 'Trace ' +
+          call +
+          (first.loopDepth
+            ? ' inside the loop. Separate setup from per-item work.'
+            : '. Check the cost of preparing its inputs.')
+        : deed
+          ? 'Check how much data each call handles.'
+          : undefined;
+    // A targeted rewrite may still be safe, but it does not license skipping
+    // a separate call shown by the measured edge in the agent's diagnosis.
+    const advice =
+      [deed && 'It ' + deed + '.', trace, often?.text].filter(Boolean).join(' ') ||
+      'Reduce the work within each call.';
+    const suggestion = rewrite?.reason ?? location + advice;
+    const caution = 'Preserve the number and order of calls, state changes and errors.';
+    return {
+      ...measured,
+      suggestion,
+      caution,
+      rewrite,
+      operation: operation && { ...operation, experiment: suggestion, validation: caution },
+    };
+  }
+  const start = lineAdvice(scan, h, lines);
   const timer =
     kind === 'sequential-waits' && !!facts?.io.length && facts.io.every((op) => op.kind === 'sleep');
+  const first = lines[0];
+  const inLibrary =
+    library && !specific && !pattern
+      ? 'Most of its time is inside ' +
+        library.name +
+        (first ? ', from line ' + first.line : '') +
+        '. Ask less of it: fewer calls, one call for many items, or a cheaper request.'
+      : undefined;
   const [suggestion, caution] = timer
     ? [
         'Check why each iteration waits. Overlap only independent work if the delay is incidental.',
         'Keep deliberate pacing, backoff and rate limits. Preserve cancellation and completion order.',
       ]
-    : (guidance[kind] ?? [
-        site
-          ? 'Check whether ' + site.name + ' at line ' + site.line + ' can run less often inside the loop.'
-          : 'Trace the work in ' +
-            h.symbol.name +
-            ' and compare the number of passes on small and large inputs.',
-        'Compare outputs and side effects on empty, repeated and boundary inputs.',
-      ]);
+    : outside && !specific && !pattern
+      ? [
+          'Check whether ' +
+            subject(h.symbol) +
+            ' can call ' +
+            outside.call +
+            ' less often or keep its result.',
+          'Reuse a result only while what it was read from cannot change.',
+        ]
+      : (guidance[kind] ?? [
+          (often?.text || undefined) ??
+            start ??
+            (site
+              ? 'Check whether ' +
+                site.name +
+                ' at line ' +
+                site.line +
+                ' can run less often inside the loop.'
+              : 'Trace the work in ' +
+                subject(h.symbol) +
+                ' and compare the number of passes on small and large inputs.'),
+          'Compare outputs and side effects on empty, repeated and boundary inputs.',
+        ]);
   return {
-    focus: h.symbol,
+    ...measured,
     operation,
-    kind,
-    share,
-    selfShare: h.share,
-    evidence: evidence.join(' · '),
     suggestion:
       !specific && rewrite
         ? rewrite.reason
         : operation
           ? operation.experiment
-          : issue?.kind === 'hot-compute' && share > h.share
-            ? 'Trace the work below ' +
-              h.symbol.name +
-              '. Look for repeated passes over the same data before changing a single helper.'
-            : suggestion,
+          : inLibrary
+            ? inLibrary
+            : issue?.kind === 'hot-compute' && share > charged && !often?.text
+              ? (start ? start + ' ' : '') +
+                'Trace the work below ' +
+                subject(h.symbol) +
+                '. Look for repeated passes over the same data before changing a single helper.'
+              : suggestion,
     caution: operation && !specific && !pattern ? operation.validation : caution,
     rewrite,
   };
+}
+/**
+ * What to say when no measured function can be edited here. "Use a longer command" is wrong advice when
+ * the time is known and lies in a library or in files a build writes.
+ */
+export function nothingToEdit(scan: Scan) {
+  if (scan.level === 'workload' && !scan.hot.length && scan.files === 0)
+    return 'Only the whole command was measured. No editable source files were found. Scan from the project that contains the source.';
+  const sampled = scan.hot.filter(
+    (h) => h.sampled !== false && h.share > 0 && !/^[<(]/.test(h.symbol.name),
+  );
+  const output = sampled.filter((h) => !h.known && /(?:^|\/)(?:dist|build|out|lib)\//.test(h.symbol.file));
+  const share = output.reduce((sum, h) => sum + h.share, 0);
+  if (share >= 0.05) {
+    const file = output[0]!.symbol.file;
+    const folder = /^(?:.*?\/)?(?:dist|build|out|lib)(?=\/)/.exec(file)![0];
+    return (
+      'The measured functions are in ' +
+      folder +
+      ', which is build output. The list shows where the time goes. To test a change, scan the project that holds their source, with its build under [checks] in fast.toml.'
+    );
+  }
+  const library = scan.issues.find((issue) => issue.kind === 'library-hotspot');
+  if (library)
+    return (
+      library.title.replaceAll('`', '') +
+      '. No function of your own takes time worth an edit. Look at how often the library is called and with what.'
+    );
+  // The worker groups waits across call sites, even when a caller has no CPU samples.
+  const child = scan.notes?.find((note) =>
+    note.startsWith('Time goes to programs that were not seen from inside:'),
+  );
+  if (child) return child;
+  const unmapped = sampled.filter((h) => !h.known).sort((a, b) => b.share - a.share)[0];
+  if (unmapped)
+    return (
+      'The profiler sampled ' +
+      symbolId(unmapped.symbol) +
+      ' but could not match it to editable source. Check whether the command runs a bundle or generated code. Try scanning the original source or use --whole to compare the entire command.'
+    );
+  return 'This scan measured no function that can be edited. Try a longer command that exercises application code.';
+}
+/**
+ * Why a function could not be chosen, with the names the scan did measure. A person who mistyped a name
+ * reads the right spelling here and does not have to run the scan again to find it.
+ */
+export function focusProblem(scan: Scan, focus: string | undefined, found: number) {
+  const names = [
+    ...new Set(
+      priorities(scan)
+        .filter((h) => h.known && !protectedSource(h.symbol.file))
+        .map((h) => symbolId(h.symbol)),
+    ),
+  ];
+  const measured = names.length
+    ? ' Measured here: ' +
+      names.slice(0, 5).join(', ') +
+      (names.length > 5 ? ' and ' + (names.length - 5) + ' more.' : '.')
+    : ' ' + nothingToEdit(scan);
+  if (!focus) return 'No measured function can be chosen from this scan.' + measured;
+  if (found > 1)
+    return (
+      '--focus ' +
+      focus +
+      ' matches ' +
+      found +
+      ' measured functions. Write one as path::function.' +
+      measured
+    );
+  if (found === 1)
+    return '--focus ' + focus + ' is a measured function that cannot be edited here.' + measured;
+  return 'No measured function matches --focus ' + focus + '. Write it as path::function.' + measured;
 }
 export function focusContext(scan: Scan, focus?: string): FocusContext {
   const ranked = priorities(scan);
@@ -435,7 +1021,7 @@ export function focusContext(scan: Scan, focus?: string): FocusContext {
     : ranked.slice(0, 1);
   const h = rows[0];
   if (rows.length !== 1 || !h?.known || protectedSource(h.symbol.file))
-    throw new Error('Select one measured path::function from scan');
+    throw new Error(focusProblem(scan, focus, rows.length));
   const facts = factsFor(scan, h);
   const constraints = outputWarnings(scan);
   if (scan.quick)
@@ -459,7 +1045,13 @@ export function focusContext(scan: Scan, focus?: string): FocusContext {
   if (facts?.effects.length)
     constraints.push('Preserve observed behavior around ' + facts.effects.join(', ') + '.');
   if (scan.level === 'replay' && h.calls && h.distinct == null && !scan.quick)
-    constraints.push('Only the call count is available. Input diversity could not be estimated.');
+    constraints.push(
+      countedPrefix(scan, h)
+        ? reusable(scan, h)
+          ? 'Input counts cover only the first calls. Check later inputs, state and side effects before reusing work.'
+          : 'Input counts cover only the first calls. Preserve each call and its effects.'
+        : 'Only the call count is available. Input diversity could not be estimated.',
+    );
   if (h.distinct && h.calls && h.calls > h.distinct * 3 && !cacheable(scan, h))
     constraints.push(
       'Repeated arguments alone do not justify caching. Check receiver state, shared data and side effects.',

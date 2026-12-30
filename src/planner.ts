@@ -1,39 +1,36 @@
+import { scopeId, wholeFile } from './meta.js';
 import { architectureBrief } from './architecture.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { executableLookup } from './toolchains.js';
 import { join } from 'node:path';
-import { language, sourceFocus, coverage, manualTarget, protectedSource } from './languages.js';
-import { z } from 'zod';
 import {
-  symbolId,
-  type Choice,
-  type Options,
-  type Plan,
-  type Scan,
-  type Session,
-  type Attempt,
-  type ExtraTarget,
-} from './model.js';
+  language,
+  sourceFocus,
+  coverage,
+  manualTarget,
+  protectedSource,
+  projectFiles,
+} from './languages.js';
+import { schemas } from './lazy.js';
+import type { Target } from './schemas.js';
+import type { Choice, Decision, Options, Plan, Scan, Session, Attempt, ExtraTarget } from './model.js';
+import { symbolId } from './meta.js';
 import {
   briefContext,
   builtIn,
   cacheable,
+  focusProblem,
   issueFor,
   opportunity,
   outputWarnings,
+  preserveCalls,
   priorities,
   savesStorage,
+  nothingToEdit,
 } from './insights.js';
 import { read } from './system.js';
 
-const targetSchema = z.strictObject({
-  language: z.string().regex(/^[a-z][a-z0-9+-]*$/),
-  tool: z.string().regex(/^[\w+.-]+$/),
-  extension: z.string().regex(/^\w+$/),
-  reason: z.string().min(1).max(400),
-  manual: z.boolean().optional(),
-});
-export type Target = z.infer<typeof targetSchema>;
+export type { Target };
 export function targets(base: string): Target[] {
   const defaults = [
     {
@@ -85,7 +82,7 @@ export function targets(base: string): Target[] {
     .map((lang) => manualTarget(lang));
   const path = join(base, 'fast-targets.json');
   if (!existsSync(path)) return [...defaults, ...extra];
-  const additional = z.array(targetSchema).max(32).parse(read(path));
+  const additional = schemas().targets.parse(read(path));
   return [
     ...additional,
     ...[...defaults, ...extra].filter((t) => !additional.some((x) => x.language === t.language)),
@@ -102,21 +99,85 @@ const advice: Record<string, string> = {
   'swap-dependency': 'Prefer an existing optimized library with equivalent semantics.',
   'test-speed': 'Share immutable setup while preserving test isolation.',
 };
+/** For the memory goal, the edits that save memory at the cost of some time count as well. */
+export function forGoal(scan: Scan, goal: Options['goal']): Scan {
+  if (goal !== 'memory' || !scan.hot.some((h) => h.lean?.length)) return scan;
+  return {
+    ...scan,
+    hot: scan.hot.map(({ lean, ...h }) =>
+      lean?.length ? { ...h, rewrites: [...lean, ...(h.rewrites ?? [])] } : h,
+    ),
+  };
+}
+
 export function plan(
   scan: Scan,
   base: string,
   o: Options,
   installed?: Record<string, string | null>,
 ): Plan {
+  scan = forGoal(scan, o.goal);
+  return makePlan(scan, base, o, priorities(scan, o), installed);
+}
+
+// Searching several scopes on one profile must use the same ranking. In
+// particular, do not sort the entire project again for each measured site.
+export function nativePlans(scan: Scan, base: string, goal: Options['goal']) {
+  scan = forGoal(scan, goal);
+  const ranked = priorities(scan, { mode: 'native', goal });
+  return {
+    ranked,
+    at: (focus: string, also?: string[]) =>
+      makePlan(scan, base, { mode: 'native', goal, focus, also }, ranked),
+  };
+}
+
+function makePlan(
+  scan: Scan,
+  base: string,
+  o: Options,
+  ranked: Scan['hot'],
+  installed?: Record<string, string | null>,
+): Plan {
   if (o.mode === 'native' && o.target) throw new Error('Choose either --native or --target');
   const group = o.bundle || !!o.also?.length;
+  if (o.whole && o.also?.length && scan.level === 'workload') {
+    if (
+      !o.focus ||
+      o.bundle ||
+      o.target ||
+      o.mode === 'port' ||
+      o.calls ||
+      scan.callReplay ||
+      o.inputs ||
+      o.scenario
+    )
+      throw new Error(
+        'For a whole-command edit use --focus FILE and --also FILE without ports or call replay.',
+      );
+    const files = projectFiles(base, [o.focus, ...o.also], [scan.profileArgv, o.argv, o.test]);
+    const [focus, ...others] = files.map((file) => ({ file, name: wholeFile, line: 1 }));
+    const reason = 'Edit the selected application files together and check the whole command.';
+    return {
+      mode: 'native',
+      focus: focus!,
+      additional: others.map((focus) => ({ focus })),
+      share: 0,
+      choices: [
+        { kind: 'local', language: language(focus!.file), strategy: 'algorithm', available: true, reason },
+      ],
+      reason,
+      warnings: [
+        'Only the whole command and configured checks are verified. No individual calls are replayed.',
+      ],
+    };
+  }
   if (group && (o.target || o.mode === 'port' || scan.level !== 'replay'))
     throw new Error('Multiple functions require a same-language session with call replay.');
   if (o.bundle && o.also)
     throw new Error('Use --bundle for automatic selection or --also to name the functions.');
   if (o.also && !o.focus) throw new Error('Select the first function with --focus before adding --also.');
   const mode = group ? 'native' : o.target ? 'port' : (o.mode ?? 'auto');
-  const ranked = priorities(scan, o);
   const memory = o.goal === 'memory' && !o.strategy && mode !== 'port';
   const lead = ranked[0]?.symbol;
   const local = builtIn(scan, ranked, { ...o, mode });
@@ -138,7 +199,7 @@ export function plan(
   );
   if (o.focus && matches.length === 0 && scan.level && scan.level !== 'replay')
     matches.push(sourceFocus(base, o.focus));
-  if (o.focus && matches.length !== 1) throw new Error('Select one measured path::function from scan');
+  if (o.focus && matches.length !== 1) throw new Error(focusProblem(scan, o.focus, matches.length));
   const hot =
     matches[0] ?? ranked.find((h) => h.self > 0 || h.calls) ?? ranked[0] ?? scan.hot.find((h) => h.known);
   if (memory && hot && scan.hot.some((h) => h !== hot && symbolId(h.symbol) === symbolId(hot.symbol)))
@@ -147,7 +208,7 @@ export function plan(
     throw new Error(
       scan.level === 'workload'
         ? 'Select --focus path/to/source for a workload trial.'
-        : 'No replayable project function measured. Use a longer workload with a named function.',
+        : nothingToEdit(scan),
     );
   const focus = hot.symbol;
   if (o.calls && replay && symbolId(focus) !== symbolId(replay))
@@ -170,13 +231,22 @@ export function plan(
     if (!ranked.includes(hot) || !(hot.self || hot.calls))
       throw new Error('Select a measured application function for a multi-function trial.');
     const selected = new Set([symbolId(focus)]);
+    const live = new Set([symbolId(hot.runtime ?? focus)]);
     additional = [];
-    const extra =
-      o.also ??
-      ranked
-        .filter((h) => h.rewrites?.length && h !== hot && !!(h.self || h.calls))
-        .slice(0, 2)
-        .map((h) => symbolId(h.symbol));
+    const extra = o.also ? [...o.also] : [];
+    if (o.bundle) {
+      const taken = new Set(live);
+      for (const row of ranked) {
+        if (!row.rewrites?.length || !(row.self || row.calls)) continue;
+        const key = symbolId(row.symbol);
+        const runtime = symbolId(row.runtime ?? row.symbol);
+        if (taken.has(runtime) || selected.has(key)) continue;
+        if (scan.hot.filter((h) => symbolId(h.symbol) === key).length !== 1) continue;
+        taken.add(runtime);
+        extra.push(key);
+        if (extra.length === 2) break;
+      }
+    }
     if (o.bundle && (!hot.rewrites?.length || !extra.length))
       throw new Error(
         'Found fewer than two built-in changes. Try --native or use prepare with --focus and --also.',
@@ -190,6 +260,10 @@ export function plan(
       const row = found[0]!,
         key = symbolId(row.symbol);
       if (selected.has(key)) throw new Error('Each function may be selected only once (' + key + ').');
+      const runtime = symbolId(row.runtime ?? row.symbol);
+      if (live.has(runtime))
+        throw new Error('Each edited function requires a distinct runtime symbol (' + runtime + ').');
+      live.add(runtime);
       selected.add(key);
       // The pinned strategy names only the primary edit. Keep the other
       // edits identical when the user runs the command from a memory plan.
@@ -204,7 +278,7 @@ export function plan(
   const share = insight.share;
   const source = language(focus.file);
   const warnings = outputWarnings(scan);
-  if (scan.quick)
+  if (scan.quick && mode !== 'native')
     warnings.push(
       'Quick scan. Run a full scan for argument counts and a complete source map before choosing a port.',
     );
@@ -220,13 +294,12 @@ export function plan(
     (!scan.callReplay || symbolId(scan.callReplay.target) !== symbolId(focus))
   )
     warnings.push(
-      'Whole-workload evidence only. Check outputs, state and project tests. No per-call replay.',
+      (scan.level === 'workload' ? 'No function was timed, so this file is only a place to start. ' : '') +
+        'A trial here compares the whole command: its output, files and checks. Test single functions yourself.',
     );
-  if (scan.level === 'workload' && !scan.callReplay)
-    warnings.push('No function timing. The selected file is an editing scope, not a measured hotspot.');
   const choices: Choice[] = [];
   const cpu = !issue || ['hot-compute', 'repeated-call'].includes(issue.kind);
-  const transferable = cpu && hot.pure && (issue?.portable ?? true);
+  const transferable = cpu && hot.pure && (issue?.portable ?? true) && !preserveCalls(scan, hot);
   if (mode !== 'port') {
     const rewrites =
       !cpu &&
@@ -261,7 +334,7 @@ export function plan(
       hot.calls >= 16
     )
       strategies.add('cache');
-    if (issue?.kind !== 'repeated-io' && !cacheable(scan, hot)) strategies.delete('cache');
+    if (!cacheable(scan, hot)) strategies.delete('cache');
     if (cpu || !strategies.size) strategies.add('algorithm');
     for (const strategy of strategies)
       if (!choices.some((c) => c.strategy === strategy))
@@ -280,11 +353,12 @@ export function plan(
   }
   if (!scan.ports && mode === 'port') throw new Error('This project disables ports in fast.toml');
   if (mode !== 'native' && scan.ports) {
-    if (!transferable)
-      warnings.push('This region may depend on I/O or mutable state. Prefer the original language.');
-    if (hot.self > 0 && hot.calls && hot.self / hot.calls < 0.00005)
-      warnings.push('Tiny calls. Batch the boundary or conversion cost may dominate.');
     if (mode === 'port' || (transferable && share >= 0.05)) {
+      // Said only where a port is offered: they mean nothing for an edit in the same language.
+      if (!transferable)
+        warnings.push('This region may depend on I/O or mutable state. Prefer the original language.');
+      if (hot.self > 0 && hot.calls && hot.self / hot.calls < 0.00005)
+        warnings.push('Tiny calls. Batch the boundary or conversion cost may dominate.');
       const code = readFileSync(join(base, focus.file), 'utf8')
         .split(/\r?\n/)
         .slice(Math.max(0, focus.line - 1), focus.line + 54)
@@ -308,7 +382,7 @@ export function plan(
             definitions.map((t) => t.language).join(', ') +
             ' or add fast-targets.json',
         );
-      const availableTool = executableLookup(installed, o.mode === 'port' || !!forced);
+      const availableTool = executableLookup(installed, mode === 'port');
       const ports = definitions
         .filter(
           (t) => t.language !== source && (!t.manual || !!forced) && (!forced || t.language === forced),
@@ -355,11 +429,14 @@ export function plan(
         })
         .sort((a, b) => b.score - a.score);
       if (!forced && ports[0]?.score === ports[1]?.score)
-        warnings.push('No clear target from the source. Benchmark the top candidates before choosing.');
+        warnings.push(
+          'The source does not favor one other language. Measure the first ones before choosing.',
+        );
       choices.push(...ports.map((p) => p.choice));
     }
   }
   if (!choices.length) throw new Error('No strategies enabled');
+  const asked = !group && mode !== 'native' && scan.ports && !o.target && !o.strategy;
   // Keep the original strategy names when changing the display order, so
   // a reviewed plan can still be selected with --strategy or through MCP.
   if (o.strategy)
@@ -374,15 +451,64 @@ export function plan(
     share,
     choices,
     warnings,
+    ...(asked
+      ? {
+          decision: decide(
+            source,
+            share,
+            transferable,
+            hot.rewrites?.[0]?.reason,
+            insight.suggestion,
+            choices,
+          ),
+        }
+      : {}),
     reason:
       (reducing
         ? 'This edit can avoid temporary storage. Check peak memory across the full command.'
         : undefined) ??
       (scan.callReplay && symbolId(focus) === symbolId(scan.callReplay.target)
-        ? scan.callReplay.distinct + ' distinct inputs for call replay'
+        ? scan.callReplay.distinct +
+          (scan.callReplay.distinct === 1 ? ' distinct input' : ' distinct inputs') +
+          ' for call replay'
         : undefined) ??
-      (scan.level === 'workload' ? 'Whole-workload baseline · choose a source scope' : undefined) ??
+      (scan.level === 'workload' ? 'Not timed on its own' : undefined) ??
       insight.evidence,
+  };
+}
+/** The facts for keeping the language or porting this function. Which language fits the project is not for a score to say. */
+function decide(
+  language: string,
+  share: number,
+  transferable: boolean,
+  edit: string | undefined,
+  suggestion: string,
+  choices: Choice[],
+): Decision {
+  const ports = choices
+    .filter((c) => c.kind === 'port' && c.available)
+    .slice(0, 4)
+    .map((c) => ({ language: c.language, strategy: c.strategy, reason: c.reason }));
+  const ceiling = share > 0 && share < 0.99 ? 1 / (1 - share) : undefined;
+  const why = edit
+    ? 'There is an edit to try in ' + language + ' first.'
+    : !transferable
+      ? 'The function may depend on I/O or on state that a port would have to copy.'
+      : ceiling && ceiling < 1.1
+        ? 'Its own work is too small a part of the run for a port.'
+        : !ports.length
+          ? 'No other toolchain that fits is installed.'
+          : '';
+  return {
+    favors: why ? 'keep' : 'open',
+    why: why || 'The function computes on its own and takes enough of the run for a port to matter.',
+    keep: { language, reason: edit ?? suggestion },
+    ceiling,
+    ports,
+    ask:
+      'Read the project first: its languages, build, packaging, platforms, libraries and who maintains it. Then recommend one: keep ' +
+      language +
+      ', or port only this function to the language that fits this project best, even one not listed. Give the reason and the cost, and let the user choose before you port.',
   };
 }
 export function brief(s: Session, a: Attempt) {
@@ -395,7 +521,7 @@ export function brief(s: Session, a: Attempt) {
 
   return [
     '# Fast Anything   /   ' + a.id,
-    'Optimize ' + symbolId(t) + ' near line ' + t.line + '.',
+    'Optimize ' + (scopeId(t) === t.file ? t.file : symbolId(t) + ' near line ' + t.line) + '.',
     ...(a.objective?.slowdown !== undefined
       ? [
           'Reduce ' +
@@ -412,14 +538,15 @@ export function brief(s: Session, a: Attempt) {
             '%.',
         ]
       : []),
-    ...(a.additional ?? []).map(
-      (h) =>
-        'Also optimize ' +
-        symbolId(h.focus) +
-        ' near line ' +
-        h.focus.line +
-        '. ' +
-        (h.rewrite?.reason ?? 'Preserve all call behavior.'),
+    ...(a.additional ?? []).map((h) =>
+      h.focus.name === wholeFile
+        ? 'Also edit ' + h.focus.file + '.'
+        : 'Also optimize ' +
+          symbolId(h.focus) +
+          ' near line ' +
+          h.focus.line +
+          '. ' +
+          (h.rewrite?.reason ?? 'Preserve all call behavior.'),
     ),
     ...Object.entries(a.objective ?? {})
       .filter(([k]) => k.startsWith('max'))
@@ -486,14 +613,16 @@ export function brief(s: Session, a: Attempt) {
             ' checks in the reviewed project plan must pass on the patch. Leave the plan and fixtures alone.',
         ]
       : []),
-    ...(a.additional ?? []).flatMap((extra) => [
-      'Also · ' + symbolId(extra.focus),
-      ...briefContext(s.scan, extra.focus),
-    ]),
+    ...(a.additional ?? []).flatMap((extra) =>
+      extra.focus.name === wholeFile
+        ? []
+        : ['Also · ' + symbolId(extra.focus), ...briefContext(s.scan, extra.focus)],
+    ),
     'Try ' + c.strategy + ' in ' + c.language + '.' + (evidence.includes(c.reason) ? '' : ' ' + c.reason),
     'Edit only ' +
       [...new Set([t.file, ...(a.additional ?? []).map((h) => h.focus.file)])].join(', ') +
-      ' in this checkout. Keep the public signature, edge cases, mutations, output, errors and writes. Keep other functions unchanged.',
+      ' in this checkout. Keep the public signature, edge cases, mutations, output, errors and writes.' +
+      (t.name === wholeFile ? ' Leave unrelated code unchanged.' : ' Keep other functions unchanged.'),
     c.kind === 'port'
       ? 'New sources belong in native/. Use ' +
         c.tool +

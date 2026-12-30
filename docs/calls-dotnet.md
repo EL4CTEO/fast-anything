@@ -3,7 +3,7 @@
 Select a function in a tracked file and run the project's normal .NET command. For example, a VB.NET application with a module function named `Count` in `Program.vb` can use the following command.
 
 ```sh
-fast-anything scan --calls --focus Program.vb::Count -- dotnet run -c Release
+fast scan --calls --focus Program.vb::Count -- dotnet run -c Release
 ```
 
 The same command works for an F# application after changing the focus to its file and binding, such as `Program.fs::count`. A script can use `-- dotnet fsi Program.fsx`. The command must compile or interpret the edited copy and reach the selected function. Use a .NET runtime that provides `System.Text.Json`.

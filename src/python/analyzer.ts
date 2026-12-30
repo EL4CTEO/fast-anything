@@ -1,5 +1,11 @@
+import { delimiterAnalyzer } from './delimiter.js';
+import { dispatchAnalyzer } from './dispatch.js';
+import { filterAnalyzer } from './filter.js';
 import { histogramAnalyzer } from './histogram.js';
+import { memoAnalyzer } from './memo.js';
 import { matrixAnalyzer } from './matrix.js';
+import { patternAnalyzer } from './pattern.js';
+import { streamAnalyzer } from './stream.js';
 import { splitAnalyzer } from './split.js';
 // Kept in the TypeScript package so installed and source builds run the same
 // stdlib-only analyzer. The target module is parsed, never imported or run.
@@ -7,6 +13,7 @@ export const analyzer = String.raw`
 import ast
 import collections
 import io
+import itertools
 import json
 import sys
 import tokenize
@@ -42,6 +49,48 @@ def declarations(body, prefix=''):
             yield prefix + node.name, node
 
 
+def rebinds(tree, bound):
+    # Whether the module could give 'str' or 'len' another meaning without a plain assignment.
+    imported = {name for n in ast.walk(tree) if isinstance(n, ast.alias) for name in bindings([n])}
+    modules = False
+    calls, named_only, inner = {}, set(), set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and n.id in ('__builtins__', '__import__', 'globals', 'exec', 'eval'):
+            return True
+        if isinstance(n, ast.Attribute):
+            if n.attr in ('__builtins__', '__globals__', 'f_builtins', 'f_globals'):
+                return True
+            modules |= n.attr == 'modules'
+        if isinstance(n, ast.alias) and (n.name == 'builtins' or n.name == 'modules'):
+            return True
+        if isinstance(n, ast.Name) and n.id in ('locals', 'vars', 'setattr', 'delattr'):
+            named_only.add(n)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in (
+                'locals', 'vars', 'setattr', 'delattr'):
+            calls[n.func] = n
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inner.update(x for stmt in n.body for x in ast.walk(stmt))
+    for name in named_only:
+        call = calls.get(name)
+        if call is None:
+            # A variable of that name, or the builtin itself on its way somewhere else.
+            if not bound[name.id]:
+                return True
+        elif not call.args:
+            # The names of a function. At the top of a module they are the module's.
+            if call not in inner:
+                return True
+        else:
+            # An object the program made or was given. A module is imported or comes from sys.modules, and
+            # a name that nothing here defines could be anything.
+            owner = call.args[0]
+            while isinstance(owner, ast.Attribute):
+                owner = owner.value
+            if modules or not isinstance(owner, ast.Name) or owner.id in imported or not bound[owner.id]:
+                return True
+    return False
+
+
 class Source:
     def __init__(self, text):
         self.bom = '\ufeff' if text.startswith('\ufeff') else ''
@@ -59,14 +108,13 @@ class Source:
         for name, fn in declarations(tree.body):
             self.functions[name].append(fn)
         self.bound = collections.Counter(bindings(ast.walk(tree)))
+        # Module helpers must not capture an existing read, even an unbound
+        # one in a different function. A batch also reserves its new names.
+        self.reserved = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id.startswith('_fa_')}
+        self.selecting = None
+        self.memo_imported = False
         self.numpy = numpy_import(tree, self.bound)
-        self.dynamic_builtins = any(
-            (isinstance(n, ast.Name) and n.id in (
-                '__builtins__', '__import__', 'globals', 'locals', 'vars', 'exec', 'eval', 'setattr', 'delattr')) or
-            (isinstance(n, ast.Attribute) and n.attr in (
-                '__builtins__', '__globals__', 'f_builtins', 'f_globals')) or
-            (isinstance(n, ast.alias) and n.name == 'builtins')
-            for n in ast.walk(tree))
+        self.dynamic_builtins = rebinds(tree, self.bound)
         self.standard_re = self.bound['re'] == 1 and any(
             isinstance(stmt, ast.Import) and any(a.name == 're' and not a.asname for a in stmt.names)
             for stmt in tree.body)
@@ -78,6 +126,8 @@ class Source:
                     self.standard_re = False
         if any(named(n, 're') and n not in direct for n in ast.walk(tree)):
             self.standard_re = False
+        self.tree = tree
+        self.patterns = module_patterns(tree, self.bound, self.standard_re)
 
     def start(self, n):
         return self.offset[n.lineno - 1] + n.col_offset
@@ -98,7 +148,10 @@ class Source:
             raise ValueError('inline suite')
         newline = b'\r\n' if line.endswith(b'\r') else b'\n'
         pos = self.start(stmt)
-        return pos, pos, b''.join(s.encode('utf-8') + newline + indent for s in lines)
+        # Do not add indentation to blank lines between local helpers.
+        return pos, pos, b''.join(s.encode('utf-8') + newline +
+                                  (indent if i + 1 == len(lines) or lines[i + 1] else b'')
+                                  for i, s in enumerate(lines))
 
     def step(self, outer, inner):
         a = self.lines[outer.lineno - 1][:outer.col_offset]
@@ -325,7 +378,13 @@ def regex(src, loop, used, refs, other):
 
 ${matrixAnalyzer}
 ${histogramAnalyzer}
+${filterAnalyzer}
 ${splitAnalyzer}
+${memoAnalyzer}
+${patternAnalyzer}
+${delimiterAnalyzer}
+${dispatchAnalyzer}
+${streamAnalyzer}
 
 
 def candidates(src, target):
@@ -336,10 +395,28 @@ def candidates(src, target):
     if target['line'] != fn.lineno and not any(d.lineno == target['line'] for d in fn.decorator_list):
         return
     nodes = list(ast.walk(fn))
+    if len(nodes) > 5000:
+        return
+    # A pattern compiled once in the loop that uses it needs no name of the module.
+    compiled_in_loop = False
+    for found in loop_edits(src, fn, nodes):
+        compiled_in_loop |= found[0] == 'python-regex'
+        yield found
+    names = {n.id for n in nodes if isinstance(n, ast.Name)}
+    used = set(src.bound) | names | src.reserved
+    yield from delimited_scans(src, fn, nodes, used)
+    yield from dispatch(src, fn, nodes, used)
+    yield from memo(src, fn, target['name'], names, used)
+    if not compiled_in_loop:
+        yield from pattern_calls(src, fn, used)
+    yield from streams(src, fn, nodes)
+
+
+def loop_edits(src, fn, nodes):
     unsupported = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Nonlocal,
-                   ast.Global, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+                   ast.Global, ast.SetComp, ast.DictComp, ast.GeneratorExp,
                    ast.NamedExpr, ast.Yield, ast.YieldFrom)
-    if len(nodes) > 5000 or any(isinstance(n, unsupported) for n in nodes[1:]):
+    if any(isinstance(n, unsupported) for n in nodes[1:]):
         return
     refs = collections.defaultdict(list)
     has_split = False
@@ -357,6 +434,9 @@ def candidates(src, target):
     # necessarily creating a Store node. Never treat them as private lists.
     other = collections.Counter(bindings(n for n in nodes if not isinstance(n, ast.Name)))
     used = set(src.bound) | set(refs)
+    yield from parameter_filter(src, fn, used)
+    if any(isinstance(n, ast.ListComp) for n in nodes):
+        return
     yield from dedupe(src, fn, used)
     yield from histogram(src, fn, used)
     if src.numpy:
@@ -377,10 +457,49 @@ def candidates(src, target):
             yield from regex(src, stmt, used, refs, other)
 
 
+def rewrite(src, targets):
+    # Resolve each edit against the same source coordinates. declarations()
+    # visits distinct functions and class methods, never nested functions.
+    edits, seen = [], set()
+    for target in sorted(targets, key=lambda t: t['line']):
+        if target['name'] in seen:
+            return
+        seen.add(target['name'])
+        src.selecting = (target['select']['id'], target['select']['line'])
+        for kind, line, change in candidates(src, target):
+            if (kind, line) == src.selecting:
+                edits.extend(change)
+                break
+        else:
+            return
+    return src.apply(edits)
+
+
 def run(request):
-    select = request.get('select')
     results = []
     for file in request['files']:
+        if file.get('squares'):
+            src = Source(file['text'])
+            target = file['targets'][0]
+            line = file['squares']
+            if src.dynamic_builtins or src.bound.keys() & {'*', 'range', 'type', 'int', 'OSError', 'AttributeError', '__file__'}:
+                return False
+            functions = [fn for fn in src.tree.body if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                         and fn.name == target['name']]
+            if not functions:
+                return False
+            nearest = min(functions, key=lambda fn: abs(fn.lineno - target['line']))
+            return (isinstance(nearest, ast.FunctionDef) and not nearest.decorator_list and
+                    nearest.lineno == line and nearest.end_lineno == line + 4)
+        if request.get('apply'):
+            try:
+                result = rewrite(Source(file['text']), file['targets'])
+            except (SyntaxError, ValueError, RecursionError, UnicodeError):
+                return
+            if result is None:
+                return
+            results.append(result)
+            continue
         groups = []
         results.append(groups)
         try:
@@ -393,14 +512,15 @@ def run(request):
             try:
                 for kind, line, edits in candidates(src, target):
                     rule = {'id': kind, 'line': line}
-                    if select == rule:
-                        return src.apply(edits)
+                    if kind == 'python-pattern':
+                        # The lines it speeds up: whether they take any time is for the caller to say.
+                        rule['lines'] = sorted({src.data.count(b'\n', 0, at) + 1 for at, _, _ in edits[1:]})
                     group.append(rule)
                     if len(group) >= 4:
                         break
             except (SyntaxError, ValueError, RecursionError, UnicodeError):
                 continue
-    return None if select else results
+    return results
 
 
 json.dump(run(json.load(sys.stdin)), sys.stdout, ensure_ascii=False)

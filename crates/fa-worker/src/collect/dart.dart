@@ -117,7 +117,6 @@ Future<(int, int)> measure(
                 'line': function['location']?['line'],
                 'self': 0,
                 'total': 0,
-                'calls': 0,
               });
       table[table.length - 1] = row;
     }

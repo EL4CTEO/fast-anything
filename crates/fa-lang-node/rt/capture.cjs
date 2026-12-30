@@ -10,6 +10,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const util = require("node:util");
+const vm = require("node:vm");
 const wire = require("./wire.cjs");
 const effects = require("./effects.cjs");
 const wrap = require("./wrap.cjs");
@@ -35,14 +36,51 @@ function lcg(seed) {
 
 const FP_DEPTH = 3;
 const FP_ELEMENTS = 64;
+/** Values read to tell the inputs of one function apart. Past this the count costs more than it tells. */
+const FP_BUDGET = 2_000_000;
+// Cap extra work on long strings per target, in UTF-16 code units. A
+// partial string must never count as a fully inspected input.
+const FP_LONG_TEXT = 8 * 1024 * 1024;
+/** By this many values read, a function whose inputs are mostly new ones is given up: no cache of a sane size serves it. */
+const FP_EARLY = 200_000;
+class InputsTooLarge extends Error {}
+const float = new Float64Array(1);
+const floatBits = new Uint32Array(float.buffer);
+const keyHashes = new Map();
+/** The names of fields come back with every value: their hash is worked out once. */
+function keyHash(key) {
+  let hash = keyHashes.get(key);
+  if (hash === undefined) {
+    hash = 0x811c9dc5;
+    for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+    if (keyHashes.size < 10000) keyHashes.set(key, hash);
+  }
+  return hash;
+}
 const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
 const viewSize = Object.getOwnPropertyDescriptor(typedArrayProto, "length").get;
 const viewType = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag).get;
+const mapEntries = Map.prototype.entries;
+const setValues = Set.prototype.values;
+const mapNext = Object.getPrototypeOf(mapEntries.call(new Map())).next;
+const setNext = Object.getPrototypeOf(setValues.call(new Set())).next;
+const dateTime = Date.prototype.getTime;
+function functionName(fn) {
+  const name = wire.read(fn, "name");
+  if (name === undefined) return "";
+  if (typeof name !== "string") throw new TypeError("non-string function name");
+  return name;
+}
 const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size").get;
 const setSize = Object.getOwnPropertyDescriptor(Set.prototype, "size").get;
 
-/** A cheap structural fingerprint of a value (depth 3, 64 elements per container) as a 32-bit hash pair. */
-function fingerprint(value) {
+/** A cheap structural fingerprint of a value (depth 3, 64 elements per container) as a 32-bit hash pair.
+ *  `left.values` is how many values may still be read. */
+function fingerprint(value, left) {
+  return structuralHash(value, left);
+}
+
+function structuralHash(value, left, method, self) {
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
   const mix = (text) => {
@@ -52,21 +90,51 @@ function fingerprint(value) {
       h2 = Math.imul(h2 + c, 2246822519) ^ (h2 >>> 13);
     }
   };
+  const word = (n) => {
+    h1 = Math.imul(h1 ^ n, 16777619);
+    h1 ^= h1 >>> 15;
+    h2 = Math.imul(h2 + n, 2246822519) ^ (h2 >>> 13);
+  };
   const visit = (v, depth) => {
+    if (--left.values < 0) throw new InputsTooLarge();
     switch (typeof v) {
       case "string":
-        mix("s" + (v.length > 200 ? v.length + v.slice(0, 100) + v.slice(-50) : v) + "\u0001");
+        // Frame the string even when its contents include our separators.
+        word(2);
+        word(v.length);
+        if (v.length > 200) {
+          const remaining = (left.longText ?? FP_LONG_TEXT) - v.length;
+          if (remaining < 0) throw new InputsTooLarge();
+          left.longText = remaining;
+        }
+        mix(v);
+        mix("\u0001");
         return;
       case "number":
-        mix("n" + (Object.is(v, -0) ? "-0" : v) + "\u0001");
+        float[0] = v === v ? v : NaN; // one bit pattern for every NaN
+        word(1);
+        word(floatBits[0]);
+        word(floatBits[1]);
         return;
-      case "boolean":
-      case "undefined":
+      // Repeated flags in method receivers need no new string on each visit.
+      // Keep the original conversion even if the application has replaced String.
+      case "boolean": {
+        const text = String(v);
+        if (text === "true") mix("booleantrue\u0001");
+        else if (text === "false") mix("booleanfalse\u0001");
+        else mix("boolean" + text + "\u0001");
+        return;
+      }
+      case "undefined": {
+        const text = String(v);
+        mix(text === "undefined" ? "undefinedundefined\u0001" : "undefined" + text + "\u0001");
+        return;
+      }
       case "bigint":
         mix(typeof v + String(v) + "\u0001");
         return;
       case "function":
-        mix("f" + wire.read(v, "name") + "\u0001");
+        mix("f" + functionName(v) + "\u0001");
         return;
       case "symbol":
         mix("y\u0001");
@@ -89,39 +157,57 @@ function fingerprint(value) {
       const length = viewSize.call(v);
       mix("t" + viewType.call(v) + length + "[");
       const n = Math.min(length, FP_ELEMENTS);
-      for (let i = 0; i < n; i++) mix(String(v[i]) + ",");
+      // Count each inspected element and keep signed zero distinct.
+      for (let i = 0; i < n; i++) visit(v[i], depth + 1);
       mix("]");
     } else if (types.isMap(v)) {
       mix("m" + mapSize.call(v) + "{");
-      let n = 0;
-      for (const [k, x] of Map.prototype.entries.call(v)) {
-        if (n++ >= FP_ELEMENTS) break;
-        visit(k, depth + 1);
-        visit(x, depth + 1);
+      // Destructuring an entry would call a user-replaced Array iterator.
+      const entries = mapEntries.call(v);
+      for (let n = 0; n < FP_ELEMENTS; n++) {
+        const step = mapNext.call(entries);
+        if (step.done) break;
+        const entry = step.value;
+        visit(entry[0], depth + 1);
+        visit(entry[1], depth + 1);
       }
       mix("}");
     } else if (types.isSet(v)) {
       mix("e" + setSize.call(v) + "{");
-      let n = 0;
-      for (const x of Set.prototype.values.call(v)) {
-        if (n++ >= FP_ELEMENTS) break;
-        visit(x, depth + 1);
+      const values = setValues.call(v);
+      for (let n = 0; n < FP_ELEMENTS; n++) {
+        const step = setNext.call(values);
+        if (step.done) break;
+        visit(step.value, depth + 1);
       }
       mix("}");
     } else if (types.isDate(v)) {
-      mix("d" + Date.prototype.getTime.call(v));
+      mix("d" + dateTime.call(v));
     } else {
       const keys = Object.keys(v);
       const ctor = wire.read(v, "constructor");
-      mix("o" + (typeof ctor === "function" ? wire.read(ctor, "name") : "") + keys.length + "{");
+      mix("o" + (typeof ctor === "function" ? functionName(ctor) : "") + keys.length + "{");
       for (let i = 0; i < keys.length && i < FP_ELEMENTS; i++) {
-        mix(keys[i] + ":");
+        word(keyHash(keys[i]));
         visit(wire.read(v, keys[i]), depth + 1);
       }
       mix("}");
     }
   };
-  visit(value, 0);
+  if (method === undefined) {
+    visit(value, 0);
+  } else {
+    // The strict wrapper's arguments and Proxy apply's list have own data
+    // slots. Read only that outer list directly. Application arrays still go
+    // through wire.read. Do not copy the slots or run an application iterator.
+    if (--left.values < 0) throw new InputsTooLarge();
+    const length = value.length + (method ? 1 : 0);
+    mix("a" + length + "[");
+    if (method) visit(self, 1);
+    const end = Math.min(value.length, method ? FP_ELEMENTS - 1 : FP_ELEMENTS);
+    for (let i = 0; i < end; i++) visit(value[i], 1);
+    mix("]");
+  }
   return h1 * 4294967296 + (h2 >>> 0);
 }
 
@@ -211,6 +297,9 @@ function bigger(v, factor) {
 
 // ------------------------------------------------------------------ the recorder
 
+/** A few names out of many, for one note instead of one for each. */
+const shortList = (ids) => ids.slice(0, 3).join(", ") + (ids.length > 3 ? ` and ${ids.length - 3} more` : "");
+
 const ctorName = (e) => {
   try {
     if (e !== null && typeof e === "object") {
@@ -226,6 +315,54 @@ const ctorName = (e) => {
 
 /** The functions our own wrappers made: a function that is one of these is never wrapped again. */
 const proxies = new WeakSet();
+
+// The engine never inlines a Proxy, and a small method of a busy program is called tens of millions of
+// times. A function of its own that only counts costs next to nothing. The text is compiled once for each
+// target: closures of one place in the source share what the engine learned about their calls.
+const COUNTING = `(t, original, apply, construct, compare) => {
+  "use strict";
+  return {
+    method: { METHOD() {
+      t.calls++;
+      if (t.incomplete === null) compare(t, arguments, this);
+      return apply(original, this, arguments);
+    } }.METHOD,
+    plain: function () {
+      if (new.target) return construct(original, arguments, new.target);
+      t.calls++;
+      if (t.incomplete === null) compare(t, arguments, this);
+      return apply(original, this, arguments);
+    },
+  };
+}`;
+const SAME_FIELDS = new Set(["name", "length", "prototype", "arguments", "caller"]);
+
+/**
+ * A plain function that counts the calls of `original`, or null when the program could tell the two apart
+ * more easily than a Proxy: it carries properties of its own, or it may read them through its own name.
+ */
+function countingFunction(t, original, compare) {
+  try {
+    if (Reflect.ownKeys(original).some((key) => !SAME_FIELDS.has(key))) return null;
+    if (Object.getPrototypeOf(original) !== Function.prototype || !Object.isExtensible(original)) return null;
+    const constructs = Object.prototype.hasOwnProperty.call(original, "prototype");
+    if (constructs) {
+      if (types.isGeneratorFunction(original)) return null;
+      const name = original.name.replace(/\$/g, "\\$&");
+      if (name && new RegExp(`(?<![\\w$])${name}\\s*(?:\\?\\.|\\.|\\[)|\\barguments\\s*\\.\\s*callee`).test(Function.prototype.toString.call(original))) return null;
+    }
+    const made = vm.runInThisContext(COUNTING, { filename: __filename })(t, original, Reflect.apply, Reflect.construct, compare);
+    const counting = constructs ? made.plain : made.method;
+    for (const key of ["length", "name", "prototype"]) {
+      const own = Object.getOwnPropertyDescriptor(original, key);
+      if (own) Object.defineProperty(counting, key, own);
+      else delete counting[key];
+    }
+    return counting;
+  } catch {
+    return null;
+  }
+}
 
 /** What the source of a target says about the outside world it may reach (see edge cases and notes). */
 function scanSource(t, fn) {
@@ -278,6 +415,7 @@ function createRecorder(spec, host) {
       slots: new Array(limit).fill(null),
       distinct: new Set(),
       incomplete: null,
+      inputPrefix: null,
       dropped: 0,
       tooBig: 0,
       touched: null,
@@ -304,8 +442,16 @@ function createRecorder(spec, host) {
     const last = segs[segs.length - 1];
     let owner = null;
     let kind = "static";
-    if (holder && Object.prototype.hasOwnProperty.call(holder, last)) owner = holder;
-    else if (typeof holder === "function" && holder.prototype && Object.prototype.hasOwnProperty.call(holder.prototype, last)) {
+    if (wrap.ownsMember(holder, last)) {
+      // The symbol does not encode whether a method is static. Do not bind
+      // the wrong implementation or report an unobserved method as unused.
+      if (typeof holder === "function" && holder.prototype) {
+        const other = Object.getOwnPropertyDescriptor(holder.prototype, last);
+        if (other && (typeof other.value === "function" || typeof other.get === "function"))
+          return say(`${t.id}: both static and instance methods have this name`);
+      }
+      owner = holder;
+    } else if (typeof holder === "function" && holder.prototype && Object.prototype.hasOwnProperty.call(holder.prototype, last)) {
       owner = holder.prototype;
       kind = "method";
     }
@@ -314,6 +460,8 @@ function createRecorder(spec, host) {
     const current = typeof desc.value === "function" ? desc.value : typeof desc.get === "function" ? desc.get : null;
     if (current === null) return say(`${t.id}: ${last} is not a function`);
     if (proxies.has(current)) return; // already watched
+    // `new Shop` does not go through here, and `shop.constructor === Shop` must stay true
+    if (last === "constructor") return say(`${t.id}: a constructor cannot be watched`);
     t.thisKind = kind;
     const wrapped = makeWrapper(t, current, kind === "method");
     t.original = current;
@@ -415,6 +563,9 @@ function createRecorder(spec, host) {
   }
 
   function store(t, slot, seq, caseObject) {
+    // Reservoir slots are chosen in call order. A late promise must not
+    // displace a newer sample that has already filled the same slot.
+    if (t.slots[slot]?.seq > seq) return;
     let line;
     try {
       line = JSON.stringify(caseObject);
@@ -437,6 +588,35 @@ function createRecorder(spec, host) {
     t.slots[slot] = { seq, line, bytes, id: caseObject.id };
   }
 
+  /** Counts the inputs of one more call as new or seen before, until that costs too much. */
+  function compareInputs(t, args, self) {
+    const left = (t.left ??= { values: FP_BUDGET, hashed: 0, longText: FP_LONG_TEXT });
+    try {
+      // a method answers for its object too: the same argument on another object is another input
+      if (left.values < FP_BUDGET - FP_EARLY && t.calls > 1000 && t.distinct.size * 2 > t.calls) t.incomplete = "most calls get an input of their own";
+      else if (t.distinct.size < 1e6) {
+        // A method stored on a plain object can read that object just like a prototype method.
+        const receiver = t.thisKind === "method" || (t.thisKind === "static" && self !== null && typeof self === "object");
+        t.distinct.add(structuralHash(args, left, receiver, self));
+        left.hashed++;
+      } else t.incomplete = "the count reached one million";
+    } catch (error) {
+      if (error instanceof InputsTooLarge) t.incomplete = "its inputs are too large to compare";
+      else {
+        t.incomplete = "an input could not be inspected without running application code";
+        t.distinct.clear();
+        return;
+      }
+    }
+    if (t.incomplete) {
+      // The cutoff call did not finish hashing. Keep counts only for a
+      // contiguous prefix, never a partial fingerprint or the input values.
+      if (left.hashed >= 64 && left.hashed === t.calls - 1)
+        t.inputPrefix = { calls: left.hashed, distinct: t.distinct.size };
+      t.distinct.clear();
+    }
+  }
+
   function makeWrapper(t, original, isMethod) {
     t.original = original;
     if (capture) {
@@ -448,19 +628,11 @@ function createRecorder(spec, host) {
     }
     t.generator = types.isGeneratorFunction(original);
     scanSource(t, original);
-    const proxy = new Proxy(original, {
+    const proxy = (!capture && countingFunction(t, original, compareInputs)) || new Proxy(original, {
       apply(target, thisArg, args) {
         t.calls++;
         if (!capture) {
-          if (!t.incomplete) {
-            try {
-              if (t.distinct.size < 1e6) t.distinct.add(fingerprint(args));
-              else t.incomplete = "the count reached one million";
-            } catch {
-              t.incomplete = "an input could not be inspected without running application code";
-            }
-            if (t.incomplete) t.distinct.clear();
-          }
+          if (!t.incomplete) compareInputs(t, args, thisArg);
           return Reflect.apply(target, thisArg, args);
         }
         // a call made by the target itself (recursion) is counted, but only the outermost call is recorded
@@ -770,6 +942,9 @@ function createRecorder(spec, host) {
     },
     /** Fills the report: calls_seen, census functions, notes about what could not be watched. */
     fillReport(report) {
+      const uncounted = new Map();
+      const unwatched = new Map();
+      const together = (notes, reason, id) => notes.set(reason, [...(notes.get(reason) || []), id]);
       for (const t of targets.values()) {
         report.calls_seen[t.id] = t.calls;
         if (capture && t.calls > 0 && t.buildFlags) {
@@ -785,21 +960,24 @@ function createRecorder(spec, host) {
             package: null,
             self_s: 0,
             total_s: 0,
-            calls: t.calls,
-            distinct_args: t.incomplete ? null : t.distinct.size,
+            calls: t.bound || t.calls ? t.calls : null, // never watched is not the same as never called
+            distinct_args: t.incomplete || !t.bound ? null : t.distinct.size,
+            ...(t.bound && t.inputPrefix ? { input_prefix: t.inputPrefix } : {}),
           });
         }
         if (t.tooBig) report.notes.push(`${t.id}: ${t.tooBig} calls were too big to record`);
         if (t.dropped) report.notes.push(`${t.id}: ${t.dropped} calls could not be recorded`);
-        if (t.incomplete) report.notes.push(`${t.id}: distinct input count unavailable because ${t.incomplete}`);
+        if (t.incomplete) together(uncounted, t.incomplete, t.id);
         if (capture && t.calls > t.outer) report.notes.push(`${t.id}: it calls itself; ${t.calls - t.outer} recursive calls were counted but only the ${t.outer} outermost calls are recorded`);
         if (capture && t.touched) report.notes.push(`${t.id}: it reached the outside world (${t.touched}) in a way that is not recorded, so a replay refuses that part and no edge cases are derived`);
         if (capture && t.envNames.length) report.notes.push(`${t.id}: it reads process.env (${t.envNames.join(", ")}): those values are recorded as env effects`);
         if (capture && t.envDynamic) report.notes.push(`${t.id}: it reads process.env in a way that cannot be recorded (a computed name or the whole object): a replay uses the real environment`);
-        if (!t.bound && t.calls === 0) report.notes.push(`${t.id}: not watched in this process (its module was not loaded, or it cannot be reached)`);
+        if (!t.bound && t.calls === 0 && !wrap.unusableReason(t.name)) together(unwatched, "its module was not loaded, or it cannot be reached", t.id);
       }
+      for (const [reason, ids] of uncounted) report.notes.push(`distinct input count unavailable because ${reason}: ${shortList(ids)}`);
+      for (const [reason, ids] of unwatched) report.notes.push(`not watched in this process (${reason}): ${shortList(ids)}`);
     },
   };
 }
 
-module.exports = { createRecorder, fingerprint, edgeValues, bigger, small };
+module.exports = { createRecorder, shortList, fingerprint, edgeValues, bigger, small };

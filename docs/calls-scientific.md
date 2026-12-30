@@ -3,7 +3,7 @@
 Run the project's build and workload from its root. With a trusted project that compiles a single Zig file, for example, use
 
 ```sh
-fast-anything scan --calls --focus main.zig::bump -- zig run main.zig
+fast scan --calls --focus main.zig::bump -- zig run main.zig
 ```
 
 If a project builds a binary separately, configure the build in `fast.toml` so the probe can recompile the selected file. Keep the same `--focus` for verification. A supported workload must visit the function and run synchronously. An application that relies on shared references, global state, scheduling or external effects may fail to reproduce the recorded result.

@@ -16,13 +16,24 @@ const append = String.raw`
 `;
 
 const record = String.raw`
-    static BUDGET: ::std::sync::Mutex<(usize,usize)> = ::std::sync::Mutex::new((0,0));
+    struct Budget { captured: usize, written: usize, rejected: usize }
+    static BUDGET: ::std::sync::Mutex<Budget> =
+        ::std::sync::Mutex::new(Budget { captured: 0, written: 0, rejected: 0 });
 
     pub(super) fn capture(args: &[&dyn Put]) -> Option<String> {
         let mut budget = BUDGET.lock().ok()?;
-        if budget.0 >= 16 || budget.1 >= 8<<20 { return None }
-        let before = encode(args,true)?;
-        budget.0 += 1;
+        if budget.captured >= 16 || budget.written >= 8<<20 || budget.rejected >= 16<<20 { return None }
+        // A large receiver can exceed MAX_INPUT on every call. Charge the discarded
+        // prefix too, reserving the second half of that allowance for small arguments.
+        let limit = if budget.rejected < 8<<20 { MAX_INPUT } else { 256 };
+        let before = match try_encode(args,true,limit) {
+            Ok(text) => text,
+            Err(bytes) => {
+                budget.rejected += bytes;
+                return None;
+            }
+        };
+        budget.captured += 1;
         Some(before)
     }
     pub(super) fn record(before:String, ns:u128, args:&[&dyn Put], value:&dyn Put) -> Option<()> {
@@ -31,7 +42,7 @@ const record = String.raw`
         let result = encode(value,false)?;
         if before.len()+after.len()+result.len()>8<<20 { return None }
         let line = format!("{{\"args\":{},\"value\":{},\"after\":{},\"ns\":{}}}\n",before,result,after,ns);
-        append(line,&mut BUDGET.lock().ok()?.1,8<<20)
+        append(line,&mut BUDGET.lock().ok()?.written,8<<20)
     }
 `;
 

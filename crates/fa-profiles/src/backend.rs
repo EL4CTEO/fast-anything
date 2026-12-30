@@ -44,6 +44,9 @@ pub struct Profile {
     /// What the app printed while it was profiled (stdout, then stderr).
     #[serde(skip)]
     pub output: String,
+    /// Which function called which, where the profiler reads whole stacks.
+    #[serde(skip)]
+    pub called: Option<crate::called::Called>,
 }
 
 impl Profile {
@@ -68,10 +71,10 @@ pub struct Recording {
 fn wrapper_hint(program: &str) -> Option<&'static str> {
     Some(match crate::util::program_stem(program).as_str() {
         "tsx" | "ts-node" | "npx" => {
-            "Node.js 22.6+ runs TypeScript itself, and fast-anything needs node to start the app:\n    fast-anything scan -- node app.ts"
+            "Node.js 22.6+ runs TypeScript itself, and fast-anything needs node to start the app:\n    fast scan -- node app.ts"
         }
         "bundle" => {
-            "bundle exec sets up gems for its own process only. Scan with ruby directly, and if the app needs Bundler, put  require \"bundler/setup\"  at the top of its script:\n    fast-anything scan -- ruby app.rb"
+            "bundle exec sets up gems for its own process only. Scan with ruby directly, and if the app needs Bundler, put  require \"bundler/setup\"  at the top of its script:\n    fast scan -- ruby app.rb"
         }
         _ => return None,
     })
@@ -105,8 +108,24 @@ impl Lang {
             bail!("{hint}")
         } else {
             bail!(
-                "fast-anything speaks Python, Node.js (JavaScript/TypeScript), Ruby, Java, Go, PHP, C, C++, C#, R, PowerShell, Swift and CUDA host code (see  fast-anything languages). Start the command with one of them:\n    fast-anything scan -- python app.py\n    fast-anything scan -- node app.js  (or bun app.ts, deno run -A app.ts)\n    fast-anything scan -- ruby app.rb\n    fast-anything scan -- java App.java\n    fast-anything scan -- go run .\n    fast-anything scan -- php app.php\n    fast-anything scan -- clang -O2 main.c  (or gcc, g++, clang++, icpx)\n    fast-anything scan -- dotnet run -c Release\n    fast-anything scan -- Rscript app.R\n    fast-anything scan -- pwsh app.ps1\n    fast-anything scan -- swift run -c release PRODUCT\n    fast-anything scan -- nvcc -O2 -std=c++17 app.cu"
+                "fast-anything speaks Python, Node.js (JavaScript/TypeScript), Ruby, Java, Go, PHP, C, C++, C#, R, PowerShell, Swift and CUDA host code (see  fast languages). Start the command with one of them:\n    fast scan -- python app.py\n    fast scan -- node app.js  (or bun app.ts, deno run -A app.ts)\n    fast scan -- ruby app.rb\n    fast scan -- java App.java\n    fast scan -- go run .\n    fast scan -- php app.php\n    fast scan -- clang -O2 main.c  (or gcc, g++, clang++, icpx)\n    fast scan -- dotnet run -c Release\n    fast scan -- Rscript app.R\n    fast scan -- pwsh app.ps1\n    fast scan -- swift run -c release PRODUCT\n    fast scan -- nvcc -O2 -std=c++17 app.cu"
             )
+        }
+    }
+
+    /// Stack samplers leave Hotspot.ncalls at its default, even for a
+    /// function observed on the stack. A call counter can measure zero.
+    pub fn counts_calls(self) -> bool {
+        match self {
+            Lang::Node | Lang::Go | Lang::CSharp | Lang::Java | Lang::Kotlin | Lang::R => false,
+            Lang::Python
+            | Lang::Ruby
+            | Lang::Php
+            | Lang::C
+            | Lang::Cpp
+            | Lang::Cuda
+            | Lang::Swift
+            | Lang::PowerShell => true,
         }
     }
 
@@ -518,7 +537,7 @@ fn compiler_errors(log: &str) -> String {
 pub fn build(ctx: &Ctx, port: &Port) -> Result<std::result::Result<PathBuf, String>> {
     let exe = ctx.runtime()?;
     let dir = ctx.crate_dir(port);
-    ensure!(dir.join("Cargo.toml").exists(), "{} has no crate yet: run  fast-anything port {}", port.id, port.id);
+    ensure!(dir.join("Cargo.toml").exists(), "{} has no crate yet: run  fast port {}", port.id, port.id);
     let target = ctx.fast.join("target");
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--release", "--message-format=short"]).current_dir(&dir).env("CARGO_TARGET_DIR", &target);

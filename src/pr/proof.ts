@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { recheckTime } from '../calibration.js';
-import { symbolId, type Hot, type View } from '../model.js';
+import type { Hot, View } from '../model.js';
+import { symbolId } from '../meta.js';
 import { hash } from '../system.js';
 import { safe } from '../workspace.js';
 import type { Fault } from './diagnosis.js';

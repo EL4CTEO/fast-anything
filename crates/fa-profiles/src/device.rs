@@ -374,7 +374,7 @@ pub fn scan_on(dev: &dyn Device, root: &Path, opts: &Options) -> Result<ScanOut>
 /// What an Android scan can't do, for scans that look like Android ones.
 pub fn hint(package: Option<&str>) -> String {
     format!(
-        "to rank an Android app's methods on a device:  fast-anything scan --android {} --duration 10",
+        "to rank an Android app's methods on a device:  fast scan --android {} --duration 10",
         package.unwrap_or("<package>")
     )
 }

@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn a_play_the_project_turned_off_is_taken_out_and_the_rest_reordered() {
         let mut w = shop();
-        // 100 of the 300 queries are different: a cache can answer the other 200.
+        // The counts suggest repeated parameters but do not establish which reads are reusable.
         w.profile.io[0].distinct = Some(100);
         w.config.plays.disabled = vec![PlayKind::BatchIo];
         let found = detect(&w.input());
@@ -182,8 +182,8 @@ mod tests {
         assert_eq!(orders.plays, [PlayKind::Cache]);
         // The numbers and the words describe the cure that is left, not the one turned off.
         assert!(!orders.summary.contains("big calls") && !orders.title.contains("where 2 would do"), "{orders:?}");
-        close(orders.estimate.high, 0.3 * (200.0 / 300.0));
-        close(orders.estimate.low, 0.7 * 0.3 * (200.0 / 300.0));
+        close(orders.estimate.high, orders.share);
+        close(orders.estimate.low, 0.0);
         assert!(!orders.estimate.basis.contains("Batching"), "{}", orders.estimate.basis);
         assert_readable(&found);
     }
@@ -289,10 +289,31 @@ mod tests {
         w.io(IoKind::Sql, 100, 3.0, (SHOP, "order_list", 15), Some(10));
         let found = detect(&w.input());
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].detector, "repeated-io");
+        // The lower confidence in cache savings now ranks the batch finding first.
+        assert_eq!(found[0].detector, "n-plus-one");
         assert!(found[0].plays.contains(&PlayKind::BatchIo) && found[0].plays.contains(&PlayKind::Cache));
-        assert!(found[0].evidence.iter().any(|e| e.label == "also explained by" && e.value == "n-plus-one"));
+        assert!(found[0].evidence.iter().any(|e| e.label == "also explained by" && e.value == "repeated-io"));
         assert_readable(&found);
+    }
+
+    #[test]
+    fn cache_only_waits_allow_zero_reusable_reads_after_merging() {
+        // A loop may issue the same statement and parameters on different connections.
+        // Cover n-plus-one alone, repeated-io alone and the overlapping pair.
+        for (calls, distinct) in [(99, 33), (10, 1), (100, 10)] {
+            let mut w = World::new(10.0);
+            w.code(SHOP, vec![sym("order_list", 10, 30).looping(12, 20).calls("db.execute", 15, 1, None)]);
+            w.io(IoKind::Sql, calls, 3.0, (SHOP, "order_list", 15), Some(distinct));
+            w.config.plays.disabled = vec![PlayKind::BatchIo];
+            let found = detect(&w.input());
+            assert_eq!(found.len(), 1);
+            let f = &found[0];
+            assert_eq!(f.plays, [PlayKind::Cache]);
+            close(f.estimate.low, 0.0);
+            close(f.estimate.high, f.share);
+            assert_eq!(f.estimate.confidence, fa_core::finding::Level::Low);
+            assert_readable(&found);
+        }
     }
 
     #[test]

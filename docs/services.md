@@ -57,7 +57,7 @@ Each group measures the full command, including driver and server startup, datab
 
 ## Configure your own project
 
-Create `fast-service.json` in your project root. With an installed CLI, run `fast-anything service`. To keep multiple scenarios, use a project-relative path such as `fast-anything service --scenario checks/catalog.json`. Set `--cwd` to the project root if needed. The server runs there even when the scenario is in a subdirectory.
+Create `fast-service.json` in your project root. With an installed CLI, run `fast service`. To keep multiple scenarios, use a project-relative path such as `fast service --scenario checks/catalog.json`. Set `--cwd` to the project root if needed. The server runs there even when the scenario is in a subdirectory.
 
 ```json
 {

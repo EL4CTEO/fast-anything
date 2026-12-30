@@ -83,7 +83,7 @@ local function write()
   local parts = {}
   for _, r in pairs(rows) do
     if r.name and r.total > 0 then
-      parts[#parts + 1] = string.format('{"file":%s,"name":%s,"line":%d,"self":%.6f,"total":%.6f,"calls":0,"share":%.6f}',
+      parts[#parts + 1] = string.format('{"file":%s,"name":%s,"line":%d,"self":%.6f,"total":%.6f,"share":%.6f}',
         text(r.file), text(r.name), r.line, r.self, r.total, math.min(r.self / whole, 1))
     end
   end

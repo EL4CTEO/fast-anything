@@ -319,7 +319,7 @@ export async function runChecks(
         results.push(evidence(item, view));
       } catch (e) {
         signal?.throwIfAborted();
-        const { code, error, hint } = problem(e, kind);
+        const { code, error, hint } = problem(e);
         results.push({ id, kind, status: 'error', summary: error.slice(0, 480), error: { code, hint } });
       }
     }

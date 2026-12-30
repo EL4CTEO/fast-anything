@@ -402,7 +402,7 @@ fn io_on_other_unix_systems_is_unknown() {
 #[test]
 fn cpu_time_and_peak_memory_are_reported_for_a_busy_child() {
     let dir = temp();
-    let code = "import time\nblock = bytearray(150 * 1024 * 1024)\nfor i in range(0, len(block), 4096):\n    block[i] = 1\nend = time.time() + 0.6\nwhile time.time() < end:\n    pass\n";
+    let code = "import time\nblock = bytearray(150 * 1024 * 1024)\nfor i in range(0, len(block), 4096):\n    block[i] = 1\nend = time.time() + 0.6\nwhile time.time() < end or time.process_time() < 0.5:\n    pass\n";
     let done = py(dir.path(), code).run().unwrap();
     assert!(done.success());
     let cpu = done.sample.cpu_s.expect("cpu time");
@@ -419,13 +419,20 @@ fn cpu_time_and_peak_memory_are_reported_for_a_busy_child() {
 #[test]
 fn cpu_time_counts_the_children_of_the_child_too() {
     let dir = temp();
-    let burn =
-        script(dir.path(), "burn.py", "import time\nend = time.time() + 0.8\nwhile time.time() < end:\n    pass\n");
+    // Burn processor time, not elapsed time: a busy machine gives the child only a share of each second.
+    let burn = script(
+        dir.path(),
+        "burn.py",
+        "import time\nwhile time.process_time() < 0.8:\n    pass\nprint(time.process_time())\n",
+    );
     let parent =
         script(dir.path(), "parent.py", "import subprocess, sys\nsubprocess.run([sys.executable, sys.argv[1]])\n");
     let done = Command::new(python(), dir.path()).arg(&parent).arg(&burn).run().unwrap();
     assert!(done.success());
-    assert!(done.sample.cpu_s.unwrap() >= 0.6, "cpu {:?}", done.sample.cpu_s);
+    let child = done.stdout.trim().parse::<f64>().unwrap();
+    let total = done.sample.cpu_s.unwrap();
+    // The clocks may round by one 15.6 ms tick.
+    assert!(child >= 0.8 && total >= child - 0.02, "cpu {total}, the child alone used {child}");
 }
 
 #[test]
@@ -683,6 +690,7 @@ fn the_failure_summary_is_the_end_of_stderr_then_stdout_then_a_sentence() {
         peak_resident_bytes: None,
         io: None,
         processes: None,
+        outlived: Some(Duration::ZERO),
     };
     assert_eq!(base.failure_summary(2), "e3\ne4");
     assert_eq!(base.failure_summary(10), "e1\ne2\ne3\ne4");

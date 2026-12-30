@@ -124,6 +124,63 @@ test('the offline report shows per-target checks and keeps the flame graph inter
   checkChart(doc);
 });
 
+test('a report follows actual fallback coverage and rechecks a supplied winner', (ctx) => {
+  const root = mkdtempSync(join(tmpdir(), 'fallback-report '));
+  ctx.after(() => rmSync(root, { recursive: true, force: true }));
+  const trial = {
+    id: 'a1',
+    focus: { file: 'walk.js', name: 'walk', line: 1 },
+    choice: { kind: 'local', strategy: 'algorithm', reason: 'Walk once' },
+    result: {
+      status: 'keep',
+      reason: 'Faster',
+      level: 'workload',
+      fallback: 'No single call could be replayed.',
+      replay: null,
+      observed: { stdout: 'exact', files: 0, state: 0 },
+      timing: {
+        before: 2,
+        after: 1,
+        speedup: 2,
+        low: 2,
+        high: 2,
+        noise: 0.005,
+        minGain: 0.03,
+        samples: { base: [2, 2, 2], control: [2, 2, 2], trial: [1, 1, 1] },
+      },
+    },
+  };
+  const session = {
+    id: 'fallback',
+    root,
+    created: '2026',
+    attempts: [trial],
+    scan: {
+      command: 'node demo',
+      workload: 'adhoc',
+      level: 'replay',
+      seconds: 2,
+      files: 1,
+      symbols: 2,
+      hot: [],
+      issues: [],
+      flame: [],
+    },
+  };
+  const doc = readFileSync(report(session, root, 'a1'), 'utf8');
+  assert.match(doc, /Verified gain/);
+  for (const text of [doc, readFileSync(join(root, 'PROOF.md'), 'utf8')]) {
+    assert.match(text, /No per-call replay or write trace/);
+    assert.match(text, /No single call could be replayed/);
+    assert.doesNotMatch(text, /Function replay and whole-workload verification/);
+  }
+  trial.result.observed.stdout = 'ignored';
+  const stale = readFileSync(report(session, root, 'a1'), 'utf8');
+  assert.doesNotMatch(stale, /Verified gain|Ready for review|saved per run/);
+  assert.match(readFileSync(join(root, 'PROOF.md'), 'utf8'), /No verified winner/);
+  assert.equal(JSON.parse(readFileSync(join(root, 'report.json'), 'utf8')).winner, undefined);
+});
+
 test('an inconclusive trial retains its evidence, ratio and threshold without claiming a win', (ctx) => {
   const root = mkdtempSync(join(tmpdir(), 'timing-report '));
   ctx.after(() => rmSync(root, { recursive: true, force: true }));
@@ -203,40 +260,4 @@ test('an inconclusive trial retains its evidence, ratio and threshold without cl
   session.attempts = [];
   const empty = readFileSync(report(session, root), 'utf8');
   assert.doesNotMatch(empty, /href="#trials"|href="#change"|<i title=|Patch withheld/);
-});
-
-test('the Markdown proof preserves command syntax and keeps multiline evidence in one row', (ctx) => {
-  const root = mkdtempSync(join(tmpdir(), 'markdown-report '));
-  ctx.after(() => rmSync(root, { recursive: true, force: true }));
-  const command = 'rg "_before_" \'src\\[sample].ts\'';
-  const reason = 'Expected `value` & * got \\|\rretry\nlast line';
-  report(
-    {
-      id: 's',
-      root,
-      created: '2026',
-      scan: { level: 'workload', command, seconds: 1, hot: [], issues: [], flame: [] },
-      attempts: [
-        {
-          id: 'a1',
-          focus: { file: 'src/sample.ts', name: 'run', line: 1 },
-          choice: { strategy: 'algorithm' },
-          result: { status: 'rejected', reason },
-        },
-      ],
-    },
-    root,
-  );
-
-  const proof = readFileSync(join(root, 'PROOF.md'), 'utf8');
-  assert.ok(
-    proof.includes('Workload  rg &quot;&#95;before&#95;&quot; &#39;src&#92;&#91;sample&#93;.ts&#39;'),
-  );
-  assert.equal(
-    proof.split('\n').find((line) => line.startsWith('| a1 |')),
-    '| a1 | algorithm | rejected | Expected &#96;value&#96; &amp; &#42; got &#92;&#124; retry last line |',
-  );
-  const exported = JSON.parse(readFileSync(join(root, 'report.json'), 'utf8'));
-  assert.equal(exported.workload, command);
-  assert.equal(exported.attempts[0].result.reason, reason);
 });

@@ -1,6 +1,7 @@
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { symbolId, type Hot, type Scan } from '../model.js';
+import type { Hot, Scan } from '../model.js';
+import { symbolId } from '../meta.js';
 import { firstParents, localGit } from '../regression/git.js';
 import { compareAll, type Check, type Metric } from './measure.js';
 import { inScope, relative, type Workload } from './policy.js';

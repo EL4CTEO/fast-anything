@@ -3,7 +3,7 @@
 Select a top-level function that a trusted workload actually calls. For example, a Lua script containing `local function count(xs) ... end` can be scanned with the following command.
 
 ```sh
-fast-anything scan --calls --focus main.lua::count -- lua main.lua
+fast scan --calls --focus main.lua::count -- lua main.lua
 ```
 
 The scan records inputs in a disposable copy. Verification replays the cases in the original and the edited program and compares the results and caller-visible arguments. A guard allows recursive calls to run inside each replayed case.

@@ -3,6 +3,7 @@ import { dirname, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   TraceMap,
+  decodedMappings,
   originalPositionFor,
   LEAST_UPPER_BOUND,
   sourceContentFor,
@@ -10,7 +11,8 @@ import {
 import { getTsconfig } from 'get-tsconfig';
 import { git, safe } from '../workspace.js';
 import { protectedSource } from '../languages.js';
-import { symbolId, type Scan, type SymbolRef } from '../model.js';
+import type { Scan, SymbolRef } from '../model.js';
+import { symbolId } from '../meta.js';
 import { findFunction, parseUnit, typedFile, type Unit } from './syntax.js';
 
 function inside(root: string, abs: string) {
@@ -45,7 +47,34 @@ function mapFile(base: string, path: string) {
   return new TraceMap(readFileSync(allowed, 'utf8'), pathToFileURL(allowed).href);
 }
 
-type Mapped = { symbol: SymbolRef; via: 'sourcemap' | 'tsconfig' };
+type Lines = NonNullable<Scan['hot'][number]['lines']>;
+type Mapped = {
+  symbol: SymbolRef;
+  via: 'sourcemap' | 'tsconfig';
+  /** The source line of a line of the built file. */
+  lineOf?: (line: number) => number | undefined;
+};
+// V8 counts by line. A built line that holds code from distant source lines, as in a bundle, says
+// nothing about any of them. A statement that the compiler joined counts for the line it starts on.
+const JOINED = 3;
+function sourceLines(map: TraceMap, source: string, first: number, last: number) {
+  const at = map.resolvedSources.indexOf(source);
+  const rows = decodedMappings(map);
+  return (line: number) => {
+    const from = (rows[line - 1] ?? []).flatMap((s) => (s.length === 1 ? [] : [[s[1], s[2] + 1] as const]));
+    const start = from[0];
+    if (!start || from.some(([file, row]) => file !== at || Math.abs(row - start[1]) > JOINED)) return;
+    return start[1] >= first && start[1] <= last ? start[1] : undefined;
+  };
+}
+function moveLines(lines: Lines | undefined, lineOf: Mapped['lineOf']): Lines | undefined {
+  const moved = new Map<number, number>();
+  for (const [line, share] of lineOf ? (lines ?? []) : []) {
+    const row = lineOf!(line);
+    if (row) moved.set(row, (moved.get(row) ?? 0) + share);
+  }
+  return moved.size ? [...moved].sort((a, b) => b[1] - a[1] || a[0] - b[0]) : undefined;
+}
 /** Resolve only local, unambiguous original sources. Never fetch maps over the network. */
 function resolver(base: string, files: Set<string>) {
   const maps = new Map<string, TraceMap | null>();
@@ -75,7 +104,11 @@ function resolver(base: string, files: Set<string>) {
         return;
       const fn = findFunction(unit, { ...live, line: at.line });
       if (!fn) return;
-      return { symbol: { ...live, line: fn.line, file: unit.file }, via: 'sourcemap' };
+      return {
+        symbol: { ...live, line: fn.line, file: unit.file },
+        via: 'sourcemap',
+        lineOf: sourceLines(map, at.source, fn.line, fn.end),
+      };
     }
     // With no map only accept an explicit rootDir/outDir pair, one source
     // with the same relative name, and a single declaration of this symbol.
@@ -115,6 +148,9 @@ export function mapEmitted(scan: Scan, base: string) {
         h.runtime = live;
         h.mapping = result.via;
         h.symbol = result.symbol;
+        const lines = moveLines(h.lines, result.lineOf);
+        if (lines) h.lines = lines;
+        else delete h.lines;
         continue;
       }
     } catch {

@@ -1,16 +1,10 @@
 //! The Python scripts that make up the probe and the harness, and how they get onto disk.
 
-use anyhow::{Context, Result};
-use fa_core::{Fault, fnv64};
+use anyhow::Result;
+use fa_core::Fault;
+#[cfg(test)]
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Installs inside one process take turns: two workloads starting together must not fight over the files.
-static INSTALL_LOCK: Mutex<()> = Mutex::new(());
-/// Makes every temporary file name unique inside this process (the process id covers other processes).
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Every runtime file, as `(file name, content)`. The content is compiled in, so a build of this crate
 /// always writes the scripts it was tested with.
@@ -25,72 +19,26 @@ pub const FILES: [(&str, &str); 8] = [
     ("fast_outside.py", include_str!("../rt/fast_outside.py")),
 ];
 
-/// Name of the file that says which version of the scripts is in the folder.
-pub const STAMP_FILE: &str = ".stamp";
+#[cfg(test)]
+use fa_core::runtime::STAMP_FILE;
 
-/// What the stamp file holds when the folder is current: a hash of every file name and content.
+/// Compute the embedded fingerprint once, even when many harnesses start.
 pub fn stamp() -> String {
-    let mut all = Vec::new();
-    for (name, content) in FILES {
-        all.extend_from_slice(name.as_bytes());
-        all.push(0);
-        all.extend_from_slice(content.as_bytes());
-        all.push(0);
-    }
-    format!("fast-anything python runtime {:016x}", fnv64(&all))
+    static STAMP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("fast-anything python runtime {:016x}", fa_core::runtime::fingerprint(&FILES))
+    });
+    STAMP.clone()
 }
 
-fn is_current(dir: &Path, want: &str) -> bool {
-    let stamped = fs::read_to_string(dir.join(STAMP_FILE)).is_ok_and(|s| s.trim() == want);
-    stamped && FILES.iter().all(|(name, _)| dir.join(name).is_file())
-}
-
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{unique}", std::process::id()));
-    fs::write(&tmp, content).with_context(|| format!("writing {}", tmp.display()))?;
-    // Windows refuses to replace a file another process has open for a moment: try again a few times.
-    let mut last = None;
-    for attempt in 0..20u64 {
-        match fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(10 + attempt * 10));
-            }
-        }
-    }
-    let _ = fs::remove_file(&tmp);
-    match last {
-        Some(e) => Err(e).with_context(|| format!("replacing {}", path.display())),
-        None => Ok(()),
-    }
-}
-
-/// Write the scripts into `dir` unless it already holds this version. Safe to call from several
-/// threads (and several processes) at once: the second caller finds the folder current and does nothing.
+/// Refresh stale scripts once for all the parallel replays in this session.
 pub fn install(dir: &Path) -> Result<()> {
-    let want = stamp();
-    if is_current(dir, &want) {
-        return Ok(());
-    }
-    // A poisoned lock only means another install panicked; the files are written again below anyway.
-    let _turn = INSTALL_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if is_current(dir, &want) {
-        return Ok(());
-    }
-    let wrap = |e: anyhow::Error| {
+    fa_core::runtime::install(dir, &FILES, &stamp()).map_err(|error| {
         anyhow::Error::new(
             Fault::new("runtime-not-written", format!("Could not write the Python probe files into {}", dir.display()))
                 .hint("Check that the folder can be written to and that the disk is not full, then try again."),
         )
-        .context(format!("{e:#}"))
-    };
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display())).map_err(wrap)?;
-    for (name, content) in FILES {
-        write_atomic(&dir.join(name), content).map_err(wrap)?;
-    }
-    write_atomic(&dir.join(STAMP_FILE), &want).map_err(wrap)
+        .context(format!("{error:#}"))
+    })
 }
 
 #[cfg(test)]

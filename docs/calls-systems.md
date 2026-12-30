@@ -3,7 +3,7 @@
 Choose a synchronous, file-level function with a plain declaration, named arguments and at most eight parameters. Run the program from its project root with a command that rebuilds the temporary source. For example, for an Odin project with `bump` in `main.odin`, use
 
 ```sh
-fast-anything scan --calls --focus main.odin::bump -- odin run .
+fast scan --calls --focus main.odin::bump -- odin run .
 ```
 
 | Language | Example declaration | Supported types |

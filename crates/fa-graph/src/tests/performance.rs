@@ -40,14 +40,8 @@ fn big_project(files: usize) -> Project {
 
 #[test]
 fn two_thousand_files_build_fast_and_a_second_build_parses_nothing() {
-    // shared Windows runners write and read thousands of small files far slower than a real machine
-    let limit = if cfg!(debug_assertions) {
-        20.0
-    } else if cfg!(windows) {
-        12.0
-    } else {
-        5.0
-    };
+    // Unoptimized timings say little, and hosted runners of private repositories have two cores.
+    let limit = if cfg!(debug_assertions) { 60.0 } else { 5.0 };
     let p = big_project(2_000);
     let started = std::time::Instant::now();
     let first = build(p.root(), &IndexOptions::default(), &Graph::default(), &NoProgress).expect("build");

@@ -1,3 +1,6 @@
+import { reach } from '../insights.js';
+import { captureBudgetMs } from '../diagnosis.js';
+import { scopeId } from '../meta.js';
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -5,14 +8,8 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { copy } from '../checkout.js';
 import { sqlMembership } from '../sql.js';
-import {
-  symbolId,
-  type Attempt,
-  type Progress,
-  type ReplayCounts,
-  type Session,
-  type Hot,
-} from '../model.js';
+import type { Attempt, Progress, ReplayCounts, Session, Hot } from '../model.js';
+import { symbolId } from '../meta.js';
 import { atomic, hash, worker } from '../system.js';
 import { git, safe, type Vault } from '../workspace.js';
 import {
@@ -70,23 +67,26 @@ async function inject(tree: string, site: Site, mode: ProbeMode, payload?: strin
   const result = a.instrument(text, file, binding, mode, inline, tree);
   if (!result || result === text) throw new Error('The selected function cannot be instrumented.');
   writeFileSync(safe(tree, file), result);
-  return inline?.prefix;
+  return { prefix: inline?.prefix, entry: a.entry?.(mode) };
 }
 
 async function probe(ctx: Project, site: Site, cases?: Suite, patch?: string, build?: string[]) {
   const { vault: v, session: s, progress, signal } = ctx;
   signal?.throwIfAborted();
   const state = root(ctx);
-  const dir = await mkdtemp(join(state, 'probe-'));
+  // Leave room for nested build artifacts under the Windows linker path limit.
+  // The worker validates these names together, including the random suffix.
+  const short = process.platform === 'win32';
+  const dir = await mkdtemp(join(state, short ? 'p-' : 'probe-'));
   const identity = realpathSync(dir);
-  const tree = join(dir, 'checkout');
+  const tree = join(dir, short ? 't' : 'checkout');
   try {
     await copy(v, s, tree, progress, signal);
     signal?.throwIfAborted();
     if (patch) git(tree, ['apply', '--index', '--whitespace=nowarn', '-'], Buffer.from(patch));
     const mode = cases ? 'replay' : 'record';
     if (cases) atomic(join(dir, 'input.jsonl'), cases.payload);
-    const prefix = await inject(tree, site, mode, cases?.payload);
+    const injected = await inject(tree, site, mode, cases?.payload);
     const driver = site.driver;
     await worker(
       {
@@ -102,7 +102,7 @@ async function probe(ctx: Project, site: Site, cases?: Suite, patch?: string, bu
         calls: {
           mode,
           driver: driver && (cases ? driver.run : (driver.record ?? driver.run)),
-          prefix,
+          ...injected,
           transport: driver?.transport ?? 'files',
         },
       },
@@ -176,27 +176,25 @@ async function addEvidence(s: Session, site: Site, rows: RecordRow[], base: stri
         item !== measured && !(item.symbol.file === target.file && item.symbol.name === '[workload]'),
     ),
   ];
-  scan.notes = scan.notes.filter(
-    (note) =>
-      !note.startsWith('Whole-workload verification compares') && !note.startsWith('No function timing.'),
-  );
   const checks =
     adapter === 'command' ? 'stdout for each isolated command' : 'return values and argument mutations';
   scan.notes.unshift(
     (provided ? 'Provided ' + provided : 'Captured ' + observed) +
-      ' inputs for ' +
-      symbolId(target) +
+      ((provided || observed) === 1 ? ' input for ' : ' inputs for ') +
+      scopeId(target) +
       '. Verification will also compare ' +
       checks +
       '. No write trace.',
   );
 }
 
-export async function collect(ctx: Project) {
+export async function collect(ctx: Project, budgetDeadline?: number) {
   const { session: s, progress, signal } = ctx;
   const { scan, request: o } = s;
   if (scan.level === 'replay' || o.whole || o.scenario) return;
   if (o.profileCommand && !o.calls) return;
+  // Its probes would never be built into the program.
+  if (scan.prebuilt && !o.calls) return;
   const base = join(root(ctx), 'base');
   let sites: Site[];
   try {
@@ -210,26 +208,64 @@ export async function collect(ctx: Project) {
     scan.notes.push('No unique replay target. Use --calls with --focus path::function to require one.');
     return;
   }
+  // Recording builds and runs the program again. When making a function twice as fast would not
+  // bring the smallest gain that counts, that is not worth it, unless someone chose it.
+  if (!o.calls && !o.focus && !o.inputs && (!o.goal || o.goal === 'speed'))
+    sites = sites.filter((site) => {
+      const h = measuredTarget(scan.hot, site.target);
+      return !h || h.sampled === false || !(h.self > 0) || reach(h) >= 2 * (scan.gain ?? 0.03);
+    });
+  // Budgeted scans can share a deadline with a follow-up trial.
+  // Wait for discovery so a missing target is never reported as a budget issue.
+  let capture = ctx;
+  let timeout: AbortSignal | undefined;
+  if (sites.length && budgetDeadline !== undefined && !o.calls && !o.inputs && !o.focus) {
+    signal?.throwIfAborted();
+    const ms = captureBudgetMs(scan, (budgetDeadline - performance.now()) / 1000);
+    if (!ms) {
+      scan.notes.unshift('Skipped optional call replay to leave time for whole-command verification.');
+      return;
+    }
+    timeout = AbortSignal.timeout(ms);
+    capture = { ...ctx, signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
+  }
+  let buildIssue: string | undefined;
   for (const site of sites.slice(0, o.calls ? 3 : 1)) {
     signal?.throwIfAborted();
     progress('Recording calls · ' + symbolId(site.target));
     try {
       const data = site.driver?.cases
         ? site.driver.cases.map((args) => encode({ args })).join('\n') + '\n'
-        : await probe(ctx, site);
+        : await probe(capture, site);
       const rows = records(data, site.binding);
       // Recording can succeed on a stateful or context-dependent function
       // which cannot be called independently. Validate the original inputs
       // before advertising replay. Verification repeats this on fresh trees.
       const inputs = suite(site.binding, rows, false);
-      const baseline = answers(await probe(ctx, site, inputs), inputs, true);
+      const baseline = answers(await probe(capture, site, inputs), inputs, true);
       verifyBaseline(rows, inputs, baseline);
+      capture.signal?.throwIfAborted();
       atomic(join(root(ctx), recorded), data);
       s.callDigest = hash(data);
       await addEvidence(s, site, rows, base);
       return;
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
+      if (timeout?.aborted) {
+        scan.notes.unshift(
+          'Optional call replay ran out of time. Verification will use the whole command.',
+        );
+        return;
+      }
+      // Only expose fixed worker outcomes. Diagnostics may contain project data.
+      if (o.calls && error instanceof Error) {
+        if (error.message === 'probe build failed')
+          buildIssue ??=
+            'An isolated call probe failed to build. Check the build command in a clean checkout.' +
+            (process.platform === 'win32' ? ' For long paths, try a shorter FAST_ANYTHING_HOME.' : '');
+        if (error.message === 'probe build timed out')
+          buildIssue ??= 'An isolated call probe build timed out. Check the build timeout in fast.toml.';
+      }
       // Never promote partial or malformed data. Keep command-only coverage
       // unless the user specifically required replay.
     }
@@ -237,7 +273,8 @@ export async function collect(ctx: Project) {
   if (o.calls)
     throw new Error(
       sites.length
-        ? 'No usable calls recorded. Check the target, driver, supported values and workload.'
+        ? 'No usable calls recorded. ' +
+            (buildIssue ?? 'Check the target, driver, supported values and workload.')
         : o.focus
           ? o.focus +
             ' cannot be replayed on its own: it needs a top-level function with supported parameters. Use --whole to compare the entire command, or configure fast-replay.json.'

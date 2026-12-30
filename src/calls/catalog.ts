@@ -1,7 +1,8 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { z } from 'zod';
 import { language, protectedSource, sourceFocus } from '../languages.js';
-import { type Scan, type SymbolRef, type Options, type Hot, symbolId } from '../model.js';
+import type { Scan, SymbolRef, Options, Hot } from '../model.js';
+import { symbolId } from '../meta.js';
 import { safe } from '../workspace.js';
 import type { Adapter, Binding } from './types.js';
 

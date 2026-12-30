@@ -243,7 +243,7 @@ export function validate(data) {
   const text = JSON.stringify(data);
   assert.doesNotMatch(
     text,
-    /\\{2}|[a-z]:[\\/]|\/Users\/|\/home\/|AppData|Daniele|file:|localhost|127\.0\.0\.1|api[_-]?key|password|sessionId|stdoutText|workspace|<script/i,
+    /\\{2}|[a-z]:[\\/]|\/Users\/|\/home\/|AppData|OneDrive|file:|localhost|127\.0\.0\.1|api[_-]?key|password|sessionId|stdoutText|workspace|<script/i,
   );
   assert.equal(data.schema, 1);
   assert.equal(data.version, '4.0.0-alpha.1');

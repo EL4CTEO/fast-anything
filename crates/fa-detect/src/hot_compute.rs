@@ -5,7 +5,8 @@
 //! only call everything else: the entry point and any function near 100% of the run are walked
 //! through, dominant child first, until a function that holds the time itself is found. Once a
 //! function qualifies the walk stops there: the target is that function, not the leaf that does
-//! the work, because the function that contains the loop is what a fix has to preserve.
+//! the work, because the function that contains the loop is what a fix has to preserve. A function
+//! that only runs its steps one after the other, each outside a loop, gives way to the steps.
 //!
 //! Regions can share a callee (two callers of one helper). The profile attributes the helper's
 //! time per caller, so each caller's region keeps its own share and their shares add up; nothing
@@ -19,11 +20,11 @@ use crate::attrib::below_project;
 use crate::ctx::{allowed, ev, finish, language_of, make_id, num, pct, place, secs, share, with_line};
 use crate::reach::Reach;
 use crate::serialization::family;
-use fa_core::Language;
 use fa_core::finding::{Estimate, Finding, FindingStatus, Level, Location, PlayKind};
-use fa_core::graph::{Effects, SmellKind, Symbol};
-use fa_core::profile::{Origin, Profile};
+use fa_core::graph::{CallSite, Effects, SmellKind, Symbol};
+use fa_core::profile::{FunctionStat, Origin, Profile};
 use fa_core::traits::{DetectInput, Detector};
+use fa_core::{Language, SymbolRef};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A region must hold at least this share of the run.
@@ -88,6 +89,14 @@ fn smell_words(kind: SmellKind) -> &'static str {
         SmellKind::RecursionWithoutMemo => "a recursive function that repeats the same work",
         _ => "a slow pattern",
     }
+}
+
+/// The seconds at the line of a pattern that is paid for on that very line. None where the profile does not
+/// place most of the function's time, and for a pattern that is spread over a loop or a whole function.
+fn at_line(f: &FunctionStat, kind: SmellKind, line: u32) -> Option<f64> {
+    let spread = matches!(kind, SmellKind::NestedLoop | SmellKind::RecursionWithoutMemo);
+    let placed = f.lines.values().sum::<f64>();
+    (!spread && placed > 0.0 && placed >= 0.5 * f.self_s).then(|| f.lines.get(&line).copied().unwrap_or(0.0))
 }
 
 /// The project call tree as the profile saw it.
@@ -172,8 +181,34 @@ struct Walk<'a, 'b> {
     foreign: BTreeMap<(u32, String), f64>,
     /// The same seconds with each stack counted once, whatever number of libraries it passes.
     foreign_any: BTreeMap<(u32, ()), f64>,
+    /// The part of each project function's time in which it waits for Python to load a module.
+    loading: HashMap<u32, f64>,
     seen: HashSet<u32>,
     regions: Vec<Region>,
+}
+
+/// For each project function, the part of its stacks where a module is being loaded below it. That is
+/// start-up, and `slow-startup` tells which lines ask for it. Stacks are cut to the heaviest, so this
+/// is a part and not a number of seconds.
+fn loading(p: &Profile) -> HashMap<u32, f64> {
+    let mut spent: HashMap<u32, (f64, f64)> = HashMap::new();
+    for stack in &p.stacks {
+        let importer = |i: &u32| {
+            p.functions.get(*i as usize).is_some_and(|f| f.symbol.file.starts_with("<frozen importlib._bootstrap"))
+        };
+        let last = stack.frames.iter().rposition(importer);
+        let mut told = HashSet::new();
+        for (at, &f) in stack.frames.iter().enumerate() {
+            if p.functions.get(f as usize).is_some_and(|s| s.origin == Origin::Project) && told.insert(f) {
+                let (all, below) = spent.entry(f).or_default();
+                *all += stack.self_s;
+                if last.is_some_and(|last| at < last) {
+                    *below += stack.self_s;
+                }
+            }
+        }
+    }
+    spent.into_iter().filter(|(_, (all, _))| *all > 0.0).map(|(f, (all, below))| (f, below / all)).collect()
 }
 
 fn bucket(fs: &fa_core::profile::FunctionStat) -> Option<String> {
@@ -204,7 +239,8 @@ impl Walk<'_, '_> {
         let members = self.members(f);
         let waiting: f64 =
             p.io.iter().filter(|g| g.site.as_ref().is_some_and(|s| members.contains(&s.id()))).map(|g| g.total_s).sum();
-        if (fs.total_s - waiting.min(fs.total_s)) / fs.total_s < MIN_CPU_PART {
+        let loading = self.loading.get(&f).copied().unwrap_or(0.0);
+        if (fs.total_s - waiting.min(fs.total_s)) / fs.total_s - loading < MIN_CPU_PART {
             return None;
         }
         let below = self.tree.below(f);
@@ -253,12 +289,53 @@ impl Walk<'_, '_> {
                 return;
             }
         } else if let Some(r) = self.holds(f) {
-            self.regions.push(r);
+            // A function that only runs its steps one after the other holds no loop a fix has to
+            // preserve: the steps are the regions, unless none of them holds enough by itself.
+            let before = self.regions.len();
+            if self.only_sequences(f, &kids) {
+                for (c, _) in &kids {
+                    self.explore(*c);
+                }
+            }
+            if self.regions.len() == before {
+                self.regions.push(r);
+            }
             return;
         }
         for (c, _) in kids {
             self.explore(c);
         }
+    }
+
+    /// Whether `f` does next to nothing itself and calls each step that takes time outside any loop.
+    fn only_sequences(&self, f: u32, kids: &[(u32, f64)]) -> bool {
+        let p = self.input.profile;
+        let fs = &p.functions[f as usize];
+        let Some((_, symbol)) = self.input.graph.find(&fs.symbol.id()) else { return false };
+        let last = |name: &str| name.rsplit(['.', ':']).next().unwrap_or(name).to_owned();
+        let calls = |child: &SymbolRef, s: &CallSite| {
+            s.resolved.as_deref().map_or_else(|| last(&s.callee) == last(&child.name), |id| id == child.id())
+        };
+        // A decorator or a dispatcher calls whatever it was given, under a name of its own. With no call
+        // in a loop it only passes the time on, to however many functions there are.
+        let passes_on = symbol.calls.iter().all(|s| s.loop_depth == 0);
+        let named = |c: u32| symbol.calls.iter().any(|s| calls(&p.functions[c as usize].symbol, s));
+        let dispatches = passes_on && kids.iter().any(|(c, _)| !named(*c));
+        let steps: Vec<_> = kids.iter().filter(|(_, t)| dispatches || p.share(*t) >= MIN_REGION_SHARE).collect();
+        let covered: f64 = steps.iter().map(|(_, t)| t).sum();
+        if covered < DOMINANT_CHILD * fs.total_s {
+            return false;
+        }
+        steps.iter().all(|(c, seconds)| {
+            // A helper that others call too stays part of each caller's region.
+            let step = &p.functions[*c as usize];
+            if step.total_s > 1.05 * seconds {
+                return false;
+            }
+            let child = &step.symbol;
+            let mut sites = symbol.calls.iter().filter(|s| calls(child, s)).peekable();
+            (dispatches || sites.peek().is_some()) && sites.all(|s| s.loop_depth == 0)
+        })
     }
 }
 
@@ -377,6 +454,7 @@ impl Detector for HotCompute {
             input,
             reach: &reach,
             tree: Tree::build(p),
+            loading: loading(p),
             foreign: below_project(p, bucket, false),
             foreign_any: below_project(p, |fs| bucket(fs).map(|_| ()), true),
             seen: HashSet::new(),
@@ -489,12 +567,20 @@ fn build(input: &DetectInput<'_>, reach: &Reach<'_>, region: &Region) -> Option<
 
     // Slow patterns in the hot functions, with the own time of the function that holds each.
     let mut smells: Vec<(SmellKind, f64, Location)> = Vec::new();
+    // The function that holds each pattern, in step with `smells`. The region is named after its
+    // outermost function, and the pattern is often one call below it.
+    let mut holders: Vec<&str> = Vec::new();
     for (i, self_s) in &hot {
         let f = &p.functions[*i as usize];
         if let Some((file, sym)) = input.graph.find(&f.symbol.id()) {
             for s in sym.smells.iter().filter(|s| ALGORITHMIC.contains(&s.kind)) {
+                let spent = at_line(f, s.kind, s.line);
+                if spent.is_some_and(|spent| spent < HOT_SELF * root.total_s) {
+                    continue;
+                }
                 let note = format!("{}: {}", smell_words(s.kind), s.detail);
-                smells.push((s.kind, *self_s, place(&file.path, s.line, s.line, note)));
+                smells.push((s.kind, spent.unwrap_or(*self_s), place(&file.path, s.line, s.line, note)));
+                holders.push(&f.symbol.name);
             }
         }
     }
@@ -543,9 +629,9 @@ fn build(input: &DetectInput<'_>, reach: &Reach<'_>, region: &Region) -> Option<
     let js = matches!(language, Some(Language::JavaScript | Language::TypeScript));
 
     let locations;
-    let outcome = if let Some((kind, _, _)) = smells.iter().max_by(|a, b| a.1.total_cmp(&b.1)) {
+    let outcome = if let Some((at, (kind, _, _))) = smells.iter().enumerate().max_by(|a, b| a.1.1.total_cmp(&b.1.1)) {
         locations = smells.iter().map(|s| s.2.clone()).collect::<Vec<_>>();
-        smell_outcome(input, *kind, name, (cpu_s, portable_s), port_ok, language)?
+        smell_outcome(input, *kind, (name, holders[at]), (cpu_s, portable_s), port_ok, language)?
     } else {
         locations = vec![place(&root.symbol.file, target.line, target.line, "the region that burns the CPU")];
         plain_outcome(input, name, (cpu_s, portable_s), port_ok, js, language, reasons)?
@@ -573,13 +659,25 @@ fn build(input: &DetectInput<'_>, reach: &Reach<'_>, region: &Region) -> Option<
 fn smell_outcome(
     input: &DetectInput<'_>,
     kind: SmellKind,
-    name: &str,
+    (name, holder): (&str, &str),
     (cpu_s, portable_s): (f64, f64),
     port_ok: bool,
     language: Option<Language>,
 ) -> Option<Outcome> {
     let sh = share(input, cpu_s);
     let words = smell_words(kind);
+    // The share is the region's. When the pattern sits in a function the region calls, the title says
+    // so: naming the outer function alone sends the reader to code that has no such loop.
+    let title = if holder == name {
+        format!("{} of the run goes to {words} in `{name}`", pct(sh))
+    } else {
+        format!("{} of the run goes through `{name}`: {words} in `{holder}`", pct(sh))
+    };
+    let shows = if holder == name {
+        format!("the code shows {words}")
+    } else {
+        format!("the code of `{holder}` shows {words}")
+    };
     let wanted: &[PlayKind] = if kind == SmellKind::RecursionWithoutMemo {
         &[PlayKind::Algorithm, PlayKind::Cache]
     } else if port_ok {
@@ -592,9 +690,9 @@ fn smell_outcome(
     if first == PlayKind::NativePort {
         // The better algorithm is turned off: only the port is left, so it is estimated as a port.
         return Some(Outcome {
-            title: format!("{} of the run goes to {words} in `{name}`", pct(sh)),
+            title: title.clone(),
             summary: format!(
-                "`{name}` and what it calls spend {} ({} of the run) computing, and the code shows {words}. \
+                "`{name}` and what it calls spend {} ({} of the run) computing, and {shows}. \
                  It takes data in and gives data back, so it can move to Rust behind the same function. \
                  The result stays the same and the computing runs several times faster.",
                 secs(cpu_s),
@@ -613,9 +711,9 @@ fn smell_outcome(
         "A better algorithm or data structure keeps the result and does less work."
     };
     Some(Outcome {
-        title: format!("{} of the run goes to {words} in `{name}`", pct(sh)),
+        title,
         summary: format!(
-            "`{name}` and what it calls spend {} ({} of the run) computing, and the code shows {words}. \
+            "`{name}` and what it calls spend {} ({} of the run) computing, and {shows}. \
              That shape does more work than the problem needs, so the time grows quickly with the size of the data. \
              {cure}",
             secs(cpu_s),
@@ -776,6 +874,78 @@ mod tests {
     }
 
     #[test]
+    fn a_function_that_only_runs_its_steps_gives_way_to_them() {
+        // The start of the program is not a wrapper by its share: loading modules took a third of the run.
+        let build = |depth: u8| {
+            let mut w = World::new(10.0);
+            let start = w.project(FILE, "<module>", 0.1, 9.9);
+            let report = w.project(FILE, "report", 0.1, 6.5);
+            let load = w.project(FILE, "Reader.load", 2.0, 2.0);
+            let crunch = w.project(FILE, "crunch", 4.0, 4.0);
+            w.edge(start, report, 6.5);
+            w.edge(report, load, 2.0);
+            w.edge(report, crunch, 4.0);
+            let site = format!("{FILE}::crunch");
+            w.code(
+                FILE,
+                vec![
+                    sym("report", 1, 9).calls("reader.load", 3, 0, None).calls("crunch", 4, depth, Some(&site)),
+                    sym("Reader.load", 11, 19),
+                    sym("crunch", 21, 39),
+                ],
+            );
+            run(&w).iter().flat_map(target_ids).collect::<Vec<_>>()
+        };
+        assert_eq!(build(0), ["app/calc.py::crunch", "app/calc.py::Reader.load"]);
+        // With a loop around a step the function itself is what a fix has to look at.
+        assert_eq!(build(1), ["app/calc.py::report"]);
+    }
+
+    #[test]
+    fn a_dispatcher_gives_way_to_what_it_was_given() {
+        let build = |depth: u8| {
+            let mut w = World::new(10.0);
+            let start = w.project(FILE, "<module>", 0.1, 9.0);
+            let call = w.project("app/dispatch.py", "Dispatch.__call__", 0.2, 8.0);
+            let paths = w.project(FILE, "paths", 4.0, 4.0);
+            let groups = w.project(FILE, "groups", 3.4, 3.4);
+            let tiny = w.project(FILE, "tiny", 0.4, 0.4);
+            w.edge(start, call, 8.0);
+            w.edge(call, paths, 4.0);
+            w.edge(call, groups, 3.4);
+            w.edge(call, tiny, 0.4);
+            w.code("app/dispatch.py", vec![sym("Dispatch.__call__", 1, 9).calls("self.func", 3, depth, None)]);
+            w.code(FILE, vec![sym("paths", 1, 9), sym("groups", 11, 19), sym("tiny", 21, 22)]);
+            run(&w).iter().flat_map(target_ids).collect::<Vec<_>>()
+        };
+        assert_eq!(build(0), ["app/calc.py::paths", "app/calc.py::groups"]);
+        assert_eq!(build(1), ["app/dispatch.py::Dispatch.__call__"]);
+    }
+
+    #[test]
+    fn loading_modules_is_not_computing() {
+        let mut w = World::new(10.0);
+        let start = w.project(FILE, "<module>", 0.0, 10.0);
+        let get = w.project("app/lazy.py", "__getattr__", 0.1, 5.0);
+        let load = w.func("<frozen importlib._bootstrap>", "_find_and_load", Origin::Runtime, 1.0, 4.9);
+        let module = w.project("app/big.py", "<module>", 3.9, 3.9);
+        let hot = w.project(FILE, "hot", 4.0, 4.0);
+        w.edge(start, get, 5.0);
+        w.edge(start, hot, 4.0);
+        w.edge(get, module, 3.9);
+        w.stack(&[start, get, load], 1.0);
+        w.stack(&[start, get, load, module], 3.9);
+        w.stack(&[start, get], 0.1);
+        w.stack(&[start, hot], 4.0);
+        w.code(FILE, vec![sym("hot", 1, 9)]);
+        // What the loaded module works out itself is computing, wherever it was asked for.
+        assert_eq!(
+            run(&w).iter().flat_map(target_ids).collect::<Vec<_>>(),
+            ["app/calc.py::hot", "app/big.py::<module>"]
+        );
+    }
+
+    #[test]
     fn the_call_tree_can_be_read_off_the_stacks_when_there_are_no_edges() {
         let mut w = chain(FILE);
         w.profile.edges.clear();
@@ -823,7 +993,9 @@ mod tests {
         with_symbol(&mut w, "leaf", |s| s.smell(SmellKind::NestedLoop, 47));
         let found = run(&w);
         let f = &found[0];
-        assert_eq!(f.title, "90% of the run goes to a loop inside a loop in `hot`");
+        // The region is `hot`, and the loop is in `leaf`, one call below it: both are named.
+        assert_eq!(f.title, "90% of the run goes through `hot`: a loop inside a loop in `leaf`");
+        assert!(f.summary.contains("the code of `leaf` shows a loop inside a loop"), "{}", f.summary);
         assert_eq!(f.plays, [PlayKind::Algorithm, PlayKind::NativePort]);
         close(f.estimate.low, 0.9 * 0.3);
         close(f.estimate.high, 0.9 * 0.9);
@@ -832,6 +1004,24 @@ mod tests {
         assert_eq!((f.locations[0].file.as_str(), f.locations[0].line), (FILE, 47));
         assert_eq!(target_ids(f), ["app/calc.py::hot"]);
         assert_readable(&found);
+    }
+
+    #[test]
+    fn a_pattern_on_a_line_that_takes_no_time_is_not_what_is_slow() {
+        let mut w = chain(FILE);
+        with_symbol(&mut w, "leaf", |s| s.smell(SmellKind::LinearSearchInLoop, 47));
+        let leaf = w.profile.functions.iter().position(|f| f.symbol.name == "leaf").unwrap();
+        let slow = |w: &World| run(w)[0].title.contains("searching a list inside a loop");
+        // Nothing is known about the lines.
+        assert!(slow(&w));
+        let own = w.profile.functions[leaf].self_s;
+        w.profile.functions[leaf].lines = [(45, own * 0.98), (47, own * 0.02)].into();
+        assert!(!slow(&w));
+        w.profile.functions[leaf].lines = [(45, own * 0.4), (47, own * 0.6)].into();
+        assert!(slow(&w));
+        // Too little is placed to rule a line out.
+        w.profile.functions[leaf].lines = [(45, own * 0.1)].into();
+        assert!(slow(&w));
     }
 
     #[test]

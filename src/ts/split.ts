@@ -1,6 +1,7 @@
 import * as t from '@babel/types';
 import type { Scope } from '@babel/traverse';
 import { change, code, edit, type Unit, type NamedFunction } from './syntax.js';
+import { touchesSplitBuiltins } from './prefix.js';
 import { indent, localName, repeated } from './membership.js';
 import type { Rewrite } from '../model.js';
 
@@ -43,7 +44,12 @@ export function remainder(scope: Scope, value: t.Node | null | undefined) {
 
 export function splitRemainder(unit: Unit, fn: NamedFunction) {
   const out: { source: string; rule: Rewrite }[] = [];
-  if (!unit.text.includes('.split') || /\bRegExp\s*(?:\.|\[)/.test(unit.text)) return out;
+  if (
+    !unit.text.includes('.split') ||
+    /\bRegExp\s*(?:\.|\[)/.test(unit.text) ||
+    touchesSplitBuiltins(unit, fn, true)
+  )
+    return out;
   fn.path.traverse({
     CallExpression(p) {
       const call = p.node;
@@ -78,7 +84,11 @@ export function splitRemainder(unit: Unit, fn: NamedFunction) {
       const padding = indent(unit, pos);
       const line = unit.text.slice(unit.text.lastIndexOf('\n', pos - 1) + 1, pos);
       const gap = line.trim() ? ' ' : nl + padding;
-      const first = `const ${idx} = typeof ${name} === 'string' ? ${name}.indexOf('${split.delimiter}') : null;`;
+      // A hoisted function can run before a module-level const is initialized.
+      // Keep that read on the string path. Custom receivers still run the original call.
+      const arg = call.arguments[0];
+      const ready = t.isIdentifier(arg) ? ` && ${arg.name} !== null` : '';
+      const first = `const ${idx} = typeof ${name} === 'string'${ready} ? ${name}.indexOf('${split.delimiter}') : null;`;
       const miss = idx + ' < 0' + (split.nonempty ? ' || ' + idx + ' === ' + name + '.length - 1' : '');
       const fallback = code(unit, call);
       const expr = `${idx} === null ? ${fallback}${gap}  : ${miss} ? [${name}]${gap}  : [${name}.slice(0, ${idx}), ${name}.slice(${idx} + 1), '']`;

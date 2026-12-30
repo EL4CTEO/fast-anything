@@ -3,14 +3,15 @@
 //! go/parser, and bridged with the Windows loader or dlopen through cgo elsewhere.
 
 use crate::backend::{self, Profile, Recording};
-use crate::hotspot::{Hotspot, Param};
+use crate::called::{COLLECTOR, Called, IDLE};
+use crate::hotspot::{Hotspot, Param, hottest};
 use crate::native::{self, Flavor, Patches};
 use crate::python::DISABLE_ENV;
 use crate::state::{Ctx, Port, Verify};
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -74,7 +75,7 @@ impl GoRun {
     fn parse(args: &[String]) -> Result<GoRun> {
         ensure!(
             args.first().map(String::as_str) == Some("run"),
-            "start the command with  go run  (e.g.  fast-anything scan -- go run .)"
+            "start the command with  go run  (e.g.  fast scan -- go run .)"
         );
         let mut i = 1;
         let mut flags = Vec::new();
@@ -226,6 +227,41 @@ fn find_body(name: &str, hint: u32) -> impl Fn(&str) -> Option<usize> {
     move |text: &str| native::body_line(text, hint, |l| l.starts_with(&header) || l.starts_with(&generic))
 }
 
+/// Ends the line after the `{` of a function written on one line, so that code can go into its body.
+/// What followed keeps its line number.
+fn opened(text: &str, name: &str, hint: u32, file: &Path) -> String {
+    let header = [format!("func {name}("), format!("func {name}[")];
+    let mut at = 0;
+    let starts = text.split_inclusive('\n').enumerate().filter_map(|(i, line)| {
+        at += line.len();
+        header.iter().any(|h| line.starts_with(h.as_str())).then_some((i + 1, at - line.len(), line))
+    });
+    let Some((number, start, line)) = starts.min_by_key(|(i, ..)| (*i as i64 - i64::from(hint)).abs()) else {
+        return text.to_owned();
+    };
+    let mut depth = 0;
+    for (i, c) in line.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '{' if depth == 0 && !["interface", "struct"].iter().any(|w| line[..i].trim_end().ends_with(w)) => {
+                let (head, rest) = text.split_at(start + i + 1);
+                let inside = line[i + 1..].trim();
+                if inside.is_empty() || inside.starts_with("//") {
+                    break;
+                }
+                let file = file.file_name().map_or_else(Default::default, |n| n.to_string_lossy());
+                return format!("{head}\n//line {file}:{number}\n{rest}");
+            }
+            // The result type `interface{}` closes what it opens.
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    text.to_owned()
+}
+
 /// Generated files and a deferred hook in main, for one build. Undone by the returned Patches.
 fn instrument(
     ctx: &Ctx,
@@ -247,8 +283,11 @@ fn instrument(
         Some(i) => extra.remove(i).1,
         None => fs::read_to_string(&main.path)?,
     };
+    let text = opened(&text, "main", main.line, &main.path);
     let hooked =
         native::insert_in_body(&text, "//", "hooks", "defer fastAnythingDone()", find_body("main", main.line))?;
+    let hooked =
+        keep_lines(&hooked, main.path.file_name().map_or_else(Default::default, |n| n.to_string_lossy()).as_ref());
     let hooks = main_dir.join("fast_anything_hooks.go");
     patches.write(&hooks, HOOKS)?;
     patches.write(&main.path, &hooked)?;
@@ -262,7 +301,92 @@ fn instrument(
         patches.write(&path, &text)?;
     }
     created.retain(|p| p.parent() == Some(main_dir.as_path()));
+    // os.Exit ends the program without the deferred call: say it through the hook, which saves first.
+    for file in fs::read_dir(&main_dir)?.filter_map(|e| Some(e.ok()?.path())) {
+        let name = file.file_name().map_or_else(Default::default, |n| n.to_string_lossy().into_owned());
+        if !name.ends_with(".go") || name.ends_with("_test.go") || name == "fast_anything_hooks.go" {
+            continue;
+        }
+        if let Some(text) = fs::read_to_string(&file).ok().and_then(|text| saved_exits(&text)) {
+            patches.write(&file, &text)?;
+        }
+    }
     Ok((patches, created))
+}
+
+/// The text with `os.Exit` going through the hook, or None when it has none. Lines stay where they are.
+fn saved_exits(text: &str) -> Option<String> {
+    let code = code_only(text);
+    code.lines().any(|line| line.split("//").next().unwrap_or("").trim_end() == "package main").then_some(())?;
+    // The name of an import is a text, so it is read from the source. Under another name it is not `os`.
+    text.lines().any(|line| matches!(line.trim(), "\"os\"" | "import \"os\"")).then_some(())?;
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut done = 0;
+    for (at, found) in code.match_indices("os.Exit") {
+        let before = code.as_bytes()[..at].last();
+        let after = code.as_bytes().get(at + found.len());
+        if before.is_some_and(|b| part(*b) || *b == b'.') || after.is_some_and(|b| part(*b)) {
+            continue;
+        }
+        out.push_str(&text[done..at]);
+        out.push_str("fastAnythingExit");
+        done = at + found.len();
+    }
+    if done == 0 {
+        return None;
+    }
+    out.push_str(&text[done..]);
+    // Go refuses an import that nothing uses.
+    out.push_str("\nvar _ = os.Exit\n");
+    Some(out)
+}
+
+/// The source with comments and texts blanked out: same length, same lines.
+fn code_only(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = text[i + 2..].find("*/").map_or(bytes.len(), |end| i + 2 + end + 2);
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote && (quote == b'`' || bytes[i] != b'\n') {
+                    i += if bytes[i] == b'\\' && quote != b'`' { 2 } else { 1 };
+                }
+                i = (i + 1).min(bytes.len());
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        for b in &mut out[start..i] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+/// Tells the compiler that what follows our block is where it was before, so the profile and the
+/// app's own stack traces give the lines of the source.
+fn keep_lines(text: &str, file: &str) -> String {
+    let (begin, end) = backend::markers("//", "hooks");
+    let (Some(from), Some(to)) = (text.find(&begin), text.find(&end)) else { return text.to_owned() };
+    let Some(rest) = text[to..].find('\n').map(|at| to + at + 1) else { return text.to_owned() };
+    let next = text[..from].matches('\n').count() + 1;
+    format!("{}//line {file}:{next}\n{}", &text[..rest], &text[rest..])
 }
 
 fn parse_duration(s: &str) -> Option<f64> {
@@ -284,38 +408,171 @@ fn parse_duration(s: &str) -> Option<f64> {
     })
 }
 
-/// (flat, cum) seconds per symbol from  go tool pprof -top.
-fn parse_top(text: &str) -> HashMap<String, (f64, f64)> {
-    let mut out = HashMap::new();
-    let mut rows = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("flat") {
-            rows = true;
-            continue;
+/// A sampled function and the line it was at, 0 when that is not known.
+type Frame = (String, u32);
+
+/// `main.count C:\\app\\main.go:9`, or the name alone.
+fn frame(text: &str) -> Frame {
+    let (name, place) = text.split_once(' ').unwrap_or((text, ""));
+    let line = place.rsplit_once(':').and_then(|(_, line)| line.trim().parse().ok()).unwrap_or(0);
+    (name.to_owned(), line)
+}
+
+/// The stacks of  go tool pprof -traces -lines: seconds, and the functions with the innermost first.
+fn parse_traces(text: &str) -> Vec<(f64, Vec<Frame>)> {
+    let mut out: Vec<(f64, Vec<Frame>)> = Vec::new();
+    for block in text.split("-----------+").skip(1) {
+        let mut seconds = None;
+        let mut frames = Vec::new();
+        // The first line is the rest of the ruler. Labels, `key:value`, come before the sampled time.
+        for line in block.lines().skip(1) {
+            let line = line.trim();
+            let name = match seconds {
+                Some(_) => line,
+                None => {
+                    let (first, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+                    seconds = parse_duration(first);
+                    if seconds.is_none() {
+                        continue;
+                    }
+                    rest.trim()
+                }
+            };
+            if !name.is_empty() {
+                frames.push(frame(name.trim_end_matches(" (inline)")));
+            }
         }
-        if !rows {
-            continue;
-        }
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        let (Some(flat), Some(cum)) = (parse_duration(cols[0]), parse_duration(cols[3])) else { continue };
-        let name = cols[5..].join(" ");
-        let name = name.trim_end_matches(" (inline)").to_string();
-        let e = out.entry(name).or_insert((0.0, 0.0));
-        e.0 += flat;
-        e.1 = f64::max(e.1, cum);
+        out.extend(seconds.filter(|_| !frames.is_empty()).map(|s| (s, frames)));
     }
     out
 }
 
+/// runtime/pprof.StartCPUProfile samples at 100 Hz. Confirm that period in
+/// the CPU traces themselves, before collapsing stacks or adding idle time.
+/// A different sampler, a few long stacks or a trace with no CPU work
+/// cannot establish a single sample's weight.
+fn cpu_interval(text: &str, stacks: &[(f64, Vec<Frame>)]) -> Option<f64> {
+    const PERIOD: f64 = 0.010;
+    let (header, _) = text.split_once("-----------+")?;
+    if !header.lines().any(|line| line.trim() == "Type: cpu") {
+        return None;
+    }
+    let mut singles = 0;
+    for (seconds, _) in stacks {
+        let count = seconds / PERIOD;
+        if !(count >= 1.0 && (count - count.round()).abs() < 1e-6) {
+            return None;
+        }
+        if count.round() == 1.0 {
+            singles += 1;
+        }
+    }
+    (singles >= 2).then_some(PERIOD)
+}
+
+/// The declared function a sampled name belongs to: a closure (`Load.func1`, `Load.gowrap2`) is part of
+/// the function it is written in, and an instance (`Max[...]`) of the generic one.
+fn declared(name: &str) -> String {
+    let mut name = name.replace("[...]", "");
+    while let Some((head, last)) = name.rsplit_once('.') {
+        let digits = last.strip_prefix("func").or_else(|| last.strip_prefix("gowrap")).unwrap_or(last);
+        if head.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            break;
+        }
+        name.truncate(head.len());
+    }
+    name
+}
+
+/// What a sampled function of the module took.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Spent {
+    /// Its own code and the library, runtime and system calls it makes.
+    own: f64,
+    total: f64,
+    /// The part of `own` below each function outside the module that it calls directly.
+    outside: BTreeMap<String, f64>,
+    /// The part of `total` at each line: its own code, or a call it waits for.
+    lines: BTreeMap<u32, f64>,
+}
+
+/// Seconds per function of the module. Go programs spend much of their time in the runtime and in the
+/// system, which nobody can edit: the innermost function of the module answers for the calls it makes.
+fn spent(stacks: &[(f64, Vec<Frame>)], known: &HashSet<&str>) -> HashMap<String, Spent> {
+    let mut out: HashMap<String, Spent> = HashMap::new();
+    for (seconds, frames) in stacks {
+        let mut seen: Vec<String> = Vec::new();
+        let mut below: Option<&str> = None;
+        for (frame, line) in frames {
+            let name = declared(frame);
+            if !known.contains(name.as_str()) {
+                below = Some(frame);
+                continue;
+            }
+            if seen.contains(&name) {
+                continue;
+            }
+            let row = out.entry(name.clone()).or_default();
+            row.total += seconds;
+            if *line > 0 {
+                *row.lines.entry(*line).or_default() += seconds;
+            }
+            if seen.is_empty() {
+                row.own += seconds;
+                if let Some(call) = below {
+                    *row.outside.entry(call.to_owned()).or_default() += seconds;
+                }
+            }
+            seen.push(name);
+        }
+    }
+    out
+}
+
+/// The frames of a stack. Work for the garbage collector is told under one name, whichever function had to
+/// help it.
+fn read_stack(frames: &[Frame]) -> Vec<&str> {
+    let collects = |name: &str| matches!(name, "runtime.gcBgMarkWorker" | "runtime.gcAssistAlloc" | "runtime.bgsweep");
+    if frames.iter().any(|(name, _)| collects(name)) {
+        return vec![COLLECTOR];
+    }
+    frames.iter().map(|(name, _)| name.as_str()).collect()
+}
+
+/// The module or the package of the standard library a function comes from. None for the runtime, which
+/// nobody calls by choice, and for what the compiler added to a package of the project.
+fn library(frame: &str, packages: &HashSet<&str>) -> Option<String> {
+    let folder = frame.rfind('/').map_or(0, |at| at + 1);
+    let package = &frame[..folder + frame[folder..].find('.')?];
+    let own = package.is_empty() || packages.contains(package) || package.starts_with("main");
+    let runtime = ["runtime", "internal", "syscall", "type:", "sync", "reflect", "unsafe"];
+    if own || runtime.iter().any(|name| package.split('/').next() == Some(name)) {
+        return None;
+    }
+    let parts: Vec<&str> = package.split('/').collect();
+    // A version in the path of a module, as in gopkg.in/yaml.v3, was cut at its dot.
+    let host = parts[0].contains('.');
+    Some(if host { parts[..parts.len().min(3)].join("/") } else { package.to_owned() })
+}
+
+/// Functions that mostly wait for one call outside the module: the call is what to avoid or batch.
+fn outside_notes(times: &HashMap<String, Spent>, wall: f64) -> Vec<String> {
+    let mut rows: Vec<(&String, &Spent)> = times.iter().filter(|(_, s)| s.own >= 0.05 * wall).collect();
+    rows.sort_by(|a, b| b.1.own.total_cmp(&a.1.own).then(a.0.cmp(b.0)));
+    rows.into_iter()
+        .take(3)
+        .filter_map(|(name, s)| {
+            let (call, time) = s.outside.iter().max_by(|a, b| a.1.total_cmp(b.1))?;
+            let short = |full: &str| full.rsplit('/').next().unwrap_or(full).to_owned();
+            (time / s.own >= 0.5)
+                .then(|| format!("{} spends {:.0}% of its time in {}", short(name), time / s.own * 100.0, short(call)))
+        })
+        .collect()
+}
+
 /// (folder, name) of every function a sampled function calls: those are listed too, as helpers that get
 /// ported with their caller. At most a thousand functions are sampled, so this is one pass over the module.
-fn called_by_sampled<'a>(
-    funcs: &'a [Func],
-    times: &HashMap<String, (f64, f64)>,
-) -> HashSet<(Option<&'a Path>, &'a str)> {
+fn called_by_sampled<'a>(funcs: &'a [Func], times: &HashMap<String, Spent>) -> HashSet<(Option<&'a Path>, &'a str)> {
     funcs
         .iter()
         .filter(|g| times.contains_key(&g.symbol))
@@ -351,24 +608,52 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     let wall = started.elapsed().as_secs_f64();
     ensure!(!killed, "the app was still running 15s after --duration");
     ensure!(out.status.success(), "the app failed ({}):\n{}", out.status, tail(&combined(&out), 30));
-    ensure!(pprof.exists(), "no profile was written: does main return normally (no os.Exit)?");
-    let top = output(
-        Command::new(go).args(["tool", "pprof", "-top", "-cum", "-nodecount=1000"]).arg(&bin).arg(&pprof),
+    ensure!(
+        pprof.exists(),
+        "no profile was written: does the program end by itself, and not through os.Exit in another package?"
+    );
+    let traces = output(
+        Command::new(go).args(["tool", "pprof", "-traces", "-lines", "-nodecount=0"]).arg(&bin).arg(&pprof),
         "go tool pprof",
     )?;
-    ensure!(top.status.success(), "reading the profile failed:\n{}", tail(&combined(&top), 10));
-    let times = parse_top(&String::from_utf8_lossy(&top.stdout));
+    ensure!(traces.status.success(), "reading the profile failed:\n{}", tail(&combined(&traces), 10));
+    // Every program of the module has a package `main`: only the one that ran was sampled.
+    let main_dir = run.main_dir(&ctx.root);
+    let ran = |f: &&Func| f.package != "main" || f.path.parent().map(util::absolute).as_ref() == Some(&main_dir);
+    let funcs: Vec<Func> = funcs.iter().filter(ran).cloned().collect();
+    let known: HashSet<&str> = funcs.iter().map(|f| f.symbol.as_str()).collect();
+    let traces = String::from_utf8_lossy(&traces.stdout);
+    let stacks = parse_traces(&traces);
+    let times = spent(&stacks, &known);
     let called = called_by_sampled(&funcs, &times);
     let mut functions: Vec<Hotspot> = Vec::new();
+    let mut rows: HashMap<&str, usize> = HashMap::new();
     for f in &funcs {
-        let sampled = times.get(&f.symbol).copied();
+        let sampled = times.get(&f.symbol);
         let helper = called.contains(&(f.path.parent(), f.name.as_str()));
         if sampled.is_some() || helper {
-            let (flat, cum) = sampled.unwrap_or_default();
-            functions.push(hotspot(ctx, f, flat, cum));
+            let (own, total) = sampled.map(|s| (s.own, s.total)).unwrap_or_default();
+            let mut row = hotspot(ctx, f, own, total);
+            // A method the compiler wrote for the function sits at no line of it.
+            let lines = sampled.into_iter().flat_map(|s| &s.lines).map(|(line, spent)| (*line, *spent));
+            row.lines = hottest(lines.filter(|(line, _)| (f.line..=f.end_line).contains(line)), total, wall);
+            rows.insert(&f.symbol, functions.len());
+            functions.push(row);
         }
     }
-    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&out) })
+    let packages: HashSet<&str> = funcs.iter().map(|f| f.package.as_str()).collect();
+    let mut called = Called::new(
+        stacks.iter().map(|(seconds, frames)| (*seconds, read_stack(frames))),
+        &functions,
+        |frame| rows.get(declared(frame).as_str()).copied(),
+        |frame| library(frame, &packages),
+    );
+    called.interval = cpu_interval(&traces, &stacks);
+    // The samples are of processor time. What the threads together did not use, the program waited.
+    called.add(IDLE, wall - stacks.iter().map(|(seconds, _)| seconds).sum::<f64>());
+    let called = Some(called);
+    let notes = outside_notes(&times, wall);
+    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&out), called })
 }
 
 fn pkg_name(ctx: &Ctx, hs: &Hotspot) -> Result<String> {
@@ -461,7 +746,9 @@ pub fn record(ctx: &Ctx, go: &str, args: &[String], hs: &Hotspot, out: &Path, li
     )?;
     ensure!(app.status.success(), "the app failed while recording ({}):\n{}", app.status, tail(&combined(&app), 30));
     serde_json::from_str(
-        &fs::read_to_string(&meta).context("nothing was recorded: does main return normally (no os.Exit)?")?,
+        &fs::read_to_string(&meta).context(
+            "nothing was recorded: does the program end by itself, and not through os.Exit in another package?",
+        )?,
     )
     .context("reading the recording summary")
 }
@@ -623,6 +910,41 @@ pub fn disable(ctx: &Ctx, port: &Port) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_library_has_the_name_of_its_module() {
+        let packages = HashSet::from(["example.com/shop/cart"]);
+        let name = |frame: &str| library(frame, &packages);
+        assert_eq!(name("regexp.(*Regexp).doExecute").as_deref(), Some("regexp"));
+        assert_eq!(name("encoding/json.(*decodeState).object").as_deref(), Some("encoding/json"));
+        assert_eq!(
+            name("github.com/yuin/goldmark/v2/parser.(*parser).Parse").as_deref(),
+            Some("github.com/yuin/goldmark")
+        );
+        assert_eq!(name("runtime.mallocgc"), None);
+        assert_eq!(name("internal/bytealg.IndexByte"), None);
+        assert_eq!(name("example.com/shop/cart.init"), None);
+        assert_eq!(name("main.main.func1"), None);
+        let at = |names: &[&str]| -> Vec<Frame> { names.iter().map(|n| ((*n).to_owned(), 0)).collect() };
+        assert_eq!(read_stack(&at(&["runtime.scanobject", "runtime.gcBgMarkWorker"])), [COLLECTOR]);
+        assert_eq!(read_stack(&at(&["main.a", "main.main"])), ["main.a", "main.main"]);
+    }
+
+    #[test]
+    fn an_exit_of_the_program_saves_first() {
+        let text = "package main\n\nimport (\n\t\"os\"\n)\n\n// os.Exit(9)\nfunc main() {\n\ts := `os.Exit(1)` + \"é \\\" os.Exit(2)\"\n\t_ = s\n\tend := os.Exit\n\t/* os.Exit(3) */ os.Exit(4)\n\tend(my.os.Exit, os.Exiting)\n}\n";
+        let got = saved_exits(text).unwrap();
+        assert_eq!(got.matches("fastAnythingExit").count(), 2, "{got}");
+        assert!(got.contains("end := fastAnythingExit\n") && got.contains("/* os.Exit(3) */ fastAnythingExit(4)"));
+        assert!(
+            got.contains("// os.Exit(9)") && got.contains("`os.Exit(1)`") && got.contains("my.os.Exit, os.Exiting")
+        );
+        assert!(got.ends_with("\nvar _ = os.Exit\n"));
+        assert_eq!(got.lines().count(), text.lines().count() + 2);
+        assert!(saved_exits(&text.replace("\"os\"", "os \"example.com/os\"")).is_none());
+        assert!(saved_exits(&text.replace("package main", "package other")).is_none());
+        assert!(saved_exits("package main\n\nimport \"os\"\n\nfunc main() { os.Getenv(\"A\") }\n").is_none());
+    }
 
     #[test]
     fn the_bridge_returns_the_ports_error() {
@@ -898,7 +1220,7 @@ func main() {
         ];
         // a big module: none of these is sampled, so none adds to what is listed
         funcs.extend((0..20_000).map(|i| function(&format!("c/f{}.go", i % 50), &format!("f{i}"), &["help"])));
-        let times = HashMap::from([("main.hot".to_string(), (0.1, 0.2))]);
+        let times = HashMap::from([("main.hot".to_string(), Spent::default())]);
         let called = called_by_sampled(&funcs, &times);
         let dir = |p: &'static str| Path::new(p).parent();
         assert!(called.contains(&(dir("a/x.go"), "help")) && called.contains(&(dir("a/x.go"), "other")));
@@ -1158,11 +1480,71 @@ func main() {
         let r = GoRun::parse(&s(&["run", "main.go", "fuzzy.go", "a"])).unwrap();
         assert!(r.files_mode() && r.targets.len() == 2 && r.args == ["a"]);
         assert!(GoRun::parse(&s(&["build", "."])).is_err());
-        let top = "      flat  flat%   sum%        cum   cum%\n     210ms 14.38% 14.38%     1.42s 97.26%  main.main\n    1210ms 82.88% 97.26%     1210ms 82.88%  main.work (inline)\n";
-        let t = parse_top(top);
-        assert!((t["main.main"].1 - 1.42).abs() < 1e-9 && (t["main.work"].0 - 1.21).abs() < 1e-9);
         assert_eq!(rust_type("[][2]int").as_deref(), Some("Vec<[i64; 2]>"));
         assert_eq!(rust_type("map[string][]float64").as_deref(), Some("std::collections::HashMap<String, Vec<f64>>"));
         assert!(is_go("go") && is_go("C:\\Go\\bin\\go.exe") && !is_go("gofmt"));
+    }
+
+    #[test]
+    fn our_own_code_does_not_move_the_lines_of_the_source() {
+        let source = "package main\n\nfunc main() {\n\twork()\n}\n";
+        let hooked = native::insert_in_body(source, "//", "hooks", "defer done()", find_body("main", 3)).unwrap();
+        let text = keep_lines(&hooked, "app.go");
+        assert!(text.contains("\n//line app.go:4\n\twork()\n"), "{text}");
+        assert_eq!(keep_lines(source, "app.go"), source);
+    }
+
+    #[test]
+    fn a_function_on_one_line_can_take_our_code() {
+        let file = Path::new("app.go");
+        let source = "package main\n\nfunc main() { work(map[string]int{}) }\n";
+        let text = opened(source, "main", 3, file);
+        assert_eq!(text, "package main\n\nfunc main() {\n//line app.go:3\n work(map[string]int{}) }\n");
+        let hooked = native::insert_in_body(&text, "//", "hooks", "defer done()", find_body("main", 3)).unwrap();
+        assert!(keep_lines(&hooked, "app.go").contains("//line app.go:4\n//line app.go:3\n work("), "{hooked}");
+        let any = "func pick(f func(int) int, x struct{}) interface{} { return x }\n";
+        assert!(opened(any, "pick", 1, file).contains("interface{} {\n//line app.go:1\n return x }"));
+        for same in ["func main() {\n\twork()\n}\n", "func main() { // go\n\twork()\n}\n", "func other() { x() }\n"] {
+            assert_eq!(opened(same, "main", 1, file), same);
+        }
+    }
+
+    #[test]
+    fn go_cpu_interval_requires_consistent_cpu_traces() {
+        let period = |text: &str| cpu_interval(text, &parse_traces(text));
+        let cpu = "Type: cpu\nDuration: 2s\n-----------+---\n10ms main.a\n-----------+---\n10ms main.b\n-----------+---\n30ms main.c\n";
+        assert_eq!(period(cpu), Some(0.01));
+        assert_eq!(period(&cpu.replace("Type: cpu", "Type: delay")), None);
+        assert_eq!(period(&cpu.replace("Type: cpu", "")), None);
+        assert_eq!(period(&cpu.replace("30ms", "25ms")), None);
+        assert_eq!(period(&cpu.replace("10ms", "20ms")), None);
+        assert_eq!(period("Type: cpu\n-----------+---\n10ms main.a\n"), None);
+        assert_eq!(period("Type: cpu\nDuration: 10ms\n"), None);
+    }
+
+    #[test]
+    fn time_in_the_system_belongs_to_the_function_that_asked_for_it() {
+        let text = "Type: cpu\nDuration: 1s\n-----------+-----\n      30ms   runtime.cgocall\n             os.Stat (inline)\n             \
+                    a.org/lint.findProject\n             a.org/lint.(*Linter).Lint.func2\n             main.main\n\
+                    -----------+-----\n     key:value\n      10ms   a.org/lint.max[...]\n             a.org/lint.max[...]\n             \
+                    a.org/lint.(*Linter).Lint\n             main.main\n-----------+-----\n      20ms   runtime.gcBgMarkWorker\n";
+        let stacks = parse_traces(text);
+        assert_eq!(stacks.len(), 3);
+        assert_eq!(stacks[0].1[1], ("os.Stat".to_owned(), 0));
+        assert_eq!(
+            frame("a.org/lint.(*Linter).Lint D:\\my app\\lint.go:42"),
+            ("a.org/lint.(*Linter).Lint".to_owned(), 42)
+        );
+        let known =
+            HashSet::from(["a.org/lint.findProject", "a.org/lint.(*Linter).Lint", "a.org/lint.max", "main.main"]);
+        let times = spent(&stacks, &known);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let find = &times["a.org/lint.findProject"];
+        assert!(near(find.own, 0.03) && near(find.total, 0.03));
+        let lint = &times["a.org/lint.(*Linter).Lint"];
+        assert!(near(lint.own, 0.0) && near(lint.total, 0.04), "{lint:?}");
+        assert!(near(times["a.org/lint.max"].total, 0.01), "a recursive call counts once");
+        assert!(near(times["main.main"].total, 0.04));
+        assert_eq!(outside_notes(&times, 0.1), ["lint.findProject spends 100% of its time in os.Stat"]);
     }
 }

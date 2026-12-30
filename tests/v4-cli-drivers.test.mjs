@@ -47,6 +47,9 @@ test(
   'Windows batch classification catches a change on the generated empty parcel',
   { skip: win ? false : 'Requires Windows cmd.exe' },
   async (t) => {
+    // `.\` is needed, not decoration. Windows can be set to stop cmd.exe from looking in the
+    // current folder (the environment variable NoDefaultCurrentDirectoryInExePath), and then a
+    // bare `region.cmd` is "not recognized". `.\region.cmd` works with and without that setting.
     const argv = ['cmd.exe', '/d', '/q', '/c', '.\\region.cmd'];
     const run = spawnSync(argv[0], argv.slice(1), {
       cwd: resolve('examples/v4-batch'),

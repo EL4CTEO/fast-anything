@@ -136,6 +136,8 @@ test('local HTTP scenarios retry readiness, overlap ordered lanes and exclude wa
   assert.equal(activity.length, 7);
   assert.match(activity, /3/);
   const output = renderService(report);
+  assert.doesNotMatch(output, /SHA-256/);
+  assert.match(renderService(report, true), /SHA-256/);
   assert.match(output, /p95/);
   assert.match(output, /HTTP 302/);
   assert.doesNotMatch(output + JSON.stringify({ report, steps }), /PRIVATE/);

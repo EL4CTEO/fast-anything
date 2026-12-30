@@ -273,6 +273,8 @@ pub struct ProofConfig {
     pub runs: u32,
     /// Timed runs per side at most, when the first ones are too noisy to call.
     pub max_runs: u32,
+    /// Stop timing before `runs` rounds when an exact test already settles the verdict.
+    pub early_stop: bool,
     /// A measured gain below this is not worth a change.
     pub min_gain: Fraction,
     /// Peak memory may grow by this much at most.
@@ -296,6 +298,7 @@ impl Default for ProofConfig {
         ProofConfig {
             runs: 7,
             max_runs: 21,
+            early_stop: true,
             min_gain: Fraction(0.03),
             max_memory_growth: Fraction(0.15),
             fuzz: 200,
@@ -420,7 +423,7 @@ impl Config {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Fault::usage("no-config", format!("there is no {CONFIG_FILE} in {}", root.display()))
-                    .hint("run  fast-anything init  to create one")
+                    .hint("run  fast init  to create one")
                     .into());
             }
             Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {}", path.display()))),

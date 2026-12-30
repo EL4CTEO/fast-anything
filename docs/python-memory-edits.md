@@ -31,15 +31,15 @@ A field search can scan twice and still allocate the returned field. Inputs with
 Use a trusted project with deterministic output. For example, run a Python batch with a memory objective and review the resulting patch.
 
 ```sh
-fast-anything optimize --native --goal memory -- python report.py
-fast-anything diff --session SESSION_ID
+fast optimize --native --goal memory -- python report.py
+fast diff --session SESSION_ID
 ```
 
 The [Python range example](memory-python.md) covers another way to remove temporary lists.
 
 ## Reproduce the allocation test
 
-After building V4, run `node --test tests/v4-python-memory-split.test.mjs`. The test generates 65,536 log records and checks each result against both the original function and a known answer. It starts CPython's `tracemalloc` after constructing the input and stops it after each call.
+After building, run `node --test tests/v4-python-memory-split.test.mjs`. The test generates 65,536 log records and checks each result against both the original function and a known answer. It starts CPython's `tracemalloc` after constructing the input and stops it after each call.
 
 | Operation | Input bytes | Original traced peak | Edited traced peak |
 | --- | ---: | ---: | ---: |
@@ -48,4 +48,4 @@ After building V4, run `node --test tests/v4-python-memory-split.test.mjs`. The 
 | Read the first text record | 2,228,224 | 5,413,176 B | 74 B |
 | Read the last byte record without a trailing newline | 2,228,223 | 4,888,888 B | 186 B |
 
-These figures come from one Windows run with CPython 3.15.3. They cover allocations traced during the call. Whole-process peak memory also includes the interpreter, the input buffer and the rest of the workload. Use the normal V4 verification result to judge the effect on your command.
+These figures come from one Windows run with CPython 3.15.3. They cover allocations traced during the call. Whole-process peak memory also includes the interpreter, the input buffer and the rest of the workload. Use the normal verification result to judge the effect on your command.

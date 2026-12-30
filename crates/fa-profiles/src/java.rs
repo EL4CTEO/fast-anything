@@ -3,7 +3,7 @@
 //! the Foreign Function & Memory API: nothing to install beyond a JDK 22+.
 
 use crate::backend::{self, Profile, Recording};
-use crate::hotspot::{Hotspot, Param};
+use crate::hotspot::{Hotspot, Param, credit, hottest};
 use crate::native::{self, Flavor, Patches};
 use crate::python::DISABLE_ENV;
 use crate::state::{Ctx, Port, Verify};
@@ -11,7 +11,7 @@ use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -144,7 +144,7 @@ fn entry(args: &[String]) -> Result<&str> {
     match args.get(i) {
         Some(f) if f.ends_with(".java") => Ok(f),
         _ => bail!(
-            "run the app as a source file:  fast-anything scan -- java App.java  (jar and classpath apps aren't supported yet)"
+            "run the app as a source file:  fast scan -- java App.java  (jar and classpath apps aren't supported yet)"
         ),
     }
 }
@@ -394,27 +394,35 @@ pub(crate) fn profile_with(
         by_name.entry((m.class.clone(), m.name.clone())).or_default().push(i);
     }
     let (mut total, mut own, mut incl) = (0u64, HashMap::<usize, u64>::new(), HashMap::<usize, u64>::new());
+    let mut lines = HashMap::<(usize, u32), u64>::new();
     for ev in &events {
         let Some(frames) = ev["values"]["stackTrace"]["frames"].as_array() else { continue };
         if frames.is_empty() {
             continue;
         }
         total += 1;
-        let mut seen = HashSet::new();
-        for (depth, f) in frames.iter().enumerate() {
-            let class = f["method"]["type"]["name"].as_str().unwrap_or_default().replace('/', ".");
-            let name = f["method"]["name"].as_str().unwrap_or_default().to_string();
-            let Some(cands) = by_name.get(&(class, name)) else { continue };
-            let line = f["lineNumber"].as_i64().unwrap_or(0) as u32;
-            let i =
-                *cands.iter().find(|&&i| methods[i].line <= line && line <= methods[i].end_line).unwrap_or(&cands[0]);
-            if depth == 0 {
-                *own.entry(i).or_default() += 1;
-            }
-            if seen.insert(i) {
-                *incl.entry(i).or_default() += 1;
-            }
+        // A sample that stopped inside the JDK (ArrayList.contains, a stream stage) is the cost of the app's
+        // method that called it.
+        let mut at = Vec::new();
+        let app: Vec<Option<usize>> = frames
+            .iter()
+            .map(|f| {
+                let class = f["method"]["type"]["name"].as_str().unwrap_or_default().replace('/', ".");
+                let name = f["method"]["name"].as_str().unwrap_or_default().to_string();
+                let cands = by_name.get(&(class, name))?;
+                let line = f["lineNumber"].as_i64().unwrap_or(0) as u32;
+                let within = |i: usize| methods[i].line <= line && line <= methods[i].end_line;
+                let method = *cands.iter().find(|&&i| within(i)).unwrap_or(&cands[0]);
+                if within(method) && !at.iter().any(|(seen, _)| *seen == method) {
+                    at.push((method, line));
+                }
+                Some(method)
+            })
+            .collect();
+        for place in at {
+            *lines.entry(place).or_default() += 1;
         }
+        credit(app, 1, &mut own, &mut incl);
     }
     ensure!(total > 0, "the flight recording has no samples: does the app run long enough (a second or more)?");
     let mut keep: Vec<usize> = incl.keys().copied().collect();
@@ -435,17 +443,14 @@ pub(crate) fn profile_with(
     let functions = keep
         .into_iter()
         .map(|i| {
-            hotspot(
-                ctx,
-                &methods[i],
-                total as f64,
-                wall,
-                own.get(&i).copied().unwrap_or(0),
-                incl.get(&i).copied().unwrap_or(0),
-            )
+            let whole = incl.get(&i).copied().unwrap_or(0);
+            let mut row = hotspot(ctx, &methods[i], total as f64, wall, own.get(&i).copied().unwrap_or(0), whole);
+            let own_lines = lines.iter().filter(|((method, _), _)| *method == i);
+            row.lines = hottest(own_lines.map(|((_, line), n)| (*line, *n as f64)), whole as f64, total as f64);
+            row
         })
         .collect();
-    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&run) })
+    Ok(Profile { wall, base: ".".into(), functions, notes: Vec::new(), output: combined(&run), called: None })
 }
 
 // ------------------------------------------------------------------ editing the source

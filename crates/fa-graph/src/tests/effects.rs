@@ -66,13 +66,168 @@ fn python_a_parameter_called_random_is_not_nondeterministic() {
 
 #[test]
 fn javascript_nondeterministic_covers_math_random_and_dates() {
-    let f = js(
-        "function f() {\n  const a = Math.random();\n  const b = Date.now();\n  const c = new Date();\n  return [a, b, c];\n}\n",
+    let f = js("function f() {
+          return [Math.random(), Date.now(), new Date(), Date(0).length,
+                  globalThis.Math.random(), globalThis.Date.now(), globalThis.process.uptime()];
+        }");
+    assert_eq!(
+        sym(&f, "f").effects.nondeterministic,
+        [
+            "Math.random",
+            "Date.now",
+            "new Date",
+            "Date",
+            "globalThis.Math.random",
+            "globalThis.Date.now",
+            "globalThis.process.uptime",
+        ]
     );
-    let nd = &sym(&f, "f").effects.nondeterministic;
-    assert!(nd.contains(&"Math.random".to_string()), "{nd:?}");
-    assert!(nd.contains(&"Date.now".to_string()), "{nd:?}");
-    assert!(nd.iter().any(|e| e.contains("Date")), "{nd:?}");
+}
+
+#[test]
+fn javascript_local_bindings_shadow_clock_and_random_sources() {
+    let f = js("const Date = x => x;
+        function f(globalThis) {
+          const Math = globalThis.Math;
+          return Date(0) + Math.random() + globalThis.Date.now();
+        }
+        function g(items) {
+          const { Math } = globalThis;
+          return items.map(process => process.uptime()).length + Math.random();
+        }");
+    assert!(sym(&f, "f").effects.nondeterministic.is_empty());
+    assert_eq!(sym(&f, "g").effects.nondeterministic, ["Math.random"]);
+}
+
+#[test]
+fn javascript_shadowing_ends_at_the_callback_or_block_boundary() {
+    let f = js("function score(items) {
+            const first = items.map(Math => Math.random());
+            { const Date = x => x; first.push(Date(0)); }
+            return first.length + Math.random() + Date.now();
+        }
+        function scoped(items) {
+            return items.map(Math => Math.random()).length;
+        }
+        function alias() {
+            const Math = globalThis.Math;
+            return Math.random();
+        }");
+    assert_eq!(sym(&f, "score").effects.nondeterministic, ["Math.random", "Date.now"]);
+    assert!(sym(&f, "scoped").effects.nondeterministic.is_empty());
+    assert_eq!(sym(&f, "alias").effects.nondeterministic, ["Math.random"]);
+}
+
+#[test]
+fn typescript_date_calls_and_constructed_values_are_distinct() {
+    let f = ts("function current() {
+            return [globalThis.Date(), new globalThis.Date(), globalThis.process.hrtime.bigint()];
+        }
+        function value(ms: number) {
+            return new globalThis.Date(ms).getTime();
+        }");
+    assert_eq!(
+        sym(&f, "current").effects.nondeterministic,
+        ["globalThis.Date", "new globalThis.Date", "globalThis.process.hrtime.bigint"]
+    );
+    assert!(sym(&f, "value").effects.nondeterministic.is_empty());
+}
+
+#[test]
+fn javascript_volatile_bindings_cover_renamed_methods_and_objects() {
+    let f = js("const draw = Math.random, { now: stamp } = Date;
+        const { Math: M } = globalThis;
+        function reads() {
+            const random = M.random, {now: read} = globalThis.Date;
+            const D = Date, next = draw, { random: roll } = Math;
+            return [stamp(), draw(), random(), read(), D.now(), next(), roll(), new D(), D(0)];
+        }
+        function pure(ms) {
+            const D = Date, cb = Math.random;
+            return [new D(ms), typeof cb, M.round(ms)];
+        }");
+    assert_eq!(
+        sym(&f, "reads").effects.nondeterministic,
+        ["stamp", "draw", "random", "read", "D.now", "next", "roll", "new D", "D"]
+    );
+    assert!(sym(&f, "pure").effects.nondeterministic.is_empty());
+}
+
+#[test]
+fn javascript_volatile_aliases_respect_block_callback_and_parameter_shadows() {
+    let f = js("const read = Date.now;
+        function local(Math, read, globalThis) {
+            const draw = Math.random, D = globalThis.Date;
+            return [draw(), read(), D.now()];
+        }
+        function blocked(items) {
+            const before = items.map(read => read());
+            { const read = () => 0; before.push(read()); }
+            return before;
+        }
+        function outside(items) {
+            { const read = () => 0; items.push(read()); }
+            return read();
+        }
+        function scoped(items) {
+            { const roll = Math.random; items.push(roll()); }
+            return items.length;
+        }");
+    for name in ["local", "blocked"] {
+        assert!(sym(&f, name).effects.nondeterministic.is_empty(), "{name}");
+    }
+    assert_eq!(sym(&f, "outside").effects.nondeterministic, ["read"]);
+    assert_eq!(sym(&f, "scoped").effects.nondeterministic, ["roll"]);
+}
+
+#[test]
+fn typescript_volatile_aliases_reach_iterator_callbacks_and_static_subscripts() {
+    let f = ts("function stamps(items: number[]) {
+            const read = (Date['now'] as () => number);
+            const draw = Math.random.bind(Math);
+            const { hrtime: clock } = process;
+            return [items.map(read), draw(), clock.bigint()];
+        }");
+    assert_eq!(sym(&f, "stamps").effects.nondeterministic, ["read", "draw", "clock.bigint"]);
+}
+
+#[test]
+fn javascript_reads_in_callback_expressions_and_parameter_defaults_are_effects() {
+    let f = js("function direct(xs) { return xs.map(Date['now']); }
+        function bound(xs) { return xs.map(Math.random.bind(Math)); }
+        function defaulted(x = Date.now()) { const Date = x => x; return x; }
+        function deterministic() { const Epoch = Date.bind(null, 0); return new Epoch(); }");
+    for name in ["direct", "bound", "defaulted"] {
+        assert!(!sym(&f, name).effects.nondeterministic.is_empty(), "{name}");
+    }
+    assert!(sym(&f, "deterministic").effects.nondeterministic.is_empty());
+}
+
+#[test]
+fn javascript_volatile_bindings_do_not_leak_or_disappear_at_scope_boundaries() {
+    let f = js("{ const Date = () => 0; }
+        function now() { return Date.now(); }
+        function factory() { const get = Date.now; function inner() { return get(); } return inner; }
+        function fake(Math) { function inner() { return Math.random(); } return inner; }
+        function other(get) { return get(); }");
+    assert_eq!(sym(&f, "now").effects.nondeterministic, ["Date.now"]);
+    assert_eq!(sym(&f, "factory.<locals>.inner").effects.nondeterministic, ["get"]);
+    for name in ["fake.<locals>.inner", "other"] {
+        assert!(sym(&f, name).effects.nondeterministic.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn javascript_volatile_assignments_follow_the_call_order() {
+    let f = js("function draw() { let read; read = Math.random; return read(); }
+        function constant() { let read = Date.now; read = () => 0; return read(); }
+        function earlier() { let read = Date.now; const x = read(); read = () => 3; return x; }
+        function maybe(flag) { let read = Date.now; if (flag) read = () => 0; return read(); }
+        function sometimes(flag) { let read = () => 0; if (flag) { read = Date.now; } return read(); }");
+    for name in ["draw", "earlier", "maybe", "sometimes"] {
+        assert_eq!(sym(&f, name).effects.nondeterministic, ["read"], "{name}");
+    }
+    assert!(sym(&f, "constant").effects.nondeterministic.is_empty());
 }
 
 #[test]

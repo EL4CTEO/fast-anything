@@ -1,6 +1,7 @@
 import { cacheable } from './insights.js';
 import { protectedSource } from './languages.js';
-import { symbolId, type Facts, type Hot, type Scan, type SymbolRef } from './model.js';
+import type { Facts, Hot, Scan, SymbolRef } from './model.js';
+import { symbolId } from './meta.js';
 
 export type ArchitectureEdge = {
   caller: SymbolRef;
@@ -59,7 +60,9 @@ function valid({ file, name, line }: SymbolRef) {
     count(line) &&
     !/^[<(]/.test(name) &&
     !/^(?:[\\/]|[a-z]:)|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(file) &&
-    !/::|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(file + name)
+    // An ID is split at its first `::`. A name can hold more of them, as `Cart::total` in Rust.
+    !file.includes('::') &&
+    !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(file + name)
   );
 }
 
@@ -373,6 +376,22 @@ export function architecture(scan: Scan): Architecture | undefined {
   if (scan.hot.some((h) => h.runtime))
     notes.push('Site lines refer to the runtime module. Edit the mapped source.');
   return { opportunities, notes };
+}
+
+export function architectureSummary(
+  structure?: Architecture,
+  suitable: (focus: SymbolRef) => boolean = () => true,
+) {
+  if (!structure) return;
+  const opportunities = structure.opportunities.filter(({ focus }) => suitable(focus)).slice(0, 2);
+  if (!opportunities.length) return;
+  return {
+    opportunities: opportunities.map(({ edges, ...row }) => ({
+      ...row,
+      edges: edges.slice(0, 2).map((edge) => ({ ...edge, sites: edge.sites.slice(0, 2) })),
+    })),
+    notes: structure.notes.slice(0, 2),
+  };
 }
 
 export function architectureBrief(scan: Scan, focus: SymbolRef): string[] {

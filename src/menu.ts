@@ -6,6 +6,7 @@ import {
   clip,
   columns,
   coral,
+  faint,
   interactive,
   ivory,
   muted,
@@ -118,7 +119,7 @@ export function menuFrame(state: MenuState, w: number, rows: number) {
     );
     for (const part of header.slice(1)) lines.push('  ' + bold(clip(part, max - 3)));
   }
-  if (size >= 7) lines.push('  ' + muted('─'.repeat(max - 3)));
+  if (size >= 7) lines.push('  ' + faint('─'.repeat(max - 3)));
   const showGuide = size >= 4;
   // On narrow screens give the selected option its full width below the list.
   // Reserve the same space across cursor moves so the menu does not jump.
@@ -199,33 +200,44 @@ export function watchStop(cancel: () => void) {
   };
 }
 
+const rowsOf = (lengths: number[], cols: number) =>
+  lengths.reduce((total, len) => total + Math.max(1, Math.ceil(len / cols)), 0);
+
 // Only redraw this menu's lines. Keep previous results and the user's shell history intact.
+// Notes explain the question. They leave the screen with it, so going back never piles them up.
 export async function choose(
   title: string,
   items: MenuItem[],
   extra: MenuItem[] = [],
   keepRows = 0,
+  notes: string[] = [],
 ): Promise<string | undefined> {
   const input = process.stdin,
     output = process.stdout;
   const state = new MenuState(title, items, extra);
   const raw = !!input.isRaw;
+  const noteRows = rowsOf(notes.map(columns), Math.max(1, output.columns ?? 92));
+  // Too tall to redraw with the menu: print the notes once so none of them is cut.
+  const fits = interactive && noteRows + 11 <= (output.rows ?? 24) - keepRows;
+  if (!fits) for (const line of notes) console.log(line);
+  const head = fits ? notes : [];
   let previous: number[] = [],
     step = 1;
   const erase = () => {
     if (!interactive) return previous.length ? '\n' : '';
     if (!previous.length) return '';
     const cols = Math.max(1, output.columns ?? 92);
-    const rows = previous.reduce((total, len) => total + Math.max(1, Math.ceil(len / cols)), 0);
+    const rows = rowsOf(previous, cols);
     const n = Math.max(0, Math.min(rows - 1, (output.rows ?? 24) - 1));
     return '\r' + (n ? '\x1b[' + n + 'A' : '') + '\x1b[J';
   };
   const paint = () => {
     const height = output.rows ?? 24;
-    const available = Math.min(height, Math.max(6, height - keepRows));
+    const available = Math.min(height, Math.max(6, height - keepRows - (fits ? noteRows : 0)));
     const frame = menuFrame(state, Math.min(width(), (output.columns ?? 92) - 1), available);
-    const next = erase() + frame.lines.join('\n');
-    previous = frame.lines.map(columns);
+    const lines = [...head, ...frame.lines];
+    const next = erase() + lines.join('\n');
+    previous = lines.map(columns);
     step = frame.limit;
     output.write(next);
   };
@@ -283,16 +295,23 @@ export function isCancel(value: unknown): value is typeof cancel {
 export async function confirm({
   message,
   initialValue,
+  notes = [],
 }: {
   message: string;
   initialValue: boolean;
+  notes?: string[];
 }): Promise<boolean | typeof cancel> {
   const yes = { value: 'yes', label: 'Yes' },
     no = { value: 'no', label: 'No' };
   // Never clip the substance of an approval on a small screen.
   const separate = wrap(message, width() - 13).length > 3 || (process.stdout.rows ?? 24) < 11;
-  if (separate) for (const part of wrap(message)) console.log('  ' + ivory(part));
-  const id = await choose(separate ? 'Continue?' : message, initialValue ? [yes, no] : [no, yes]);
+  const id = await choose(
+    separate ? 'Continue?' : message,
+    initialValue ? [yes, no] : [no, yes],
+    [],
+    0,
+    separate ? [...notes, ...wrap(message).map((part) => '  ' + ivory(part))] : notes,
+  );
   return id === undefined ? cancel : id === 'yes';
 }
 type Question = {
@@ -309,9 +328,15 @@ export async function text(q: Question): Promise<string | typeof cancel> {
   const input = new PassThrough(),
     output = process.stdout;
   const rl = createInterface({ input, output, terminal: interactive, historySize: 0 });
+  const cols = () => Math.max(1, output.columns ?? 92);
+  let rows = 0;
+  const print = (line: string) => {
+    console.log(line);
+    rows += rowsOf([columns(line)], cols());
+  };
   const escape = (_s: unknown, key: Key) => {
     if (key.name === 'escape') {
-      output.write('\r\x1b[2K');
+      rows += rl.getCursorPos().rows;
       rl.close();
     }
   };
@@ -323,18 +348,19 @@ export async function text(q: Question): Promise<string | typeof cancel> {
       : q.placeholder
         ? 'Example  ' + q.placeholder
         : '';
-    for (const line of wrap(q.message)) console.log('  ' + bold(line));
-    if (hint) for (const line of wrap(hint)) console.log('  ' + muted(line));
+    for (const line of wrap(q.message)) print('  ' + bold(line));
+    if (hint) for (const line of wrap(hint)) print('  ' + muted(line));
     return await new Promise<string | typeof cancel>((resolve, reject) => {
       rl.once('SIGINT', () => reject(new MenuInterrupt()));
       rl.once('close', () => resolve(cancel));
       const ask = () =>
         rl.question('  ' + coral('› '), (answer) => {
+          rows += Math.floor((4 + columns(answer)) / cols()) + 1;
           const value = answer.trim() || q.defaultValue;
           if (!value) return resolve(cancel);
           const warning = q.validate?.(value);
           if (!warning) return resolve(value);
-          for (const line of wrap(warning)) console.log('  ' + amber(line));
+          for (const line of wrap(warning)) print('  ' + amber(line));
           ask();
         });
       ask();
@@ -344,5 +370,8 @@ export async function text(q: Question): Promise<string | typeof cancel> {
     input.off('keypress', escape);
     rl.close();
     input.destroy();
+    // The answer shows up in the next step, so the question leaves the screen like a menu does.
+    const up = Math.min(rows, (output.rows ?? 24) - 1);
+    if (interactive) output.write('\r' + (up ? '\x1b[' + up + 'A' : '') + '\x1b[J');
   }
 }

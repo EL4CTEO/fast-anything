@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "project": ".",
+  "runs": 7,
+  "timeout": 45,
+  "test": ["node", "--test", "tests/v4-pr-parser.test.mjs", "examples/pr-metering/test.mjs"],
+  "suggest": ["examples/pr-metering/energy.mjs", "src/ts/syntax.ts"],
+  "workloads": [
+    {
+      "id": "v4-source-index",
+      "run": ["node", "scripts/qa/pr-parse.mjs"],
+      "maxIncreasePercent": {
+        "time": 25,
+        "memory": 20,
+        "cpu": 25
+      }
+    },
+    {
+      "id": "quarterly-billing",
+      "run": ["node", "examples/pr-metering/report.mjs", "quarter"],
+      "maxIncreasePercent": {
+        "time": 20,
+        "memory": 12,
+        "cpu": 20
+      },
+      "whenChanged": ["examples/pr-metering"]
+    },
+    {
+      "id": "monthly-billing",
+      "run": ["node", "examples/pr-metering/report.mjs", "month"],
+      "maxIncreasePercent": {
+        "time": 20,
+        "memory": 12,
+        "cpu": 20
+      },
+      "whenChanged": ["examples/pr-metering"]
+    }
+  ],
+  "protect": ["tests"]
+}

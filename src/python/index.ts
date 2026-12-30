@@ -1,3 +1,5 @@
+import { toolPath } from '../tool-path.js';
+import { deflateSync } from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -34,6 +36,11 @@ const rules = {
     reason:
       'Use an ordered dictionary for exact lists and tuples of primitive values. Keep the original loop for other inputs.',
   },
+  'python-filter': {
+    title: 'Index a list used to filter another collection',
+    reason:
+      'Build one set for exact lists or tuples of strings and integers. Preserve probe order and duplicates, with the original membership operation for other inputs.',
+  },
   'python-membership': {
     title: 'Index repeated membership checks',
     reason:
@@ -48,31 +55,68 @@ const rules = {
     reason:
       'Avoid allocating a temporary list of integer indices. Keep the original loop input for unusual bounds.',
   },
+  'python-memo': {
+    title: 'Keep the answers for texts and numbers seen before',
+    reason:
+      'Remember up to 1,024 answers of a function that only works on its text and number arguments. Other inputs run the original body.',
+  },
+  'python-pattern': {
+    title: 'Name the compiled patterns once',
+    reason: 'Compile constant patterns when the module loads instead of looking each one up on every call.',
+  },
+  'python-delimited-scan': {
+    title: 'Scan directly to the next delimiter',
+    reason:
+      'Use a negated character class in a text or offset loop. Keep the original matcher for changed patterns and custom objects.',
+  },
+  'python-regex-dispatch': {
+    title: 'Select the first matching lexer rule with one alternation',
+    reason:
+      'Use an ordered alternation to select the original matcher. Keep callbacks and state changes in the loop, and try every rule as before for unsupported inputs.',
+  },
+  'python-stream': {
+    title: 'Read the values without a temporary list',
+    reason:
+      'Hand the values to the call one by one instead of building a list of them first. This saves memory and can take a little longer.',
+  },
   'python-regex': {
     title: 'Compile the loop pattern once',
     reason: 'Compile a constant pattern on first use and call the compiled matcher on later iterations.',
   },
 };
 
-type Source = { text: string; targets: Pick<SymbolRef, 'name' | 'line'>[] };
-type Match = { id: keyof typeof rules; line: number };
+type Source = {
+  text: string;
+  squares?: number;
+  targets: (Pick<SymbolRef, 'name' | 'line'> & { select?: Pick<Rewrite, 'id' | 'line'> })[];
+};
+type Match = { id: keyof typeof rules; line: number; lines?: number[] };
+
+// Windows limits the entire command line to 32,767 characters. Compress
+// only the bundled analyzer. Project source stays on the JSON stdin pipe.
+export const analyzerCommand =
+  process.platform === 'win32'
+    ? "import base64,zlib;exec(zlib.decompress(base64.b64decode('" +
+      deflateSync(analyzer, { level: 9 }).toString('base64') +
+      "')))"
+    : analyzer;
 
 // Use a single bounded stdlib process for a scan. The only program passed
 // to -c is the static analyzer. Source bytes and selections go through stdin.
-async function analyze(files: Source[], select?: Rewrite): Promise<unknown> {
-  const input = JSON.stringify({ files, select: select && { id: select.id, line: select.line } });
+async function analyze(files: Source[], apply = false): Promise<unknown> {
+  const input = JSON.stringify({ files, apply });
   const programs = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
   for (const program of programs) {
     const result = await new Promise<{ missing?: boolean; output?: string }>((resolve) => {
       const child = execFile(
-        program,
-        ['-I', '-S', '-B', '-X', 'utf8', '-c', analyzer],
+        toolPath(program),
+        ['-I', '-S', '-B', '-X', 'utf8', '-c', analyzerCommand],
         {
           encoding: 'utf8',
           cwd: dirname(process.execPath),
           timeout: 4500,
           killSignal: 'SIGKILL',
-          maxBuffer: 2 * 1024 * 1024,
+          maxBuffer: apply ? Math.max(2 * 1024 * 1024, 2 * files.length * fileLimit) : 2 * 1024 * 1024,
           windowsHide: true,
         },
         (error, output) => resolve(error ? { missing: error.code === 'ENOENT' } : { output }),
@@ -93,6 +137,30 @@ function eligible(symbol: SymbolRef) {
     Number.isSafeInteger(symbol.line) &&
     symbol.line > 0
   );
+}
+
+/** The least part of the run that lines must take before a small change to them can be measured. */
+const LINE_SHARE = 0.01;
+
+/**
+ * Rules that only pay off over many calls need the count of the calls, and one also of the repeats.
+ * `spent` has the part of the run each line of the file takes, where the profiler could tell.
+ */
+function worthwhile({ id, line, lines }: Match, hot: Hot, spent: Map<number, number>) {
+  const { calls, distinct } = hot;
+  // One generator call can run thousands of rule checks. Require time
+  // on the actual matcher line, even when the call count is high.
+  if (id === 'python-regex-dispatch')
+    return (
+      hot.sampled === true &&
+      hot.self > 0 &&
+      (calls ?? 0) > 0 &&
+      !!hot.lines?.some(([n, share]) => n === line && share >= LINE_SHARE)
+    );
+  if (id === 'python-memo') return !!calls && !!distinct && calls >= 1000 && calls >= distinct * 4;
+  if (id !== 'python-pattern') return true;
+  const share = (lines ?? []).reduce((sum, line) => sum + (spent.get(line) ?? 0), 0);
+  return (calls ?? 0) >= 1000 && (!spent.size || share >= LINE_SHARE);
 }
 
 export async function catalogPython(scan: Scan, root: string): Promise<void> {
@@ -133,13 +201,24 @@ export async function catalogPython(scan: Scan, root: string): Promise<void> {
   if (!files.length) return;
   try {
     const result = (await analyze(files)) as Match[][][] | undefined;
-    targets.forEach((group, i) =>
+    targets.forEach((group, i) => {
+      const spent = new Map(group.flatMap((h) => h.lines ?? []));
       group.forEach((hot, j) => {
         const suggestions = (result?.[i]?.[j] ?? [])
           .filter(
             (m) =>
               Object.hasOwn(rules, m.id) &&
               Number.isSafeInteger(m.line) &&
+              worthwhile(m, hot, spent) &&
+              ((m.id !== 'python-delimited-scan' && m.id !== 'python-regex-dispatch') ||
+                ![root, dirname(join(root, hot.symbol.file))].some(
+                  (dir) =>
+                    existsSync(join(dir, 're.py')) ||
+                    existsSync(join(dir, 're', '__init__.py')) ||
+                    (m.id === 'python-regex-dispatch' &&
+                      (existsSync(join(dir, 'operator.py')) ||
+                        existsSync(join(dir, 'operator', '__init__.py')))),
+                )) &&
               (m.id !== 'python-matrix-chain' ||
                 ![root, dirname(join(root, hot.symbol.file))].some(
                   (dir) =>
@@ -149,14 +228,34 @@ export async function catalogPython(scan: Scan, root: string): Promise<void> {
           .map(({ id, line }) => ({
             id,
             line,
-            strategy: id === 'python-dedupe' || id === 'python-histogram' ? 'algorithm' : id,
+            strategy:
+              id === 'python-dedupe' || id === 'python-histogram' || id === 'python-filter'
+                ? 'algorithm'
+                : id,
             ...rules[id],
           }));
-        if (suggestions.length) hot.rewrites = suggestions;
-      }),
-    );
+        // Usually a little slower, so only somebody who asked for less memory is offered it.
+        const general = suggestions.filter((s) => s.id !== 'python-stream');
+        if (general.length) hot.rewrites = general;
+        if (general.length < suggestions.length)
+          hot.lean = suggestions.filter((s) => s.id === 'python-stream');
+      });
+    });
   } catch {
     // Missing or incompatible Python must not invalidate a measurement.
+  }
+}
+
+// The legacy formula and native port both start with a textual match.
+// Validate the complete declaration and the built-ins before either writes.
+export async function squaresDeclaration(text: string, focus: SymbolRef, line: number) {
+  if (!eligible(focus) || Buffer.byteLength(text) > fileLimit || text.includes('\ufffd')) return false;
+  try {
+    return (
+      (await analyze([{ text, squares: line, targets: [{ name: focus.name, line: focus.line }] }])) === true
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -165,18 +264,40 @@ export async function transformPython(
   focus: SymbolRef,
   rule: Rewrite,
 ): Promise<string | undefined> {
-  if (
-    !eligible(focus) ||
-    !rule ||
-    !Object.hasOwn(rules, rule.id) ||
-    !Number.isSafeInteger(rule.line) ||
-    Buffer.byteLength(text) > fileLimit ||
-    text.includes('\ufffd')
-  )
-    return;
+  return (await transformPythonBatch([{ text, changes: [{ focus, rewrite: rule }] }]))?.[0];
+}
+
+// One isolated interpreter and one parse of each original file. A missing
+// selection invalidates the batch before any source is written.
+export async function transformPythonBatch(
+  batch: { text: string; changes: { focus: SymbolRef; rewrite: Rewrite }[] }[],
+): Promise<string[] | undefined> {
+  if (!batch.length || batch.reduce((sum, b) => sum + b.changes.length, 0) > 8) return;
+  const files: Source[] = [];
+  for (const { text, changes } of batch) {
+    if (!changes.length || Buffer.byteLength(text) > fileLimit || text.includes('\ufffd')) return;
+    const targets: Source['targets'] = [];
+    for (const { focus, rewrite: rule } of changes) {
+      if (
+        !eligible(focus) ||
+        focus.file !== changes[0]!.focus.file ||
+        !rule ||
+        !Object.hasOwn(rules, rule.id) ||
+        !Number.isSafeInteger(rule.line)
+      )
+        return;
+      targets.push({ name: focus.name, line: focus.line, select: { id: rule.id, line: rule.line } });
+    }
+    files.push({ text, targets });
+  }
   try {
-    const result = await analyze([{ text, targets: [{ name: focus.name, line: focus.line }] }], rule);
-    if (typeof result === 'string' && result !== text) return result;
+    const result = await analyze(files, true);
+    if (
+      Array.isArray(result) &&
+      result.length === files.length &&
+      result.every((source, i) => typeof source === 'string' && source && source !== files[i]!.text)
+    )
+      return result;
   } catch {
     // A parse error, unexpected response or timeout cancels only this edit.
   }

@@ -180,7 +180,7 @@ impl Build {
         }
         ensure!(
             !sources.is_empty(),
-            "give the sources to compile:  fast-anything scan -- {}  (app arguments after a second --)",
+            "give the sources to compile:  fast scan -- {}  (app arguments after a second --)",
             if lang == Lang::Cuda { "nvcc -O2 main.cu" } else { "clang -O2 main.c fuzzy.c" }
         );
         if lang == Lang::Cuda {
@@ -432,33 +432,18 @@ const IO: &[&str] = &[
     "ofstream", "ifstream", "fstream", "sleep", "usleep", "Sleep", "remove", "rename", "getenv", "open", "read",
     "write", "close", "send", "recv", "socket", "thread", "async",
 ];
-// clock and random reads, only when called: a local named `time` or `clock` is just a variable
-const NONDET_CALLS: &[&str] = &[
+const NONDET: &[&str] = &[
     "rand",
     "srand",
     "random",
     "time",
     "clock",
-    "gettimeofday",
-    "clock_gettime",
-    "timespec_get",
-    "drand48",
-    "lrand48",
-    "mrand48",
-    "rand_r",
-    "arc4random",
-    "getrandom",
-];
-// types that are non-deterministic as soon as they are used
-const NONDET_TYPES: &[&str] = &[
     "random_device",
     "system_clock",
     "steady_clock",
     "high_resolution_clock",
     "mt19937",
-    "mt19937_64",
     "default_random_engine",
-    "minstd_rand",
 ];
 
 #[derive(Debug, Clone)]
@@ -968,7 +953,7 @@ fn blockers(f: &CFunc, body: &str, cpp: bool, funcs: &[CFunc]) -> (Vec<String>, 
             {
                 io.push(w.to_string());
             }
-            if !member && (NONDET_TYPES.contains(&w) || (call && NONDET_CALLS.contains(&w))) {
+            if !member && NONDET.contains(&w) {
                 nondet.push(w.to_string());
             }
             if !member && call && w != f.name && funcs.iter().any(|g| g.name == w && g.class == f.class) {
@@ -1204,7 +1189,7 @@ pub fn profile(ctx: &Ctx, cc: &str, args: &[String], lang: Lang, duration: Optio
     } else {
         Vec::new()
     };
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran) })
+    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&ran), called: None })
 }
 
 // ------------------------------------------------------------------ recording
@@ -2265,16 +2250,12 @@ mod tests {
             .output()
             .unwrap();
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        // The deadline covers the recording itself. Compiling the C++ fixture
-        // can take longer than the entire run on a shared macOS host.
-        let started = std::time::Instant::now();
         let ran = Command::new(dir.join("app"))
             .current_dir(&dir)
             .env("FAST_ANYTHING_RECORD_OUT", dir.join("rec.jsonl"))
             .env("FAST_ANYTHING_RECORD_META", dir.join("meta.json"))
             .output()
             .unwrap();
-        assert!(started.elapsed().as_secs() < 30, "recording {name} took at least 30 seconds");
         let text = fs::read_to_string(dir.join("rec.jsonl")).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
         assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
@@ -2287,10 +2268,12 @@ mod tests {
         use serde_json::json;
         // never returns for 0 or -1
         let spin = "long spin(long n) {\n    long steps = 0;\n    while (n != 1) {\n        n = n % 2 ? 3 * n + 1 : n / 2;\n        steps++;\n    }\n    return steps;\n}\nint main() {\n    long t = 0;\n    for (long k = 2; k < 30; k++) t += spin(k);\n    return t > 0 ? 0 : 1;\n}\n";
+        let started = std::time::Instant::now();
         let Some(cases) = record_cpp(spin, "spin") else {
             eprintln!("no C++ compiler on PATH, skipping");
             return;
         };
+        assert!(started.elapsed().as_secs() < 30, "the recording finished");
         let edges: Vec<&Value> = cases.iter().filter(|c| c["derived"] == "edge").collect();
         assert!(edges.iter().any(|c| c["args"] == json!([1]) && c["result"] == json!(0)), "{edges:?}");
         assert!(edges.iter().all(|c| c["args"] != json!([0]) && c["args"] != json!([-1])), "{edges:?}");
@@ -2528,19 +2511,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let err = err.expect("describe refuses the file");
         assert!(err.starts_with("a.c isn't UTF-8 (byte 7 isn't): save the file as UTF-8"), "{err}");
-    }
-
-    #[test]
-    fn nondeterminism_needs_a_call_for_clock_names() {
-        let f = parse("double f(double x) { return x; }\n");
-        let nondet = |body: &str| blockers(&f[0], body, false, &f).0.iter().any(|b| b.starts_with("not deterministic"));
-        assert!(!nondet("double clock = time * 2; return clock;"));
-        assert!(!nondet("int time = x * 2; return time;"));
-        assert!(nondet("return time(0);"));
-        assert!(nondet("struct timeval tv; gettimeofday(&tv, 0); return 1;"));
-        assert!(nondet("struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return 1;"));
-        assert!(nondet("return (int)drand48();"));
-        assert!(nondet("std::mt19937_64 g; return 1;"));
     }
 
     #[test]

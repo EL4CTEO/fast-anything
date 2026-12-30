@@ -465,7 +465,7 @@ test('inconsistent, compact and unproven results are rejected without echoing th
       (v) => {
         v.winner = 'SECRET';
       },
-      /not among the attempts/,
+      /not among the attempts.*fast status --session <id> --json/,
     ],
     [
       'rejected winner',

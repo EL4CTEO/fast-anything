@@ -32,8 +32,10 @@ pub(crate) const SKIP_DIRS: &[&str] = &[
 
 /// Files above this size are generated or data, not source.
 pub(crate) const MAX_FILE_BYTES: u64 = 1_500_000;
-/// A line longer than this many characters means minified or generated code.
+/// Long lines normally indicate minified or generated code.
 pub(crate) const MAX_LINE_CHARS: usize = 5_000;
+/// Bound the extra work of parsing inline lookup tables and Unicode ranges.
+const MAX_TABLE_BYTES: usize = 64 * 1024;
 
 /// Extra source budget for resolving observed modules through their packages.
 pub(crate) const MAX_PACKAGE_FILES: usize = 128;
@@ -110,13 +112,94 @@ fn package_entry(path: &Path) -> bool {
     )
 }
 
-/// True when some line is longer than [`MAX_LINE_CHARS`] characters (a CRLF line end does not count):
-/// minified or generated code.
-pub(crate) fn has_long_line(bytes: &[u8]) -> bool {
+fn named_declaration(head: &str) -> bool {
+    let mut parts = head.split_ascii_whitespace();
+    if !matches!(parts.next(), Some("var" | "const" | "let")) {
+        return false;
+    }
+    let Some(name) = parts.next() else { return false };
+    parts.next().is_none()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+}
+
+// Scanner implementations sometimes keep Unicode ranges on one line. Accept a standalone
+// regex literal only when most of the line consists of hexadecimal character escapes.
+// No inner slash, statement, identifier or alternative escape can hide in the pattern.
+fn unicode_ranges(literal: &str, line_len: usize) -> bool {
+    let Some(pattern) = literal.strip_prefix('/').and_then(|s| s.strip_suffix("/g").or_else(|| s.strip_suffix('/')))
+    else {
+        return false;
+    };
+    let mut bytes = pattern.as_bytes();
+    let mut escaped = 0;
+    while let Some((&c, rest)) = bytes.split_first() {
+        if c != b'\\' {
+            if !c.is_ascii_digit() && !b"[]-|()?:#*".contains(&c) {
+                return false;
+            }
+            bytes = rest;
+            continue;
+        }
+        let digits = match rest.first() {
+            Some(b'u') => 4,
+            Some(b'x') => 2,
+            _ => return false,
+        };
+        let Some(hex) = rest.get(1..=digits) else { return false };
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return false;
+        }
+        escaped += digits + 2;
+        bytes = &rest[digits + 1..];
+    }
+    escaped * 2 > line_len
+}
+
+fn scanner_table(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else { return false };
+    let length = line.len();
+    let line = line.trim();
+    if let Some(literal) = line.strip_prefix("return ").and_then(|s| s.strip_suffix(';')) {
+        return unicode_ranges(literal, length);
+    }
+    let decl = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    let Some((head, list)) = decl.split_once('=') else { return false };
+    let head = head.trim_end();
+    let list = list.trim();
+    if let Some(literal) = list.strip_suffix(';')
+        && literal.starts_with('/')
+    {
+        return named_declaration(head) && unicode_ranges(literal, length);
+    }
+    // A single, named, flat array of decimal literals. Reject calls, spreads and extra declarations.
+    if !named_declaration(head.strip_suffix(": number[]").unwrap_or(head)) {
+        return false;
+    }
+    let list = list.strip_suffix(';').unwrap_or(list).trim_end();
+    let Some(values) = list.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return false };
+    let values = values.trim_end();
+    values.strip_suffix(',').unwrap_or(values).split(',').all(|value| {
+        let value = value.trim();
+        value.len() <= 32 && value.parse::<f64>().is_ok_and(f64::is_finite)
+    })
+}
+
+/// Count characters without the CRLF. A small table inside a JS or TS source
+/// file is allowed only if most bytes still belong to ordinary lines.
+pub(crate) fn has_long_line(bytes: &[u8], language: Language) -> bool {
+    let mut tables = 0;
     bytes.split(|b| *b == b'\n').any(|l| {
         let l = l.strip_suffix(b"\r").unwrap_or(l);
         // Characters never outnumber bytes, so only a line that is long in bytes needs counting.
-        l.len() > MAX_LINE_CHARS && String::from_utf8_lossy(l).chars().count() > MAX_LINE_CHARS
+        if l.len() <= MAX_LINE_CHARS || String::from_utf8_lossy(l).chars().count() <= MAX_LINE_CHARS {
+            return false;
+        }
+        tables += l.len();
+        !matches!(language, Language::JavaScript | Language::TypeScript)
+            || tables > MAX_TABLE_BYTES
+            || tables * 2 >= bytes.len()
+            || !scanner_table(l)
     })
 }
 
@@ -227,13 +310,14 @@ pub(crate) fn walk_selected(
 ///
 /// Honours `.gitignore`; always skips `.git`, `.fast`, `node_modules`, virtual environments,
 /// caches, build output (`dist`, `build`, `target`, `.next`, `coverage`) and `vendor`; leaves out
-/// declaration files (`*.d.ts`), Python stubs (`*.pyi`), minified files (`*.min.js`, or any file with
-/// a line longer than 5,000 characters) and files over 1.5 MB. `include` and `exclude` are globs.
+/// declaration files (`*.d.ts`), Python stubs (`*.pyi`), minified files and files over 1.5 MB.
+/// Lines over 5,000 characters are excluded except for bounded numeric arrays in JavaScript
+/// and TypeScript sources. `include` and `exclude` are globs.
 pub fn discover(root: &Path, opts: &IndexOptions) -> Result<Vec<String>> {
     let found = walk(root, opts)?;
     let mut kept: Vec<String> = found
         .par_iter()
-        .filter(|c| std::fs::read(&c.abs).map(|b| !has_long_line(&b)).unwrap_or(true))
+        .filter(|c| std::fs::read(&c.abs).map(|b| !has_long_line(&b, c.language)).unwrap_or(true))
         .map(|c| c.rel.clone())
         .collect();
     kept.sort();

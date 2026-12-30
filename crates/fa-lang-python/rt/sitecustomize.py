@@ -7,6 +7,10 @@ It never raises into the program: a probe that cannot start leaves the program a
 
 import os
 import sys
+import time
+
+# Loading the probe takes a while that is not the program's.
+FAST_PROBE_BEGAN = time.time()
 
 
 def _fast_anything_start():
@@ -14,6 +18,10 @@ def _fast_anything_start():
     if not spec:
         return
     try:
+        # For the chain below: loaded before the probe watches, or they would look like the program's.
+        import importlib.util  # noqa: F401
+        import warnings  # noqa: F401
+
         import fast_probe
 
         fast_probe.start(spec)

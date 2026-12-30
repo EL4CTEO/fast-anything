@@ -33,7 +33,10 @@ export async function catalog(t) {
       const tool = tools.find((x) => x.name === item.tool);
       assert.ok(tool, 'unknown tool ' + item.tool);
       const check = validator.getValidator(tool.inputSchema)(item.args);
-      assert.ok(check.valid, item.title + ' → ' + item.tool + ' ' + JSON.stringify(item.args) + ' ' + check.errorMessage);
+      assert.ok(
+        check.valid,
+        item.title + ' → ' + item.tool + ' ' + JSON.stringify(item.args) + ' ' + check.errorMessage,
+      );
     }
     return mapped;
   };

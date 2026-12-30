@@ -1,9 +1,13 @@
 //! Private, single-request process interface. Only the coordinator writes user-facing output.
+mod account;
 mod calls;
+mod cargo_seal;
+mod children;
+mod collect;
 mod context;
 mod effects;
-mod collect;
 mod portable;
+mod power;
 mod resident;
 mod resources;
 mod verify;
@@ -40,12 +44,17 @@ struct Request {
     js_config: Option<String>,
     js_links: Vec<String>,
     runs: Option<u32>,
+    /// Upper bound for an automatic trial with a deadline. An explicit run count wins.
+    run_limit: Option<u32>,
     gain: Option<f64>,
     guard_config: Option<String>,
     guard_timeout: Option<u32>,
     diff: String,
     alloc: bool,
     quick: bool,
+    /// Sample the profile more often than usual. `scale` asks for it: its smallest sizes are short
+    /// runs, and a function seen in two samples cannot be placed on a line.
+    dense: bool,
     whole: bool,
     portable_target: bool,
     goal: resources::Goal,
@@ -97,7 +106,7 @@ fn project(r: &Request) -> Result<Project> {
             .and_then(toml::Value::as_array_mut)
         {
             langs.retain(
-                |v| !matches!(v.as_str(),Some(name) if !matches!(name,"python"|"javascript"|"typescript"|"rust"|"c"|"cpp"|"csharp"|"go"|"ruby"|"php"|"powershell"|"java"|"r"|"swift"|"kotlin"|"vue"|"svelte"|"dart"|"scala"|"lua"|"shell")),
+                |v| !matches!(v.as_str(),Some(name) if !matches!(name,"python"|"javascript"|"typescript"|"rust"|"c"|"cpp"|"csharp"|"go"|"ruby"|"php"|"powershell"|"java"|"r"|"swift"|"kotlin"|"vue"|"svelte"|"dart"|"scala"|"lua"|"shell"|"blood")),
             );
         }
         Config::parse(&toml::to_string(&table)?)?
@@ -146,12 +155,18 @@ fn project(r: &Request) -> Result<Project> {
         }
     }
     portable::configure(&mut cfg, r)?;
+    if cfg!(windows)
+        && let Some(Cmd::Argv(build)) = &cfg.checks.build
+        && let Some(build) = portable::with_lines(build)
+    {
+        cfg.checks.build = Some(Cmd::Argv(build));
+    }
     let active = cfg.workload(r.workload.as_deref())?;
     if r.whole
         || r.portable_target
         || !r.profile_command.is_empty()
         || active.profile.is_some()
-        || !portable::deep(active)
+        || !(portable::deep(active) || portable::launcher(active))
     {
         return Ok(Project::new(&r.state, cfg, Vec::new()));
     }
@@ -209,13 +224,22 @@ fn index_emitted(root: &Path, graph: &mut Graph, reports: &[fa_core::protocol::P
     }
 }
 
-fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
-    if let Some(command) = &p.config.checks.build {
-        Events.step("Building the baseline before measurement");
-        let timeout = p.config.checks.timeout.map(|s| s.duration()).unwrap_or(std::time::Duration::from_secs(300));
-        let done = fa_measure::run::run_check(p, &r.base, command, timeout, None)?;
-        ensure!(done.ok, "baseline build failed. {}", done.summary);
+/// The files of a private copy that are as Git left them, for the code map.
+struct FromGit(fa_sys::git::Sealed);
+impl fa_graph::Contents for FromGit {
+    fn id(&self, path: &str) -> Option<&str> {
+        self.0.files.get(path).map(|file| file.blob.as_str())
     }
+    fn read(&self, ids: &[&str], each: &mut dyn FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
+        self.0.read(ids, each)
+    }
+}
+
+/// Seconds between samples of a dense profile. The Python probe goes no lower than 0.5 ms, and the
+/// timer of Node on Windows gives about 0.56 ms. The scan reports the spacing it really got.
+const DENSE_INTERVAL_S: f64 = 0.00025;
+
+fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     let options = fa_graph::IndexOptions {
         include: p.config.project.include.clone(),
         exclude: p.exclude(),
@@ -224,22 +248,45 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     // The coordinator places each session in its own directory below the
     // project vault and holds its writer lock for this request.
     let home = r.state.parent().unwrap_or(&r.base);
-    let map = |scope: fa_graph::Scope<'_>| fa_graph::build_cached(&r.base, &options, home, &Events, scope);
+    let map = |scope: fa_graph::Scope<'_>| {
+        // A quick map opens a few files. For the whole project, ask Git's pack for the files that
+        // nobody touched since the copy was made. A build may have changed some: those are read.
+        let known = match scope {
+            fa_graph::Scope::Full => fa_sys::git::Sealed::of(&r.base).map(FromGit),
+            fa_graph::Scope::Observed(_) => None,
+        };
+        let known = known.as_ref().map(|known| known as &dyn fa_graph::Contents);
+        fa_graph::build_cached_with(&r.base, &options, home, &Events, scope, known)
+    };
     let mut index = if r.quick { None } else { Some(Ok(map(fa_graph::Scope::Full)?)) };
     let opts = profile::MeasureOptions {
         clean_runs: 1,
         census: !r.quick,
         memory_census: r.goal == resources::Goal::Memory || r.alloc,
         alloc: r.alloc,
+        monitor_children: p.lang(fa_core::Language::Python).is_some(),
         hygiene: Hygiene::copy(),
+        // The coordinator made the commit, and nothing here reads it back.
+        commit: false,
+        interval_s: r.dense.then_some(DENSE_INTERVAL_S),
         ..Default::default()
     };
     let slot = &mut index;
-    let m = profile::measure_with_index(
+    let mut seen = std::collections::BTreeSet::new();
+    let reporting = &mut seen;
+    let mut observed = Vec::new();
+    let mut reporting_pids = std::collections::BTreeSet::new();
+    let native = &mut observed;
+    let pids = &mut reporting_pids;
+    let m = profile::measure_with_observation(
         p,
         w,
         &r.base,
-        move |reports| {
+        move |run| {
+            let reports = &run.reports;
+            *reporting = children::seen(reports.iter().map(|report| report.argv.as_slice()), &r.base);
+            pids.extend(reports.iter().map(|report| report.pid).filter(|&pid| pid != 0));
+            native.clone_from(&run.children);
             let (built, _) = slot
                 .get_or_insert_with(|| {
                     let mut paths = std::collections::HashSet::new();
@@ -287,7 +334,10 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
          "evidence":f.evidence,"risk":f.risk,"blockers":f.blockers}));
     }
     issues.sort_by(|a, b| b["share"].as_f64().partial_cmp(&a["share"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-    let (functions, links) = context::describe(&m, &index.graph, r.quick, &wait_sites);
+    let started = children::Children::of(&m, seen, &r.base).with_observation(observed, reporting_pids);
+    let (functions, links) = context::describe(&m, &index.graph, r.quick, &wait_sites, &started, &r.base);
+    // First, because only the first notes are read.
+    let notes: Vec<_> = started.note(m.wall()).into_iter().chain(m.notes.iter().cloned()).collect();
     let mut stacks = m.stacks.clone();
     stacks.sort_by(|a, b| b.self_s.total_cmp(&a.self_s));
     let flame: Vec<_> = stacks
@@ -308,11 +358,38 @@ fn scan(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     Ok(
         json!({"level":"replay","files":report.files_total,"symbols":report.symbols,"parseErrors":report.parse_errors,"languages":m.languages,
        "index":{"parsed":report.files_parsed,"reused":report.files_reused,"removed":report.files_removed,"seconds":report.seconds,"cache":cache},
-       "seconds":m.clean_wall_s,"command":w.run.display(),"workload":w.name,"probes":m.processes,"notes":m.notes,
-       "quick":r.quick,"stdoutChecks":m.stdout_checks,"links":links,"checks":context::checks(config),
-       "issues":issues,"hot":functions,"flame":flame,"ports":config.play_enabled(fa_core::PlayKind::NativePort),
+       "seconds":m.clean_wall_s,"profileSeconds":m.wall(),"command":w.run.display(),"workload":w.name,
+       "probes":m.processes,"notes":notes,"childProcesses":started.evidence(m.wall(), &r.base),
+       "quick":r.quick,"interval":m.interval_s,"stdoutChecks":m.stdout_checks,"links":links,"checks":context::checks(config),
+       "issues":issues,"hot":functions,"account":account::of(&m, &started),"libraries":account::libraries(&m),"flame":flame,"ports":config.play_enabled(fa_core::PlayKind::NativePort),
        "built":config.checks.build.is_some(),"tests":config.checks.test.is_some(),"runs":config.proof.runs,"gain":config.proof.min_gain.0}),
     )
+}
+
+/// The scan the workload allows. Whether a shell or a task runner starts anything we can time is
+/// only known after a run: when it does not, the command is measured as a whole.
+fn observe(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
+    if p.langs.is_empty() {
+        return portable::scan(p, w, r);
+    }
+    if portable::deep(w) {
+        return scan(p, w, r);
+    }
+    match scan(p, w, r) {
+        Ok(found)
+            if found["hot"].as_array().is_some_and(|rows| !rows.is_empty())
+                || (found["probes"].as_u64().unwrap_or(0) > 0
+                    && found["childProcesses"].as_array().is_some_and(|rows| !rows.is_empty())) =>
+        {
+            Ok(found)
+        }
+        _ => {
+            // The same build and the same workload configuration apply even
+            // when the launcher didn't start a process we could instrument.
+            let whole = Project::new(&r.state, p.config.clone(), Vec::new());
+            portable::scan(&whole, w, r)
+        }
+    }
 }
 
 fn execute() -> Result<Value> {
@@ -331,6 +408,13 @@ fn execute() -> Result<Value> {
     } else {
         io::stdin().read_to_string(&mut data)?;
     }
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--cargo-seal") {
+        return Ok(Value::String(cargo_seal::digest(&data)?));
+    }
+    // `power` is arithmetic on the numbers it is sent: no checkout, no project, no program runs.
+    if power::wanted(&data) {
+        return power::run(&data);
+    }
     let r: Request = serde_json::from_str(&data).context("invalid worker request")?;
     if r.op == "version" {
         return Ok(json!({"version":env!("CARGO_PKG_VERSION"),"protocol":2}));
@@ -339,7 +423,11 @@ fn execute() -> Result<Value> {
         r.base.is_absolute() && r.state.is_absolute() && r.base.join(".git").exists() && r.base.starts_with(&r.state),
         "expected a private checkout"
     );
-    let p = project(&r)?;
+    let mut p = project(&r)?;
+    // Beside the folders of the projects, so that Python's own modules are compiled once and for all.
+    let shared = r.state.ancestors().nth(2).unwrap_or(&r.state).join(".pyc");
+    let _modules = fa_measure::bytecode::Bytecode::new(&shared, &r.state);
+    p.bytecode = Some(shared);
     let w = p.config.workload(r.workload.as_deref())?;
     ensure!(
         !r.quick || (r.op == "scan" && !p.langs.is_empty()),
@@ -348,7 +436,36 @@ fn execute() -> Result<Value> {
     let filters = fa_measure::run::stdout_filter(w)?;
     match r.op.as_str() {
         "scan" => {
-            let mut view = if p.langs.is_empty() { portable::scan(&p, w, &r)? } else { scan(&p, w, &r)? };
+            // Build once before choosing a profiler. A launcher fallback must not
+            // rerun a build, and all adapters need its time and peak memory.
+            let build_seconds = if let Some(command) = &p.config.checks.build {
+                Events.step("Building the baseline outside the timer");
+                let timeout = if p.langs.is_empty() {
+                    verify::check_limit(&p)
+                } else {
+                    p.config.checks.timeout.map(|s| s.duration()).unwrap_or(std::time::Duration::from_secs(300))
+                };
+                let done = fa_measure::run::run_check(&p, &r.base, command, timeout, None)?;
+                ensure!(done.ok, "baseline build failed. {}", done.summary);
+                verify::note_memory(&r.state, done.sample.peak_rss_bytes)?;
+                Some(done.sample.wall_s)
+            } else {
+                None
+            };
+            // A launcher may need both the instrumented and the portable
+            // path. Warm the baseline once, before the first clean sample.
+            for n in 1..=w.warmup {
+                Events.detail(&format!("warm-up run {n} of {}", w.warmup));
+                fa_measure::run::warm(&p, &r.base, w, Hygiene::copy())?;
+            }
+            let measured = Workload { warmup: 0, ..w.clone() };
+            let mut view = observe(&p, &measured, &r)?;
+            if let Some(seconds) = build_seconds {
+                view["buildSeconds"] = json!(seconds);
+            }
+            if w.warmup > 0 {
+                view["warmup"] = json!(w.warmup);
+            }
             if w.stdout == fa_core::config::StdoutMode::Ignore {
                 view["stdoutPolicy"] = json!({"mode":"ignore"});
             } else if let Some(filters) = filters {

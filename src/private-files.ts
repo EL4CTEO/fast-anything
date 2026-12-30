@@ -9,6 +9,13 @@ export const privateNames = [
   '.npmrc',
   '.pypirc',
   '.netrc',
+  '_netrc',
+  '.htpasswd',
+  '.dockercfg',
+  '.aws',
+  '.ssh',
+  '.kube',
+  '.gnupg',
   '.git-credentials',
   '.envrc',
   'id_rsa',
@@ -21,6 +28,12 @@ export const privateNames = [
   '*.key',
   '*.p12',
   '*.pfx',
+  '*.ppk',
+  '*.jks',
+  '*.keystore',
+  '*.kdbx',
+  '*.tfstate',
+  '*.tfstate.backup',
 ];
 
 const names = new Set(privateNames.filter((name) => !name.includes('*')));

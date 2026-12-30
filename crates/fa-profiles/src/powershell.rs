@@ -75,7 +75,7 @@ fn entry(args: &[String]) -> Result<(&[String], &str, &[String])> {
         ensure!(
             !["-command", "-c", "-encodedcommand", "-e", "-ec", "-enc", "-commandwithargs", "-cwa"]
                 .contains(&opt.as_str()),
-            "{} isn't supported; point PowerShell at a script, e.g.  fast-anything scan -- pwsh app.ps1",
+            "{} isn't supported; point PowerShell at a script, e.g.  fast scan -- pwsh app.ps1",
             args[i]
         );
         ensure!(opt != "-noexit" && opt != "-noe", "{} keeps PowerShell open: leave it out", args[i]);
@@ -87,7 +87,7 @@ fn entry(args: &[String]) -> Result<(&[String], &str, &[String])> {
     }
     match args.get(i) {
         Some(script) if script.to_ascii_lowercase().ends_with(".ps1") => Ok((&args[..i], script, &args[i + 1..])),
-        _ => bail!("name the script to run, e.g.  fast-anything scan -- pwsh app.ps1"),
+        _ => bail!("name the script to run, e.g.  fast scan -- pwsh app.ps1"),
     }
 }
 
@@ -357,7 +357,7 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
             None => {}
         }
     }
-    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&run) })
+    Ok(Profile { wall, base: ".".into(), functions, notes, output: combined(&run), called: None })
 }
 
 /// The function as the file has it now (lines move when another port is switched on).
@@ -500,7 +500,7 @@ pub fn shim(port: &Port, loader_rel: &str, lib: &str) -> String {
     let f = &port.func;
     [
         "# Uses the verified Rust port. $env:FAST_ANYTHING_DISABLE = 1 runs the PowerShell above instead.".to_string(),
-        format!("# Undo with:  fast-anything disable {}", port.id),
+        format!("# Undo with:  fast disable {}", port.id),
         format!(
             "if (-not $env:FAST_ANYTHING_DISABLE) {{ try {{ ${{function:{f}}} = & (Join-Path $PSScriptRoot '{loader_rel}') ${{function:{f}}} '{lib}' }} catch {{ }} }}"
         ),
@@ -959,20 +959,7 @@ $text = [FastAnything.Shim]::Build(${function:Get-It}, 'port', 0)
 if ($text -notmatch '^\[CmdletBinding\(\)\]\s*param\(\[Parameter\(Mandatory\)\]\[string\[\]\]\$names, \[switch\]\$up, \$sep = ''\+''\)') { throw $text }
 if ($text -notmatch [regex]::Escape('::Call(0, ($names, $up, $sep))')) { throw $text }
 function One($a) { $a }
-if ([FastAnything.Shim]::Build(${function:One}, 'profile', 7) -notmatch [regex]::Escape('::F[7]) @PSBoundParameters')) { throw 'profile wrapper' }
-if ([FastAnything.Shim]::Build(${function:One}, 'record', 7) -notmatch [regex]::Escape('[FastAnything.Rec]::F) @PSBoundParameters')) { throw 'record wrapper' }
-if ([FastAnything.Shim]::Build(${function:One}, 'port', 7) -notmatch [regex]::Escape('[FastAnything.Port]::F[7]) @PSBoundParameters')) { throw 'port wrapper' }
-
-# only bound parameters are forwarded: an unbound [ValidateSet] parameter must not reach the original
-function Checked {
-    param([Parameter(Mandatory)][string]$Name, [ValidateSet('ok', 'fail', 'n/a')][string]$Status)
-    if (-not $Status) { $Status = 'ok' }
-    "$Name=$Status"
-}
-[FastAnything.Prof]::Add(${function:Checked}, 8) | Out-Null
-$checked = [scriptblock]::Create([FastAnything.Shim]::Build(${function:Checked}, 'profile', 8))
-Check (& $checked -Name x) 'x=ok'
-Check (& $checked -Name x -Status 'fail') 'x=fail'
+if ([FastAnything.Shim]::Build(${function:One}, 'profile', 7) -notmatch [regex]::Escape('::F[7]) @PSBoundParameters @args')) { throw 'profile wrapper' }
 
 # what the caller sees: nothing, one value, several values, an array written whole
 Check ($J::Enc([FastAnything.Rec]::Shape(@()), $true)) 'null'

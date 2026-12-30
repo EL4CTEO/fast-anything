@@ -4,11 +4,11 @@ Run these commands from a trusted Git project with a deterministic workload.
 Install dependencies locally first. Choose inputs that can safely be run many times.
 
 ```sh
-fast-anything guard -- node bench.mjs
-fast-anything guard --base main --head HEAD --max-slowdown 5 --runs 11 --script bench
-fast-anything guard --goal memory --max-growth 5 --max-slowdown 8 -- node bench.mjs
-fast-anything investigate --since v1.2.0 --head HEAD --steps 10 -- node bench.mjs
-fast-anything investigate --since v1.2.0 --goal cpu --max-growth 10 -- node bench.mjs
+fast guard -- node bench.mjs
+fast guard --base main --head HEAD --max-slowdown 5 --runs 11 --script bench
+fast guard --goal memory --max-growth 5 --max-slowdown 8 -- node bench.mjs
+fast investigate --since v1.2.0 --head HEAD --steps 10 -- node bench.mjs
+fast investigate --since v1.2.0 --goal cpu --max-growth 10 -- node bench.mjs
 ```
 
 ## Check one change
@@ -36,7 +36,7 @@ values are JSON argument arrays that override the corresponding commands
 on both sides.
 
 ```sh
-fast-anything guard --build '["node","build.mjs"]' -- node dist/bench.js
+fast guard --build '["node","build.mjs"]' -- node dist/bench.js
 ```
 
 To keep a repeatable comparison in the current project, add a named workload
@@ -57,7 +57,7 @@ max_regression = "5%"
 runs = 9
 ```
 
-Run `fast-anything guard --workload invoices --details`. The slowdown limit
+Run `fast guard --workload invoices --details`. The slowdown limit
 defaults to 5%. A named workload can set `max_regression` in one budget.
 `--max-slowdown 8` overrides it with 8%. Ad hoc commands and scripts use
 the CLI setting or the default. A selected workload with absolute `max_time`
@@ -68,12 +68,12 @@ a [resource goal](resource-guard.md) and optionally set `--max-growth`. It
 defaults to 5% and requires a resource goal. For example, the memory command
 above allows peak memory to grow by 5% and elapsed time by 8%.
 
-| Goal | Resource | JSON unit |
-|---|---|---|
-| `memory` | Peak memory | `bytes` |
-| `cpu` | CPU time | `seconds` |
-| `gpu` | Sampled GPU engine time | `milliseconds` |
-| `vram` | Sampled video memory | `bytes` |
+| Goal     | Resource                | JSON unit      |
+| -------- | ----------------------- | -------------- |
+| `memory` | Peak memory             | `bytes`        |
+| `cpu`    | CPU time                | `seconds`      |
+| `gpu`    | Sampled GPU engine time | `milliseconds` |
+| `vram`   | Sampled video memory    | `bytes`        |
 
 ## Read the evidence
 
@@ -85,8 +85,9 @@ agreement for those observations. No call replay or write trace runs here.
 
 Each comparison interleaves the baseline, candidate and a repeat of the
 baseline as a noise control. The default is seven runs per side, or
-`proof.runs` if configured. `--runs N` accepts 3–100. The run count stays
-fixed for every comparison, without automatic extensions. `--timeout N`
+`proof.runs` if configured. When those runs prove neither answer, the comparison
+is extended once to `proof.max_runs` (21) and read again on all runs. `--runs N`
+accepts 3–100 and takes exactly that many. `--timeout N`
 sets a 1–3600 second limit per workload invocation, reset and build or check.
 State dumps retain the worker's separate two-minute limit. Warmups are
 limited to 100. A timeout stops the command and its process tree.
@@ -98,12 +99,34 @@ minus one. Positive values mean more time or higher resource use. The 95%
 bootstrap interval for that change uses the reciprocal of the worker's
 baseline-to-candidate ratio interval with bounds reversed.
 
-| Verdict | Interpretation | CLI exit |
-|---|---|---|
-| `pass` | The upper bound is within the limit. Control noise is within the limit or the whole interval shows an improvement beyond noise. | 0 |
-| `regression` | The lower bound exceeds both the limit and control noise. | 3 |
-| `inconclusive` | Uncertainty or noise prevents a decision. Use a quieter machine, longer workload or more runs. | 3 |
-| `mismatch` | Output, state or observed exit status changed. Fix the workload or investigate the behavior change first. | 3 |
+| Verdict        | Interpretation                                                                                                                  | CLI exit |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `pass`         | The upper bound is within the limit. Control noise is within the limit or the whole interval shows an improvement beyond noise. | 0        |
+| `regression`   | The lower bound exceeds both the limit and control noise.                                                                       | 3        |
+| `inconclusive` | Uncertainty or noise prevents a decision. Use a quieter machine, longer workload or more runs.                                  | 3        |
+| `mismatch`     | Output, state or observed exit status changed. Fix the workload or investigate the behavior change first.                       | 3        |
+
+On a busy machine the interval of a whole session is often too wide for an
+answer. The elapsed time is then also read round by round, in the order drawn
+for the session. Take the limit off the candidate's time: a slowdown exactly on
+the limit is the slowest of its three runs 1 time in 3, and the fastest 1 time
+in 3. Enough rounds as the slowest (7 of 7, 15 of 21) give `regression`, enough
+as the fastest (6 of 7, 13 of 21) give `pass`. The reason then names the rounds.
+When the times alone do not tell, they are read again at the same load of the
+machine, [as for a gain](paired-proof.md#what-other-programs-cost).
+Resource readings use the interval only.
+
+| Replayed sessions, limit 5% | Unchanged: pass | 2% slower: called a regression | 30% slower: caught |
+| --------------------------- | --------------- | ------------------------------ | ------------------ |
+| Quiet, before (7 runs)      | 18 to 24%       | 0%                             | 48 to 77%          |
+| Quiet, now                  | 85 to 89%       | 0%                             | over 99%           |
+| Busy, before (7 runs)       | 0 to 4%         | 0%                             | 6 to 58%           |
+| Busy, now                   | 24 to 72%       | 0 to 0.1%                      | 98 to 100%         |
+
+Each cell is a range over recorded commands, 1,000 sessions each. Unchanged code
+was called a regression in at most 0.1% of them. On the two worst recordings,
+with every processor taken, 41% of the 30% slowdowns were caught and the rest
+stayed `inconclusive`.
 
 With a resource goal, both metrics must pass for the candidate to pass. A
 regression in either metric blocks it even if the other is inconclusive.
@@ -226,7 +249,7 @@ These commands create no editable trial.
 
 As with [verification](cli.md), local installed dependencies and a linked
 `.venv` may be shared. Use compatible dependencies for every revision.
-V4 checks the project and active Python environments for signs of editable
+Fast Anything checks the project and active Python environments for signs of editable
 installs or external paths. If both copies could import the live checkout,
 the comparison is inconclusive. Use a clean environment and retry.
 

@@ -1,8 +1,10 @@
 import type { Options, Progress } from './model.js';
 import type { Vault } from './workspace.js';
 import { snapshot } from './checkout.js';
+import { useBuilt } from './ts/built.js';
 import { execution } from './ts/project.js';
 import { worker } from './system.js';
+import { notFor } from './problems.js';
 import { limitKeys, resourceLimits } from './limits.js';
 
 import type { ResourceReport } from './measurements.js';
@@ -20,12 +22,12 @@ export async function measureResources(v: Vault, o: Options, progress: Progress,
     'runs',
     'workload',
   ]);
-  for (const key of Object.keys(o))
-    if (!valid.has(key)) throw new Error('Unsupported option for resources: ' + key);
+  for (const key of Object.keys(o)) if (!valid.has(key)) throw new Error(notFor('resources', key));
   if (o.workload && o.argv?.length) throw new Error('Choose a configured workload or a command after --.');
   const selected = execution(v.root, o);
   progress('Snapshotting project');
   const { id, base, state, modules } = await snapshot(v, progress, signal);
+  useBuilt(v.root, base, selected);
   try {
     const report = await worker<ResourceReport>(
       {

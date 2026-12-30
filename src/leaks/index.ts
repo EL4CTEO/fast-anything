@@ -7,6 +7,7 @@ import { analyze, BATCHES, thresholdBytes, type Site } from './analysis.js';
 import type { Counter } from './resident.js';
 import { loadJob, type LeakJob } from './job.js';
 import { runProbe } from './run.js';
+import { notFor } from '../problems.js';
 
 type Pass = ReturnType<typeof analyze> & { checkpoints: { bytes: number; rss: number | null }[] };
 export type LeakReport = {
@@ -83,7 +84,7 @@ export async function runLeaks(
 ): Promise<LeakReport> {
   for (const key of Object.keys(o))
     if (!['inputs', 'focus', 'scenario', 'timeout', 'resident'].includes(key))
-      throw new Error('Unsupported option for leaks: ' + key);
+      throw new Error(notFor('leaks', key));
   if (!!o.inputs !== !!o.focus || (o.inputs && o.scenario))
     throw new Error('Use --focus file::function with --inputs cases.json, or --scenario for a service.');
   const timeout = AbortSignal.timeout((o.timeout ?? 120) * 1000);

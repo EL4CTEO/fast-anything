@@ -710,4 +710,4 @@ function decodeAll(wires, classes) {
   return wires.map((w) => d.dec(w));
 }
 
-module.exports = { read, TAG, WireLimit, WireError, encode, encodeAll, decode, decodeAll, hasOpaque, firstOpaque, isClass, classTraits, DEFAULT_LIMITS };
+module.exports = { read, TAG, Decoder, WireLimit, WireError, encode, encodeAll, decode, decodeAll, hasOpaque, firstOpaque, isClass, classTraits, DEFAULT_LIMITS };

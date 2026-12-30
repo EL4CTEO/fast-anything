@@ -10,7 +10,13 @@
 //! - [`decide`] and [`ab_result`]: faster, slower or the same, beyond both the noise and the gain
 //!   worth having. [`Decision::judged`] and [`was_judged`] say whether a `Same` is a finding or
 //!   only "could not tell". [`memory_decide`] does the same job for peak memory.
-//! - [`interleave`] and [`interleave_seeded`]: the order to take the runs in.
+//! - [`decisive`]: whether the rounds taken so far already settle a session, by an exact
+//!   permutation test, so the remaining ones need not be run.
+//! - [`paired`] and [`look`]: a second, exact proof from the rounds the candidate won, for machines
+//!   too noisy for the interval to clear its bar.
+//! - [`interleave`], [`interleave_seeded`] and [`interleave_shuffled`]: the order to take the runs in.
+//! - [`power`]: which gains a session can prove on this machine, replayed from a series of real
+//!   wall times of an unchanged command.
 //! - [`saved_share`] and [`combine_saved`]: what a part of the program is worth to the whole.
 //!
 //! Times are seconds as `f64`, finite and above zero. Anything else is "cannot tell", never a guess:
@@ -18,12 +24,20 @@
 
 mod bootstrap;
 mod describe;
+mod early;
+mod paired;
+pub mod power;
 mod schedule;
 mod share;
 mod verdict;
 
-pub use bootstrap::{Interval, NOISE_FLOOR, RESAMPLES, bootstrap_ratio, noise};
+pub use bootstrap::{DEFAULT_SEED, Interval, NOISE_FLOOR, RESAMPLES, bootstrap_ratio, noise};
 pub use describe::{Summary, mad, mean, median, quantile, summarize};
-pub use schedule::{Side, interleave, interleave_seeded};
+pub use early::{EARLY_ROUNDS, Early, decisive, separation_chance};
+pub use paired::{
+    AGREE, Look, PAIRED_LEVEL, PAIRED_PROMISING, Paired, WITHIN_LEVEL, load_slope, look, paired, round_interval,
+    slowdown_by_rounds, slowdown_settled, win_chance,
+};
+pub use schedule::{EXTENSION_SALT, Side, interleave, interleave_seeded, interleave_shuffled, varied_slots};
 pub use share::{combine_saved, saved_share};
-pub use verdict::{Decision, MIN_RUNS, ab_result, decide, memory_decide, was_judged};
+pub use verdict::{Decision, MIN_RUNS, ab_result, decide, memory_decide, memory_unsettled, was_judged};

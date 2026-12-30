@@ -4,11 +4,10 @@ export const encoder = String.raw`
     const SAFE: i64 = 9007199254740991;
     const MAX_INPUT: usize = 2<<20;
 
-    pub(super) struct Output { text: String, input: bool }
+    pub(super) struct Output { text: String, input: bool, limit: usize }
     impl Output {
         fn push(&mut self, s: &str) -> Option<()> {
-            let max = if self.input { MAX_INPUT } else { 32<<20 };
-            if self.text.len() + s.len() > max { return None }
+            if self.text.len() + s.len() > self.limit { return None }
             self.text.push_str(s);
             Some(())
         }
@@ -22,10 +21,15 @@ export const encoder = String.raw`
     }
 
     pub(super) trait Put { fn put(&self, out: &mut Output) -> Option<()>; }
+    fn try_encode<T: Put + ?Sized>(value: &T, input: bool, limit: usize) -> Result<String, usize> {
+        let mut out = Output { text: String::new(), input, limit };
+        match value.put(&mut out) {
+            Some(()) => Ok(out.text),
+            None => Err(out.text.len().max(1)),
+        }
+    }
     fn encode<T: Put + ?Sized>(value: &T, input: bool) -> Option<String> {
-        let mut out = Output { text: String::new(), input };
-        value.put(&mut out)?;
-        Some(out.text)
+        try_encode(value,input,if input { MAX_INPUT } else { 32<<20 }).ok()
     }
 
     macro_rules! integers {

@@ -1,0 +1,65 @@
+name: Fast Anything
+run-name: 'Performance review for PR #${{ github.event.pull_request.number }}'
+
+on:
+  pull_request:
+    branches: ["release/**"]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-anything-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  performance:
+    name: Performance and behavior
+    if: >-
+      github.event.repository.private == true &&
+      github.event.pull_request.base.repo.id == github.event.repository.id &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Check out the trusted base and full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Build the checker from the base revision
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build:ts
+          rustup toolchain install stable --profile minimal --no-self-update
+          RUSTUP_TOOLCHAIN=stable node scripts/worker.mjs --debug
+      - name: Compare revisions and verify a suggested patch
+        id: review
+        run: node scripts/github-pr.mjs
+      - name: Save the verified patch for review
+        if: ${{ !cancelled() && steps.review.outputs.verified == 'true' }}
+        id: artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fast-anything-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/fast-anything.patch
+          if-no-files-found: error
+          retention-days: 7
+      - name: Link the patch in the summary
+        if: ${{ !cancelled() && steps.artifact.outcome == 'success' }}
+        env:
+          URL: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          printf '\n[Download the verified patch](%s) · Review before applying.\n' "$URL" >> "$GITHUB_STEP_SUMMARY"

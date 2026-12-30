@@ -27,12 +27,15 @@ pub struct Project {
     pub config: Config,
     /// The languages found in the project, in the order the adapters were asked.
     pub langs: Vec<LangSetup>,
+    /// Where measured runs keep the byte code of the Python modules they import. Without it every
+    /// run compiles every module again, which a person who starts the program twice never sees.
+    pub bytecode: Option<std::path::PathBuf>,
 }
 
 impl Project {
     /// `root` is the project root (where `fast.toml` is), absolute.
     pub fn new(root: impl Into<std::path::PathBuf>, config: Config, langs: Vec<LangSetup>) -> Project {
-        Project { layout: Layout::new(root), config, langs }
+        Project { layout: Layout::new(root), config, langs, bytecode: None }
     }
 
     pub fn root(&self) -> &Path {

@@ -1,6 +1,7 @@
 import { labels, quantity } from '../measurements.js';
 import { bold, brandLine, coral, mint, muted, pct, width, wrap } from '../terminal.js';
 import type { Check, Metric, Row } from './measure.js';
+import { mostRuns } from './policy.js';
 import type { Review } from './review.js';
 
 const names = { time: 'Elapsed time', ...labels };
@@ -49,6 +50,39 @@ const label = (row: Row) =>
         : row.status === 'unavailable'
           ? 'Unavailable'
           : 'Uncertain';
+/** Why one row could not be judged, with the numbers that say so. */
+export function unsettled(row: Row) {
+  const name = names[row.metric];
+  const { low, high, noise, limit: most } = row;
+  if (
+    row.before === undefined ||
+    row.after === undefined ||
+    low === undefined ||
+    high === undefined ||
+    noise === undefined ||
+    !most
+  )
+    return name + ' has no usable reading.';
+  if (noise > most)
+    return (
+      name +
+      ': the base measured against itself varied by ' +
+      pct(noise) +
+      ', more than the ' +
+      pct(most) +
+      ' limit, so a change that small cannot be told from chance.'
+    );
+  return (
+    name +
+    ': the change lies between ' +
+    change(low) +
+    ' and ' +
+    change(high) +
+    ', on both sides of the ' +
+    pct(most) +
+    ' limit.'
+  );
+}
 const rowFor = (checks: Check[] | undefined, id: string, metric: Metric) =>
   checks?.find((c) => c.id === id)?.rows.find((r) => r.metric === metric);
 
@@ -164,7 +198,12 @@ export function renderReview(r: Review, md = false, details = false) {
     if (c.reason === 'inputs') continue;
     title(c.id);
     if (c.reason) {
-      para(blocked[c.reason]);
+      const counts = c.testCounts;
+      if (c.reason === 'tests' && counts?.after === null)
+        para(
+          `The candidate test summary is missing or unrecognized. Baseline · ${code(counts.runner)} · ${counts.before} passed`,
+        );
+      else para(blocked[c.reason]);
       continue;
     }
     if (md)
@@ -202,10 +241,22 @@ export function renderReview(r: Review, md = false, details = false) {
         para(fields.join(' · '));
       }
     }
-    para(observations(c));
-    if (c.rows.some((x) => x.status === 'inconclusive'))
+    if (c.extendedFrom)
       para(
-        'A required measurement is missing, too brief or too noisy. Increase the work per run or collect more runs.',
+        'The first ' +
+          c.extendedFrom +
+          ' runs per group settled nothing, so this workload was measured again with ' +
+          c.runs +
+          '. Only the second measurement is judged, by the same limits.',
+      );
+    para(observations(c));
+    const open = c.rows.filter((x) => x.status === 'inconclusive');
+    if (open.length)
+      para(
+        open.map(unsettled).join(' ') +
+          ((c.runs ?? 0) >= mostRuns
+            ? ' Give each run more work, or measure on a quieter machine.'
+            : ' Give each run more work or collect more runs.'),
       );
   }
   if (verified) {
@@ -257,7 +308,9 @@ export function renderReview(r: Review, md = false, details = false) {
     para(
       'Medians of ' +
         r.runs +
-        ' runs per group on ' +
+        ' runs per group' +
+        (r.checks.some((c) => c.extendedFrom) ? ' (more where a workload was measured again)' : '') +
+        ' on ' +
         (r.platform === 'win32'
           ? 'Windows'
           : r.platform === 'darwin'

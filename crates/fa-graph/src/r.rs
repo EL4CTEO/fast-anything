@@ -766,7 +766,6 @@ impl<'a> Walker<'a> {
             })
             .collect();
         st.scan.calls.push(CallFact {
-            leaves: false,
             canon: for_rules.clone(),
             callee: for_rules,
             line: line_of(node),
@@ -778,6 +777,7 @@ impl<'a> Walker<'a> {
             io,
             is_new: short == "new" || short.ends_with("$new"),
             source: one_line(txt(node, src), 120),
+            once: false,
         });
         st.written.push(written.clone());
         if let Some(f) = function
@@ -820,7 +820,7 @@ fn imports(root: Node<'_>, src: &str, out: &mut Vec<Import>) {
         }
         if let Some((_, first)) = arguments(n, src).first() {
             let module = txt(*first, src).trim().trim_matches(['"', '\'']).to_string();
-            out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, resolved: None });
+            out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, ..Import::default() });
         }
     }
 }

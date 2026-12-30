@@ -133,7 +133,7 @@ export function serviceDriver(scenario = defaultScenario): string[] {
   ];
 }
 
-export function renderService(report: ServiceReport): string {
+export function renderService(report: ServiceReport, details = false): string {
   const timings = (r: Latencies) =>
     'median ' + r.medianMs.toFixed(2) + ' ms · p95 ' + r.p95Ms.toFixed(2) + ' ms';
   return [
@@ -153,6 +153,6 @@ export function renderService(report: ServiceReport): string {
     ...report.routes.map(
       (r) => '  ' + r.method + ' ' + r.name + ' · HTTP ' + r.status + ' · ' + timings(r),
     ),
-    'SHA-256 ' + report.checksum,
+    ...(details ? ['SHA-256 ' + report.checksum] : []),
   ].join('\n');
 }

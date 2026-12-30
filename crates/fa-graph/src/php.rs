@@ -788,7 +788,6 @@ impl<'a> Walker<'a> {
         let sorted = values.first().map(|a| path_of(*a, src)).filter(|p| plain_path(p));
         let for_rules = if sorts { format!("{}.sort", sorted.as_deref().unwrap_or("it")) } else { written.clone() };
         st.scan.calls.push(CallFact {
-            leaves: false,
             canon: for_rules.clone(),
             callee: for_rules,
             line: line_of(node),
@@ -800,6 +799,7 @@ impl<'a> Walker<'a> {
             io,
             is_new: kind == "object_creation_expression",
             source: one_line(txt(node, src), 120),
+            once: false,
         });
         st.written.push(written.clone());
 
@@ -839,7 +839,13 @@ fn imports(root: Node<'_>, src: &str) -> Vec<Import> {
                 let text = squeeze(txt(n, src).trim_start_matches("use").trim_end_matches(';'));
                 for module in text.split(',').filter(|m| !m.is_empty()) {
                     let module = module.split("as").next().unwrap_or(module).replace('\\', ".");
-                    out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, resolved: None });
+                    out.push(Import {
+                        module,
+                        names: Vec::new(),
+                        line: line_of(n),
+                        top_level: true,
+                        ..Import::default()
+                    });
                 }
             }
             "expression_statement" => {
@@ -851,7 +857,13 @@ fn imports(root: Node<'_>, src: &str) -> Vec<Import> {
                 {
                     let text = txt(path, src);
                     let module = text.rsplit(['\'', '"']).nth(1).unwrap_or(text).trim_start_matches('/').to_string();
-                    out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, resolved: None });
+                    out.push(Import {
+                        module,
+                        names: Vec::new(),
+                        line: line_of(n),
+                        top_level: true,
+                        ..Import::default()
+                    });
                 }
             }
             _ => {}

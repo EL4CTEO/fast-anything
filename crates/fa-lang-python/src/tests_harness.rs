@@ -31,6 +31,26 @@ class Acc:
 def double(xs):
     return [x * 2 for x in xs]
 
+KEPT = [1]
+SEEN = {}
+
+def shared():
+    return KEPT
+
+def echo(xs):
+    return xs
+
+async def later():
+    return 1
+
+def fail_with(code):
+    e = ValueError("no", code)
+    e.code = code
+    raise e
+
+def by_ref(xs):
+    return SEEN.setdefault(id(xs), len(xs))
+
 def kw(a, b=10, *, scale=1):
     return (a + b) * scale
 
@@ -764,4 +784,23 @@ fn a_recorded_http_call_replays_without_any_server() {
     get.request["body_sha256"] = serde_json::Value::Null;
     let reply = replay(&mut h, "app.py", &unknown, ReplayMode::Stubbed);
     assert_eq!(reply.effects_ok, Some(false), "{reply:?}");
+}
+
+#[test]
+fn the_harness_shows_what_a_caller_sees_beyond_the_data() {
+    let p = project();
+    let mut h = start(&p);
+    h.hello();
+    assert!(call(&mut h, "shared", vec![]).reused.is_empty());
+    assert_eq!(call(&mut h, "shared", vec![]).reused, ["$"], "the same list was returned twice");
+    call(&mut h, "echo", vec![json!([1])]);
+    assert!(call(&mut h, "echo", vec![json!([1])]).reused.is_empty(), "giving an argument back is not a cache");
+    assert_eq!(call(&mut h, "echo", vec![json!([1])]).traits, ["argument 1 at $"], "the caller's own list came back");
+    assert_eq!(call(&mut h, "later", vec![]).traits, ["coroutine"]);
+    let detail = call(&mut h, "fail_with", vec![json!(7)]).raised.and_then(|r| r.detail).expect("the fields");
+    assert_eq!(detail["fields"]["code"], json!(7));
+    let handle = load(&mut h, "by_ref");
+    let mut ask = |xs: Value| h.ask(&call_request(handle, vec![xs])).result;
+    assert_eq!(ask(json!([1, 2])), Some(json!(2)));
+    assert_eq!(ask(json!([1, 2, 3])), Some(json!(2)), "an answer kept by the identity of a list is stale");
 }

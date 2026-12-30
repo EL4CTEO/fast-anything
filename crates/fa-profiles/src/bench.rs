@@ -492,7 +492,7 @@ pub fn run(ctx: &Ctx, runs: usize) -> Result<BenchResult> {
     let ports: Vec<String> = ctx.state.ports.values().filter(|p| p.enabled).map(|p| p.id.clone()).collect();
     ensure!(
         !ports.is_empty(),
-        "no ports are enabled, so there is nothing to compare: port, verify and enable one first (fast-anything go)"
+        "no ports are enabled, so there is nothing to compare: port, verify and enable one first (fast go)"
     );
     ui::step(format!(
         "timing {} ({runs} rounds of {} twice and Rust once, rotated)",

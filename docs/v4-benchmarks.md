@@ -10,10 +10,10 @@ These are particular workloads on public source code. Fast Anything selected and
 
 | Project and workload | Original | Trial | Speedup | Output and additional checks |
 |---|---:|---:|---:|---|
-| [VS Code 1.151.0](../scripts/qa/feats/vscode/README.md) · score and rank 22,589 real file paths for 68 queries | 1.975 s | 0.844 s | **2.34×** | All 1,536,052 scores or misses, including highlights and order. 41 project tests passed with one existing skip. A separate 271,335-call comparison included Unicode and ties. |
-| [NetworkX 3.7](../scripts/qa/feats/networkx/README.md) · clustering on the [Stanford AstroPh graph](https://snap.stanford.edu/data/ca-AstroPh.html) | 4.384 s | 1.856 s | **2.36×** | Identical output file and stdout for 18,772 authors. 63 tests per version and a separate check on 33,986 small graphs. |
-| [Pygments 2.21.0](../scripts/qa/feats/pygments/README.md) · produce HTML for the Lodash test file | 1.385 s | 0.910 s | **1.52×** | All 5,961,146 output bytes matched. 237 tests per version and 11 separate output comparisons. |
-| [Zod 4.1.12](../scripts/qa/feats/zod/README.md) · construct 128 numeric enum schemas and validate 1,024 inputs | 0.895 s | 0.657 s | **1.36×** | Built-in edit. All 766 selected Zod tests passed per version. Replay caught three planted errors. 49,184 additional validation results matched. |
+| [VS Code 1.151.0](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/vscode/README.md) · score and rank 22,589 real file paths for 68 queries | 1.975 s | 0.844 s | **2.34×** | All 1,536,052 scores or misses, including highlights and order. 41 project tests passed with one existing skip. A separate 271,335-call comparison included Unicode and ties. |
+| [NetworkX 3.7](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/networkx/README.md) · clustering on the [Stanford AstroPh graph](https://snap.stanford.edu/data/ca-AstroPh.html) | 4.384 s | 1.856 s | **2.36×** | Identical output file and stdout for 18,772 authors. 63 tests per version and a separate check on 33,986 small graphs. |
+| [Pygments 2.21.0](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/pygments/README.md) · produce HTML for the Lodash test file | 1.385 s | 0.910 s | **1.52×** | All 5,961,146 output bytes matched. 237 tests per version and 11 separate output comparisons. |
+| [Zod 4.1.12](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/zod/README.md) · construct 128 numeric enum schemas and validate 1,024 inputs | 0.895 s | 0.657 s | **1.36×** | Built-in edit. All 766 selected Zod tests passed per version. Replay caught three planted errors. 49,184 additional validation results matched. |
 
 Each row uses three interleaved series of 11 whole-command runs. The control is an unchanged copy. Speedup divides the original median by the trial median. The page shows each run, the control, 95% resampling intervals, CPU time, peak memory and the tested scope. The additional exact calculation enumerates the probability of each possible resampled median. It still describes the same observations. It gives no independence from machine load, dataset selection or trial selection.
 
@@ -34,9 +34,9 @@ The [Windows counters](process-costs.md) answer different questions. The working
 
 ## Memory, graphics and transfer
 
-- [debug.js](../scripts/qa/feats/leak/README.md) reproduces a historical retention bug and its upstream fix. V4 flagged growth before the fix and a stable trend after it. A separate retention check saw 500 of 500 weak references survive before the fix and zero after. The project authors wrote the fix.
-- [Blender Classroom](../scripts/qa/feats/blender/README.md) shows a rejection. A single blue value differed by one in the second decoded frame. There is no verified rendering speedup. GPU diagnostics exclude child processes in this run.
-- [Monaco Editor](../scripts/qa/feats/monaco/README.md) uses all 141 files of the minified distribution. V4 staged 127 verified Brotli files, left one on gzip and counted 13 at full size. The complete transfer dropped from 4,085,738 bytes with on-demand gzip to 3,603,075 bytes, **11.8% less**. Serving both originals and staged copies uses 21,417,752 logical bytes. A browser may request only a subset. Installed size is unchanged.
+- [debug.js](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/leak/README.md) reproduces a historical retention bug and its upstream fix. V4 flagged growth before the fix and a stable trend after it. A separate retention check saw 500 of 500 weak references survive before the fix and zero after. The project authors wrote the fix.
+- [Blender Classroom](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/blender/README.md) shows a rejection. A single blue value differed by one in the second decoded frame. There is no verified rendering speedup. GPU diagnostics exclude child processes in this run.
+- [Monaco Editor](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/monaco/README.md) uses all 141 files of the minified distribution. V4 staged 127 verified Brotli files, left one on gzip and counted 13 at full size. The complete transfer dropped from 4,085,738 bytes with on-demand gzip to 3,603,075 bytes, **11.8% less**. Serving both originals and staged copies uses 21,417,752 logical bytes. A browser may request only a subset. Installed size is unchanged.
 
 ## How long does Fast Anything itself take?
 
@@ -49,7 +49,7 @@ The controlled Windows comparison used one pinned checkout of each of 12 reposit
 
 These are medians of the 12 per-project percentage changes. Per-project times are medians of three complete CLI launches. V4 had a smaller median in all 12 projects in this run. Some differences are small. For VS Code the full first scan took 35.283 s against 35.405 s for V3. A difference of 0.3% is too small to treat as a reliable win.
 
-The index starts cold before each warm run. OS caches remain active. The [earlier run under load](benchmarks/v4-initial-windows-x64.json) showed smaller, mixed gains. Keep it separate. The [measurement procedure](../scripts/qa/corpus/README-v4.md) explains the ordering, build fingerprints and how to repeat the comparison. Both datasets refer to specific preview builds. Later UI and verification changes have their own tests.
+The index starts cold before each warm run. OS caches remain active. The [earlier run under load](benchmarks/v4-initial-windows-x64.json) showed smaller, mixed gains. Keep it separate. The [measurement procedure](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/corpus/README-v4.md) explains the ordering, build fingerprints and how to repeat the comparison. Both datasets refer to specific preview builds. Later UI and verification changes have their own tests.
 
 ## Recheck the evidence
 

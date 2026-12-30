@@ -261,14 +261,7 @@ exports.gzip = () => race(new Promise((r) => zlib.gzip(Buffer.alloc(12e6, 1), r)
 exports.pbkdf2 = () => race(new Promise((r) => crypto.pbkdf2('a', 'b', 300000, 64, 'sha512', r)), 'pbkdf2');
 exports.digest = () => race(crypto.subtle.digest('SHA-256', Buffer.alloc(1e6, 1)), 'digest');
 exports.worker = () => race(new Promise((r) => {
-  // Use real elapsed time in the worker. Stay beyond the 1s virtual timer
-  // but below the stuck-work guard even on a contended CI machine.
-  const w = new Worker(`
-    const state = new Int32Array(new SharedArrayBuffer(4));
-    const result = Atomics.wait(state, 0, 0, 1100);
-    if (result !== 'timed-out') throw new Error('unexpected worker wakeup');
-    require("node:worker_threads").parentPort.postMessage(result);
-  `, { eval: true });
+  const w = new Worker('let x = 0; for (let i = 0; i < 2e8; i++) x += i; require("node:worker_threads").parentPort.postMessage(x);', { eval: true });
   w.on('message', r);
 }), 'worker');
 exports.timeoutWins = () => Promise.race([sleep(5).then(() => 'timer'), new Promise((r) => setImmediate(() => setImmediate(() => r('immediate')))) ]);

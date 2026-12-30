@@ -1,0 +1,91 @@
+name: Private macOS check
+run-name: Check Fast Anything on ${{ inputs.platform }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Mac to run
+        type: choice
+        required: true
+        default: macos-26
+        options:
+          - macos-26
+          - macos-26-intel
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-preview-${{ inputs.platform }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Native installation and runtime checks
+    if: github.event.repository.private == true && (inputs.platform == 'macos-26' || inputs.platform == 'macos-26-intel')
+    runs-on: ${{ inputs.platform }}
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+      PYTHONUTF8: "1"
+      FAST_ANYTHING_HOME: ${{ github.workspace }}/target/mac-preview
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.15.3"
+      - name: Confirm native architecture and toolchain
+        run: |
+          sw_vers
+          uname -m
+          node -e "require('node:assert/strict').equal(process.arch, process.env.RUNNER_ARCH === 'ARM64' ? 'arm64' : 'x64')"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          node --version
+      - run: npm ci --no-fund --no-audit
+      - name: Build and verify the native programs
+        id: build
+        run: |
+          npm run build
+          for program in bin/fa-worker bin/fa-profiler; do
+            file "$program"
+            lipo "$program" -verify_arch "$(uname -m)"
+          done
+      - name: Check timing evidence, local reports and resource limits
+        run: node --test --test-concurrency=1 tests/v4-calibration.test.mjs tests/v4-studio.test.mjs tests/v4-limits.test.mjs
+      - name: Measure peak memory and check for retained memory
+        run: |
+          python - <<'PY'
+          import subprocess,sys,time
+          # Diagnose delays in Python's default hostname resolution separately
+          # from the real HTTP request and retention checks. Never print hostnames.
+          for name, cmd in (
+              ('numeric TCP bind', 'from socketserver import TCPServer; s=TCPServer(("127.0.0.1",0),None); s.server_close()'),
+              ('loopback reverse lookup', 'import socket; socket.getfqdn("127.0.0.1")'),
+              ('default HTTP bind', 'from http.server import HTTPServer; s=HTTPServer(("127.0.0.1",0),None); s.server_close()'),
+          ):
+              before=time.monotonic()
+              try:
+                  subprocess.run([sys.executable,'-I','-c',cmd],timeout=18,check=True)
+                  print(name,round(time.monotonic()-before,3),'seconds')
+              except subprocess.TimeoutExpired:
+                  print(name,'took more than 18 seconds')
+          PY
+          node dist/cli.js resources --cwd examples/v4-memory --runs 3 --json -- node report.mjs > "$RUNNER_TEMP/usage.json"
+          node scripts/qa/recount.mjs "$RUNNER_TEMP/usage.json"
+          node -e "require('node:assert/strict').ok(require(process.env.RUNNER_TEMP + '/usage.json').resources.metrics.memory.median > 0)"
+          node --test --test-concurrency=1 tests/v4-leaks-node.test.mjs tests/v4-leaks-e2e.test.mjs
+      - name: Install a fresh local package and exercise the CLI, MCP, apply and undo
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          archive="$(npm pack --silent --ignore-scripts)"
+          node scripts/qa/package-smoke.mjs "$archive"

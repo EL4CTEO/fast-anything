@@ -872,7 +872,6 @@ impl<'a> Walker<'a> {
         let for_rules =
             if sorts { format!("{}.sort", root.as_deref().filter(|_| plain).unwrap_or("it")) } else { written.clone() };
         st.scan.calls.push(CallFact {
-            leaves: false,
             canon: for_rules.clone(),
             callee: for_rules,
             line: line_of(node),
@@ -884,6 +883,7 @@ impl<'a> Walker<'a> {
             io,
             is_new: method == "new",
             source: one_line(txt(node, src), 120),
+            once: false,
         });
         st.written.push(written);
         st.scan.idents.insert(method.clone());
@@ -959,7 +959,7 @@ fn imports(root: Node<'_>, src: &str) -> Vec<Import> {
         let Some(arg) = n.child_by_field_name("arguments").and_then(|a| a.named_child(0)) else { continue };
         if arg.kind() == "string" {
             let module = txt(arg, src).trim_matches(['"', '\'']).to_string();
-            out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, resolved: None });
+            out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, ..Import::default() });
         }
     }
     out

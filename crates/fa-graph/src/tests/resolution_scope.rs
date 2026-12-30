@@ -173,6 +173,162 @@ fn a_default_that_re_exports_an_imported_name_is_followed() {
 // -- barrels -------------------------------------------------------------------------------------
 
 #[test]
+fn local_export_aliases_keep_source_names_through_barrels_and_namespaces() {
+    let p = Project::new();
+    p.write(
+        "schemas.ts",
+        "function _enum(x: unknown) { return x; }\nexport { _enum as enum };\n\
+         class Inner { static make() {} }\nexport { Inner as Widget };\n\
+         export function internal() { return _enum(1); }",
+    );
+    p.write("api.ts", "export * from './schemas.js';");
+    p.write("index.ts", "export {enum as create, Widget} from './api.js';");
+    p.write(
+        "use.ts",
+        "import * as z from './api.js'; import {create} from './index.js';\n\
+         import {enum as build, _enum} from './schemas.js';\n\
+         export function f() { z.enum(1); build(2); create(3); _enum(4); z._enum(5); z.Widget.make(); }",
+    );
+    let g = p.build().graph;
+    for callee in ["z.enum", "build", "create"] {
+        assert_eq!(target_of(&g, "use.ts", "f", callee).as_deref(), Some("schemas.ts::_enum"), "{callee}");
+    }
+    for callee in ["_enum", "z._enum"] {
+        assert_eq!(target_of(&g, "use.ts", "f", callee), None, "{callee}");
+    }
+    assert_eq!(target_of(&g, "schemas.ts", "internal", "_enum").as_deref(), Some("schemas.ts::_enum"));
+    assert_eq!(target_of(&g, "use.ts", "f", "z.Widget.make").as_deref(), Some("schemas.ts::Inner.make"));
+}
+
+#[test]
+fn named_exports_can_keep_both_spellings_without_introducing_a_new_symbol() {
+    let p = Project::new();
+    p.write(
+        "lib.js",
+        "function a() {} export function b() {} export const c = () => {};\n\
+         export { a, a as x, b as y, c as z };",
+    );
+    p.write("use.js", "import * as m from './lib'; function f() { m.a(); m.b(); m.c(); m.x(); m.y(); m.z(); }");
+    let g = p.build().graph;
+    assert_eq!(g.file("lib.js").unwrap().symbols.len(), 3);
+    for (local, alias) in [("a", "x"), ("b", "y"), ("c", "z")] {
+        for name in [local, alias] {
+            assert_eq!(target_of(&g, "use.js", "f", &format!("m.{name}")), Some(format!("lib.js::{local}")));
+        }
+    }
+}
+
+#[test]
+fn ambiguous_and_type_only_aliases_never_select_a_runtime_target() {
+    let p = Project::new();
+    p.write("leaf.ts", "export function external() {} export function spare() {}");
+    p.write(
+        "lib.ts",
+        "function a() {} function b() {} function hidden() {} function typeOnly() {}\n\
+         export function occupied() {}\n\
+         export { a as duplicate, b as duplicate, a as occupied, b as conflict, type hidden as erased, a as valid };\n\
+         export type { typeOnly as only };\n\
+         export { external as conflict, type spare as removed } from './leaf';",
+    );
+    p.write("types.ts", "export { type external } from './leaf';");
+    p.write(
+        "use.ts",
+        "import * as m from './lib'; import * as t from './types';\n\
+         function f() { m.duplicate(); m.occupied(); m.conflict(); m.erased(); m.hidden(); m.only(); m.typeOnly();\n\
+         m.removed(); t.external(); t.spare(); m.valid(); }",
+    );
+    let g = p.build().graph;
+    for callee in [
+        "m.duplicate",
+        "m.occupied",
+        "m.conflict",
+        "m.erased",
+        "m.hidden",
+        "m.only",
+        "m.typeOnly",
+        "m.removed",
+        "t.external",
+        "t.spare",
+    ] {
+        assert_eq!(target_of(&g, "use.ts", "f", callee), None, "{callee}");
+    }
+    assert_eq!(target_of(&g, "use.ts", "f", "m.valid").as_deref(), Some("lib.ts::a"));
+}
+
+#[test]
+fn default_exports_need_an_explicit_named_export_or_reexport() {
+    let p = Project::new();
+    p.write("lib.ts", "export default function hidden() {}");
+    p.write("single.ts", "export * from './lib';");
+    p.write("other.ts", "function hidden() {} export { hidden }; export default hidden;");
+    p.write("api.ts", "export * from './lib'; export * from './other'; export { default as call } from './lib';");
+    p.write(
+        "use.ts",
+        "import direct, * as lib from './lib'; import * as api from './api'; import second from './other';\n\
+         import * as single from './single';\n\
+         function f() { direct(); second(); lib.default(); lib.hidden(); api.call(); api.hidden(); single.default(); }",
+    );
+    let g = p.build().graph;
+    for callee in ["direct", "lib.default", "api.call"] {
+        assert_eq!(target_of(&g, "use.ts", "f", callee).as_deref(), Some("lib.ts::hidden"), "{callee}");
+    }
+    for callee in ["second", "api.hidden"] {
+        assert_eq!(target_of(&g, "use.ts", "f", callee).as_deref(), Some("other.ts::hidden"), "{callee}");
+    }
+    for callee in ["lib.hidden", "single.default"] {
+        assert_eq!(target_of(&g, "use.ts", "f", callee), None, "{callee}");
+    }
+}
+
+#[test]
+fn comments_do_not_turn_type_only_edges_into_values_or_hide_a_value_named_type() {
+    let p = Project::new();
+    p.write("source.ts", "export class Hidden {} export function type() {}");
+    p.write("types.ts", "export /*all*/ type * from './source';");
+    p.write(
+        "api.ts",
+        "class Secret {} export /*local*/ type {Secret as Erased};\n\
+        export /*remote*/ type { Hidden as Missing } from './source';",
+    );
+    p.write(
+        "use.ts",
+        "import * as api from './api'; import /*only*/ type { Hidden } from './source';\n\
+         import { type as ordinary } from './source'; import * as types from './types';\n\
+         function f() { api.Erased(); api.Missing(); types.Hidden(); new Hidden(); ordinary(); }",
+    );
+    let g = p.build().graph;
+    for callee in ["api.Erased", "api.Missing", "types.Hidden", "Hidden"] {
+        assert_eq!(target_of(&g, "use.ts", "f", callee), None, "{callee}");
+    }
+    assert_eq!(target_of(&g, "use.ts", "f", "ordinary").as_deref(), Some("source.ts::type"));
+}
+
+#[test]
+fn two_explicit_forwards_distinguish_a_shared_function_from_a_conflicting_value() {
+    let p = Project::new();
+    p.write("leaf.ts", "export function shared() {} export const raw = factory();");
+    p.write("left.ts", "export { shared as work, raw as opaque } from './leaf';");
+    p.write("right.ts", "export { shared as work } from './leaf'; export function opaque() {}");
+    p.write("api.ts", "export * from './left'; export * from './right';");
+    p.write("use.ts", "import * as api from './api'; function f() { api.work(); api.opaque(); }");
+    let g = p.build().graph;
+    assert_eq!(target_of(&g, "use.ts", "f", "api.work").as_deref(), Some("leaf.ts::shared"));
+    assert_eq!(target_of(&g, "use.ts", "f", "api.opaque"), None);
+}
+
+#[test]
+fn nested_ambiguous_stars_do_not_make_a_different_branch_look_unique() {
+    let p = Project::new();
+    p.write("a.ts", "function alpha() {} export { alpha as helper };");
+    p.write("b.ts", "function beta() {} export { beta as helper };");
+    p.write("c.ts", "export function helper() {}");
+    p.write("pair.ts", "export * from './a'; export * from './b';");
+    p.write("top.ts", "export * from './pair'; export * from './c';");
+    p.write("use.ts", "import { helper } from './top'; function f() { helper(); }");
+    assert_eq!(target_of(&p.build().graph, "use.ts", "f", "helper"), None);
+}
+
+#[test]
 fn densely_connected_star_re_exports_resolve_in_bounded_time() {
     let p = Project::new();
     let n = 10;

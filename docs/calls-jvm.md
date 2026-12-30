@@ -4,7 +4,7 @@ The [stock example](../examples/v4-jvm/) calculates closing inventory from openi
 
 ```sh
 cd examples/v4-jvm
-fast-anything scan --calls --focus Stock.j::afterShift
+fast scan --calls --focus Stock.j::afterShift
 ```
 
 In each disposable copy, `build.mjs` assembles `Stock.j` and compiles the Java host. The trusted driver in `fast-replay.json` runs that host. It calls the static JVM method `Stock.afterShift(III)I` and reports the return value and unchanged inputs. Each replay line is a compact JSON array of three integer quantities from 0 to 999999.

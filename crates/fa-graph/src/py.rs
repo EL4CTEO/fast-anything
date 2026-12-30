@@ -46,6 +46,8 @@ struct ModuleInfo {
     containers: HashMap<String, Container>,
     all: Option<Vec<String>>,
     mutated: HashSet<String>,
+    /// Module names that stand for a dotted function: `_loads = json.loads`.
+    paths: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -83,6 +85,7 @@ pub(crate) fn extract(root: Node<'_>, src: &str) -> (Vec<Symbol>, Vec<Import>, V
     }
     let mut imports = imports;
     crate::heavy::mark_heavy_imports(root, src, &imports, &mut symbols, false);
+    crate::heavy::mark_deferrable(root, src, &mut imports, &symbols, module.all.as_deref().unwrap_or_default());
     let roots: HashSet<String> =
         symbols.iter().flat_map(|s| s.calls.iter().map(|c| callee_root(&c.callee).to_string())).collect();
     keep_called(&mut facts, &roots);
@@ -113,7 +116,7 @@ fn collect_imports(root: Node<'_>, src: &str) -> Vec<Import> {
                         }
                         _ => (dotted(child, src), Vec::new()),
                     };
-                    out.push(Import { module, names, line: line_of(n), top_level: !in_fn, resolved: None });
+                    out.push(Import { module, names, line: line_of(n), top_level: !in_fn, ..Import::default() });
                 }
             }
             "import_from_statement" => {
@@ -135,7 +138,7 @@ fn collect_imports(root: Node<'_>, src: &str) -> Vec<Import> {
                         _ => {}
                     }
                 }
-                out.push(Import { module, names, line: line_of(n), top_level: !in_fn, resolved: None });
+                out.push(Import { module, names, line: line_of(n), top_level: !in_fn, ..Import::default() });
             }
             "future_import_statement" => {
                 out.push(Import {
@@ -143,7 +146,7 @@ fn collect_imports(root: Node<'_>, src: &str) -> Vec<Import> {
                     names: Vec::new(),
                     line: line_of(n),
                     top_level: !in_fn,
-                    resolved: None,
+                    ..Import::default()
                 });
             }
             _ => {
@@ -171,6 +174,7 @@ fn container_from(n: Node<'_>, src: &str) -> Option<Container> {
         "list" => Some(if is_tiny_literal_list(n) { Container::Tiny } else { Container::List }),
         "list_comprehension" => Some(Container::List),
         "string" | "concatenated_string" => Some(Container::Str),
+        "binary_operator" => is_derived_string(n, src).then_some(Container::Str),
         "call" => {
             let f = n.child_by_field_name("function")?;
             let name = txt(f, src).rsplit('.').next().unwrap_or("");
@@ -180,7 +184,7 @@ fn container_from(n: Node<'_>, src: &str) -> Option<Container> {
                 "deque" => Some(Container::Deque),
                 "list" | "sorted" | "split" | "splitlines" | "rsplit" => Some(Container::List),
                 "str" => Some(Container::Str),
-                _ => None,
+                _ => (is_string_expr(n, src) || is_derived_string(n, src)).then_some(Container::Str),
             }
         }
         _ => None,
@@ -308,6 +312,11 @@ fn module_stmt(n: Node<'_>, src: &str, m: &mut ModuleInfo) {
             if let Some(l) = left {
                 let mut names = Vec::new();
                 target_names(l, src, &mut names);
+                if l.kind() == "identifier"
+                    && let Some(r) = right.filter(|r| r.kind() == "attribute" && is_plain_path(*r))
+                {
+                    m.paths.insert(txt(l, src).to_string(), txt(r, src).to_string());
+                }
                 for name in &names {
                     m.vars.insert(name.clone());
                     if let Some(c) = right.and_then(|r| container_from(r, src)) {
@@ -733,6 +742,8 @@ struct FnScan<'w, 'a> {
     own_aliases: Option<Aliases>,
     declared_global: HashSet<String>,
     file_vars: HashSet<String>,
+    /// Local names that stand for a dotted function: `loads = json.loads`.
+    paths: HashMap<String, String>,
     scan: Scan,
     effects: Effects,
     stack: Vec<usize>,
@@ -880,6 +891,100 @@ fn is_string_expr(n: Node<'_>, src: &str) -> bool {
     }
 }
 
+/// Methods that give a string (or bytes) back and that lists, sets and dictionaries do not have.
+const STRING_METHODS: &[&str] = &[
+    "lower",
+    "upper",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "title",
+    "casefold",
+    "capitalize",
+    "decode",
+    "read_text",
+    "ljust",
+    "rjust",
+    "zfill",
+    "isoformat",
+];
+
+/// A string made from other values: a `+` or `%` with a string in it, or a method that gives one.
+fn is_derived_string(n: Node<'_>, src: &str) -> bool {
+    match n.kind() {
+        "parenthesized_expression" => n.named_child(0).is_some_and(|x| is_derived_string(x, src)),
+        "binary_operator" => match n.child_by_field_name("operator").map_or("", |o| o.kind()) {
+            "+" => {
+                let mut parts = Vec::new();
+                plus_operands(n, &mut parts);
+                parts.len() > 1 && parts.iter().any(|p| is_string_expr(*p, src))
+            }
+            "%" => n.child_by_field_name("left").is_some_and(|l| is_string_expr(l, src)),
+            _ => false,
+        },
+        "call" => n.child_by_field_name("function").filter(|f| f.kind() == "attribute").is_some_and(|f| {
+            let method = f.child_by_field_name("attribute").map_or("", |a| txt(a, src));
+            // `date.replace(day=1)` is not a string; `text.replace("a", "b")` is.
+            let text_first = || {
+                n.child_by_field_name("arguments")
+                    .and_then(|a| a.named_child(0))
+                    .is_some_and(|a| matches!(a.kind(), "string" | "concatenated_string"))
+            };
+            STRING_METHODS.contains(&method) || (method == "replace" && text_first()) || txt(f, src) == "os.path.join"
+        }),
+        _ => false,
+    }
+}
+
+/// The values a chain of `+` adds up: `a + b + c` gives `a`, `b` and `c`.
+fn plus_operands<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
+    if n.kind() == "parenthesized_expression"
+        && let Some(x) = n.named_child(0)
+    {
+        plus_operands(x, out);
+    } else if n.kind() == "binary_operator"
+        && n.child_by_field_name("operator").is_some_and(|o| o.kind() == "+")
+        && let (Some(left), Some(right)) = (n.child_by_field_name("left"), n.child_by_field_name("right"))
+    {
+        plus_operands(left, out);
+        plus_operands(right, out);
+    } else {
+        out.push(n);
+    }
+}
+
+/// True when the value is `name` with something added to it: `name + x`, `x + name + y`,
+/// `f"{name}x"`, or a choice between such values.
+fn grows(n: Node<'_>, src: &str, name: &str) -> bool {
+    let is_name = |x: Node<'_>| x.kind() == "identifier" && txt(x, src) == name;
+    match n.kind() {
+        "parenthesized_expression" => n.named_child(0).is_some_and(|x| grows(x, src, name)),
+        "binary_operator" => {
+            let mut parts = Vec::new();
+            plus_operands(n, &mut parts);
+            parts.len() > 1 && parts.into_iter().any(is_name)
+        }
+        "string" => {
+            let mut c = n.walk();
+            let placed = n
+                .named_children(&mut c)
+                .any(|k| k.kind() == "interpolation" && k.child_by_field_name("expression").is_some_and(is_name));
+            // `f"{name}"` alone adds nothing.
+            placed && txt(n, src).len() > name.len() + 5
+        }
+        "conditional_expression" => [0, 2].iter().any(|&i| n.named_child(i).is_some_and(|x| grows(x, src, name))),
+        _ => false,
+    }
+}
+
+fn mentions(n: Node<'_>, src: &str, name: &str) -> bool {
+    if n.kind() == "identifier" {
+        return txt(n, src) == name;
+    }
+    let mut c = n.walk();
+    n.named_children(&mut c).any(|x| mentions(x, src, name))
+}
+
 #[derive(Default)]
 struct IterInfo {
     over: Option<String>,
@@ -967,47 +1072,6 @@ fn iter_info(n: Node<'_>, src: &str) -> IterInfo {
             collect_idents(n, src, &mut info.roots);
             info
         }
-    }
-}
-
-/// True when the statement holding `n` is a `return` or `raise`, or the statement right after it in the
-/// same block is one: the call then runs at most once per call of its function, loop or not. A
-/// `raise` inside a `try` may be caught by a handler in the loop, so it counts only outside one.
-fn leaves_function(n: Node<'_>) -> bool {
-    let mut cur = n;
-    let stmt = loop {
-        let Some(p) = cur.parent() else { return false };
-        match p.kind() {
-            "block" | "module" => break cur,
-            "for_statement" | "while_statement" | "list_comprehension" | "set_comprehension"
-            | "dictionary_comprehension" | "generator_expression" | "lambda" | "function_definition"
-            | "class_definition" => return false,
-            _ => cur = p,
-        }
-    };
-    let mut exit = Some(stmt);
-    if !matches!(stmt.kind(), "return_statement" | "raise_statement") {
-        let mut next = stmt.next_named_sibling();
-        while next.is_some_and(|s| s.kind() == "comment") {
-            next = next.and_then(|s| s.next_named_sibling());
-        }
-        exit = next;
-    }
-    let Some(exit) = exit else { return false };
-    match exit.kind() {
-        "return_statement" => true,
-        "raise_statement" => {
-            let mut up = exit.parent();
-            while let Some(p) = up {
-                match p.kind() {
-                    "try_statement" => return false,
-                    "function_definition" | "lambda" => break,
-                    _ => up = p.parent(),
-                }
-            }
-            true
-        }
-        _ => false,
     }
 }
 
@@ -1179,6 +1243,7 @@ impl<'w, 'a> FnScan<'w, 'a> {
             own_aliases,
             declared_global,
             file_vars: HashSet::new(),
+            paths: HashMap::new(),
             scan,
             effects: Effects::default(),
             stack: Vec::new(),
@@ -1535,38 +1600,184 @@ impl<'w, 'a> FnScan<'w, 'a> {
         let Some(l) = left else { return };
         if l.kind() == "identifier" {
             let name = txt(l, src).to_string();
-            let mut kind = right.and_then(|r| container_from(r, src));
-            if let Some(t) = n.child_by_field_name("type") {
-                kind = container_from_annotation(txt(t, src)).or(kind);
+            let annotated = n.child_by_field_name("type").and_then(|t| container_from_annotation(txt(t, src)));
+            match right {
+                Some(r) => self.note_value(&name, r, annotated, line_of(n)),
+                None => self.scan.note_container(&name, annotated),
             }
-            self.scan.note_container(&name, kind);
             if let Some(r) = right {
                 if r.kind() == "call"
                     && let Some(f) = r.child_by_field_name("function").filter(|f| is_plain_path(*f))
                 {
                     self.scan.instances.push((name.clone(), callee_text(f, src)));
                 }
-                if is_string_expr(r, src) {
-                    self.scan.string_vars.insert(name.clone(), line_of(n));
-                }
                 if r.kind() == "call" && self.is_opener(r) {
                     self.file_vars.insert(name.clone());
                 }
-                if r.kind() == "binary_operator" && !self.stack.is_empty() {
-                    let lhs = r.child_by_field_name("left");
-                    let op = r.child_by_field_name("operator").map_or("", |o| o.kind());
-                    if op == "+" && lhs.is_some_and(|x| x.kind() == "identifier" && txt(x, src) == name) {
-                        self.scan.concats.push(ConcatFact {
-                            line: line_of(n),
-                            loops: self.stack.clone(),
-                            name: name.clone(),
-                            source: one_line(txt(n, src), 100),
-                        });
-                    }
+                if !self.stack.is_empty() && grows(r, src, &name) {
+                    self.concat_fact(n, &name);
                 }
             }
         }
         self.walk_target(l, false);
+    }
+
+    fn concat_fact(&mut self, n: Node<'_>, name: &str) {
+        // A string of the module that the function adds to was made outside every loop.
+        if self.is_module_var(name) && self.w.module.containers.get(name) == Some(&Container::Str) {
+            self.scan.string_vars.entry(name.to_string()).or_insert(0);
+        }
+        let source = one_line(txt(n, self.src()), 100);
+        self.scan.concats.push(ConcatFact {
+            line: line_of(n),
+            loops: self.stack.clone(),
+            name: name.to_string(),
+            source,
+        });
+    }
+
+    /// Remembers what `name` holds after `name = value`: a container, a string, a dotted function.
+    fn note_value(&mut self, name: &str, value: Node<'_>, annotated: Option<Container>, line: u32) {
+        let src = self.src();
+        // One level of aliasing: `s = seen` holds what `seen` holds.
+        let alias = (value.kind() == "identifier").then(|| txt(value, src));
+        let aliased = alias.and_then(|a| {
+            let module = || self.w.module.containers.get(a).filter(|_| !self.locals.contains(a));
+            self.scan.containers.get(a).or_else(module).copied()
+        });
+        if alias.is_some_and(|a| self.scan.mixed.contains(a)) {
+            self.scan.mixed.insert(name.to_string());
+        }
+        let kind = annotated.or(aliased).or_else(|| container_from(value, src));
+        self.scan.note_container(name, kind);
+        if value.kind() == "attribute" && is_plain_path(value) {
+            self.paths.insert(name.to_string(), txt(value, src).to_string());
+        } else {
+            self.paths.remove(name);
+        }
+        // A value made from the old one (`s = s.strip()`) does not start the string anew.
+        if mentions(value, src, name) {
+            return;
+        }
+        if is_string_expr(value, src) {
+            self.scan.string_vars.insert(name.to_string(), line);
+        } else if is_derived_string(value, src)
+            || kind == Some(Container::Str)
+            || alias.is_some_and(|a| self.scan.string_vars.contains_key(a))
+        {
+            self.scan.string_vars.entry(name.to_string()).or_insert(line);
+        }
+    }
+
+    /// The dotted function a name stands for, when it is one the rules look for.
+    fn stands_for(&self, written: &str) -> Option<String> {
+        let path = self
+            .paths
+            .get(written)
+            .or_else(|| self.w.module.paths.get(written).filter(|_| !self.locals.contains(written)))?;
+        let full = self.aliases().canonical(path);
+        ["re.", "os.", "copy.", "json.", "pickle.", "yaml.", "marshal.", "msgpack.", "orjson.", "ujson."]
+            .iter()
+            .any(|p| full.starts_with(p))
+            .then(|| path.clone())
+    }
+
+    /// The argument a built-in runs once for each item (`map(f, items)`, `sorted(items, key=f)`),
+    /// and the items.
+    fn per_item(&self, func: Node<'_>, canon: &str, args: &[Node<'_>]) -> Option<(usize, IterInfo)> {
+        let src = self.src();
+        let positional = args.iter().filter(|a| a.kind() != "keyword_argument").count();
+        let function = |a: Node<'_>| a.kind() == "lambda" || is_plain_path(a);
+        if matches!(canon, "map" | "filter" | "functools.reduce") && !self.locals.contains(canon) {
+            return (positional >= 2 && function(args[0])).then(|| {
+                let mut info = iter_info(args[1], src);
+                if canon == "map" {
+                    for more in args.iter().skip(2).take(positional - 2) {
+                        collect_idents(*more, src, &mut info.roots);
+                    }
+                }
+                (0, info)
+            });
+        }
+        let over = if matches!(canon, "sorted" | "min" | "max") && positional == 1 {
+            args.first().copied()
+        } else if func.kind() == "attribute"
+            && func.child_by_field_name("attribute").is_some_and(|a| txt(a, src) == "sort")
+        {
+            func.child_by_field_name("object")
+        } else {
+            None
+        }?;
+        let key = args.iter().position(|a| {
+            a.kind() == "keyword_argument"
+                && a.child_by_field_name("name").is_some_and(|k| txt(k, src) == "key")
+                && a.child_by_field_name("value").is_some_and(function)
+        })?;
+        Some((key, iter_info(over, src)))
+    }
+
+    /// Walks the function a built-in runs for each item as the body of a loop.
+    fn walk_per_item(&mut self, call: Node<'_>, args: &[Node<'_>], index: usize, info: IterInfo, canon: &str) {
+        let src = self.src();
+        let value = args[index].child_by_field_name("value").unwrap_or(args[index]);
+        let params = value.child_by_field_name("parameters");
+        let bound = all_param_names(params, src);
+        let first = bound.first().cloned();
+        self.begin_loop(LoopKind::Comprehension, call, info, bound, false);
+        if let Some(l) = self.scan.loops.last_mut() {
+            l.kind = LoopKind::Callback;
+        }
+        if value.kind() != "lambda" {
+            self.reference_call(value);
+        }
+        self.walk(value);
+        // `reduce(lambda total, x: total + x, items, "")` builds a string one piece at a time.
+        if canon == "functools.reduce"
+            && let (Some(total), Some(start), Some(body)) = (first, args.get(2), value.child_by_field_name("body"))
+            && (is_string_expr(*start, src)
+                || is_derived_string(*start, src)
+                || (start.kind() == "identifier" && self.scan.string_vars.contains_key(txt(*start, src))))
+            && grows(body, src, &total)
+        {
+            let own = format!("{total} #{}", self.scan.loops.len());
+            self.concat_fact(body, &own);
+            self.scan.string_vars.insert(own, 0);
+        }
+        self.stack.pop();
+    }
+
+    /// `map(json.loads, lines)`: the function named runs once for each item.
+    fn reference_call(&mut self, n: Node<'_>) {
+        let src = self.src();
+        let named = callee_text(n, src);
+        let written = self.stands_for(&named).unwrap_or_else(|| named.clone());
+        let canon = self.aliases().canonical(&written);
+        let verdict = classify_py(&written, self.aliases(), &self.file_vars, self.w.db_module);
+        let costly = verdict.io.is_some()
+            || canon == "copy.deepcopy"
+            || ["json.", "pickle.", "yaml.", "marshal.", "msgpack.", "orjson.", "ujson."]
+                .iter()
+                .any(|p| canon.starts_with(p));
+        if !costly {
+            return;
+        }
+        if verdict.io.is_some() {
+            push_unique(&mut self.effects.io, named.clone());
+        }
+        self.scan.calls.push(CallFact {
+            root: named.split('.').next().map(str::to_string),
+            callee: named,
+            canon,
+            line: line_of(n),
+            loops: self.stack.clone(),
+            awaited: false,
+            args: Vec::new(),
+            recv_literal: false,
+            io: verdict.io,
+            is_new: false,
+            source: one_line(txt(n, src), 100),
+            once: false,
+        });
     }
 
     fn augmented(&mut self, n: Node<'_>) {
@@ -1577,12 +1788,7 @@ impl<'w, 'a> FnScan<'w, 'a> {
         let Some(l) = n.child_by_field_name("left") else { return };
         let op = n.child_by_field_name("operator").map_or("", |o| o.kind());
         if op == "+=" && l.kind() == "identifier" && !self.stack.is_empty() {
-            self.scan.concats.push(ConcatFact {
-                line: line_of(n),
-                loops: self.stack.clone(),
-                name: txt(l, src).to_string(),
-                source: one_line(txt(n, src), 100),
-            });
+            self.concat_fact(n, txt(l, src));
         }
         self.walk_target(l, true);
     }
@@ -1709,8 +1915,10 @@ impl<'w, 'a> FnScan<'w, 'a> {
             return;
         };
         let written = callee_text(func, src);
-        let canon = self.aliases().canonical(&written);
-        let verdict = classify_py(&written, self.aliases(), &self.file_vars, self.w.db_module);
+        let meant = self.stands_for(&written);
+        let meant = meant.as_deref().unwrap_or(&written);
+        let canon = self.aliases().canonical(meant);
+        let verdict = classify_py(meant, self.aliases(), &self.file_vars, self.w.db_module);
         if verdict.io.is_some() {
             push_unique(&mut self.effects.io, written.clone());
         }
@@ -1762,6 +1970,8 @@ impl<'w, 'a> FnScan<'w, 'a> {
             });
         let root =
             written.split(['.', '(', '[']).next().filter(|r| !r.is_empty() && !r.starts_with('<')).map(str::to_string);
+        let per_item = self.per_item(func, &canon, &arg_nodes);
+        let builtin = canon.clone();
         self.scan.calls.push(CallFact {
             callee: written,
             canon,
@@ -1772,17 +1982,21 @@ impl<'w, 'a> FnScan<'w, 'a> {
             root,
             recv_literal,
             io: verdict.io,
-            leaves: leaves_function(n),
             is_new: false,
             source: one_line(txt(n, src), 100),
+            once: false,
         });
         if func.kind() == "attribute" {
             self.attribute(func, true);
         } else {
             self.walk(func);
         }
-        for an in arg_nodes {
-            self.walk(an);
+        let mut per_item = per_item;
+        for (i, an) in arg_nodes.iter().enumerate() {
+            match per_item.take_if(|(index, _)| *index == i) {
+                Some((_, info)) => self.walk_per_item(n, &arg_nodes, i, info, &builtin),
+                None => self.walk(*an),
+            }
         }
     }
 }

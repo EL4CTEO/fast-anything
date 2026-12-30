@@ -89,13 +89,70 @@ static class Describe
         foreach (var path in files)
         {
             var src = File.ReadAllText(path);
-            var tree = CSharpSyntaxTree.ParseText(src, path: path);
             var lines = src.Replace("\r", "").Split('\n');
-            foreach (var type in tree.GetRoot().DescendantNodes().OfType<TypeDeclarationSyntax>())
-                foreach (var m in type.Members.OfType<MethodDeclarationSyntax>())
-                    methods.Add(Method(m, type, tree, lines));
+            var seen = new HashSet<(int, string)>();
+            void Read(SyntaxTree tree)
+            {
+                foreach (var type in tree.GetRoot().DescendantNodes().OfType<TypeDeclarationSyntax>())
+                    foreach (var m in type.Members)
+                        if (m is MethodDeclarationSyntax method)
+                        {
+                            if (seen.Add((m.SpanStart, method.Identifier.Text))) methods.Add(Method(method, type, tree, lines));
+                        }
+                        else foreach (var (name, node, parms, why) in Others(m))
+                            if (seen.Add((node.SpanStart, name))) methods.Add(Other(name, node, parms, why, type, tree, lines));
+            }
+            var plain = CSharpSyntaxTree.ParseText(src, path: path);
+            Read(plain);
+            // Which symbols a build defines is for MSBuild to know. A method that is only there with some of
+            // them is read as well, and the names that ran decide.
+            var symbols = plain.GetRoot().DescendantTrivia().Select(t => t.GetStructure()).OfType<ConditionalDirectiveTriviaSyntax>()
+                .SelectMany(d => d.Condition.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>().Select(n => n.Identifier.Text)).Distinct().ToList();
+            if (symbols.Count > 0)
+                Read(CSharpSyntaxTree.ParseText(src, new CSharpParseOptions(preprocessorSymbols: symbols), path));
         }
         return methods;
+    }
+
+    // Constructors and the code of properties take time like methods do, under the names the runtime gives them.
+    static IEnumerable<(string, SyntaxNode, ParameterListSyntax?, string)> Others(MemberDeclarationSyntax m)
+    {
+        if (m is ConstructorDeclarationSyntax c)
+            yield return (c.Modifiers.Any(x => x.Text == "static") ? ".cctor" : ".ctor", c, c.ParameterList, "a constructor");
+        else if (m is OperatorDeclarationSyntax o)
+            yield return ("op_" + o.OperatorToken.Text, o, o.ParameterList, "an operator");
+        else if (m is BasePropertyDeclarationSyntax p)
+        {
+            string name = p is PropertyDeclarationSyntax named ? named.Identifier.Text : "Item";
+            if (p is PropertyDeclarationSyntax { ExpressionBody: not null } or IndexerDeclarationSyntax { ExpressionBody: not null })
+                yield return ("get_" + name, p, null, "a property");
+            // One without a body is a field in disguise.
+            foreach (var a in p.AccessorList?.Accessors.Where(a => a.Body != null || a.ExpressionBody != null) ?? [])
+                yield return ((a.Keyword.Text == "get" ? "get_" : "set_") + name, a, null, "a property");
+        }
+    }
+
+    static object Other(string name, SyntaxNode node, ParameterListSyntax? parms, string why, TypeDeclarationSyntax type, SyntaxTree tree, string[] lines)
+    {
+        var chain = node.Ancestors().OfType<TypeDeclarationSyntax>().Reverse().Select(t => t.Identifier.Text).ToList();
+        string ns = Ns(type);
+        var span = tree.GetLineSpan(node.Span);
+        int first = span.StartLinePosition.Line, last = span.EndLinePosition.Line;
+        return new
+        {
+            @class = (ns.Length > 0 ? ns + "." : "") + string.Join("+", chain),
+            owner = string.Join(".", chain),
+            name,
+            path = tree.FilePath,
+            line = first + 1,
+            end_line = last + 1,
+            @params = parms?.Parameters.Select(p => (object)new { name = p.Identifier.Text, annotation = p.Type?.ToString() ?? "?" }).ToList() ?? [],
+            returns = "",
+            blockers = new List<string> { why },
+            warnings = new List<string>(),
+            calls = new List<string>(),
+            source = string.Join("\n", lines[first..Math.Min(last + 1, lines.Length)]),
+        };
     }
 
     static string Ns(SyntaxNode n)

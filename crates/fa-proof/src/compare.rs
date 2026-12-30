@@ -82,6 +82,11 @@ pub struct Answer {
     pub kwargs_after: Option<Value>,
     /// The receiver after the call, only when the call changed it.
     pub this_after: Option<Value>,
+    /// What the answer shows its caller beyond its data (see `HarnessReply::traits`).
+    pub traits: Vec<String>,
+    /// Places in the result that hold a container an earlier call already returned. It depends on
+    /// the calls made before, so [`compare`] leaves it to a referee that made the same ones.
+    pub reused: Vec<String>,
     /// False when the call reached outside for something it had no recorded answer for.
     pub effects_ok: bool,
     /// What was refused, one line each.
@@ -102,6 +107,8 @@ impl Default for Answer {
             args_after: None,
             kwargs_after: None,
             this_after: None,
+            traits: Vec::new(),
+            reused: Vec::new(),
             effects_ok: true,
             refused: Vec::new(),
             effects_unused: Vec::new(),
@@ -124,6 +131,8 @@ impl Answer {
             args_after: reply.args_after.clone(),
             kwargs_after: reply.kwargs_after.clone(),
             this_after: reply.this_after.clone(),
+            traits: reply.traits.clone(),
+            reused: reply.reused.clone(),
             effects_ok: reply.effects_ok.unwrap_or(true),
             refused: reply.refused.clone(),
             effects_unused: reply.effects_unused.clone(),
@@ -173,8 +182,12 @@ pub struct Rules {
     pub unordered: bool,
     /// Paths into the value that are left out (`$.created_at`, `$[*].id`).
     pub ignore: Vec<String>,
-    /// Exceptions must carry the same message, not just the same type.
+    /// Exceptions must carry the same message and fields, not just the same type.
     pub exception_message: bool,
+    /// A set keeps the order its items were added in, and iterating shows it (JavaScript).
+    pub ordered_sets: bool,
+    /// Node uses tagged integers for BigInt, a distinct type even for small values.
+    pub distinct_bigint: bool,
 }
 
 impl Rules {
@@ -531,7 +544,8 @@ fn float_same(a: f64, b: f64, tolerance: f64) -> bool {
 }
 
 fn int_as_float(text: &str) -> Option<f64> {
-    text.parse::<f64>().ok()
+    // Rust can parse a perfectly finite (very large) integer as infinity.
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 fn text_of<'v>(v: &'v Value, key: &str) -> &'v str {
@@ -686,14 +700,16 @@ fn entries<'v>(v: &'v Value, ignore: &[Vec<Pat>], path: &mut Path) -> Option<Vec
 
 // ---------------------------------------------------------------------------------- canonical
 
-/// A canonical text for a value: two values get the same text exactly when the rules, with no
-/// tolerance, call them the same. It is what an order-free comparison sorts by.
+/// Sort keys and matching hints for order-free comparisons. They omit sharing and
+/// cannot prove equality on their own.
 struct Canon<'a> {
     unordered: bool,
     ignore: &'a [Vec<Pat>],
     /// Write every number (and the bytes of an array) as a placeholder: two values that could be
     /// the same under a float tolerance have the same text.
     skeleton: bool,
+    ordered_sets: bool,
+    distinct_bigint: bool,
 }
 
 impl Canon<'_> {
@@ -716,7 +732,7 @@ impl Canon<'_> {
     fn key(&self, key: KeyRef<'_>) -> String {
         match key {
             KeyRef::Str(s) => serde_json::to_string(s).unwrap_or_default(),
-            KeyRef::Val(v) => Canon { unordered: false, ignore: &[], skeleton: false }.of(v),
+            KeyRef::Val(v) => Canon { unordered: false, ignore: &[], skeleton: false, ..*self }.of(v),
         }
     }
 
@@ -739,6 +755,10 @@ impl Canon<'_> {
             Kind::Str => {
                 out.push('s');
                 out.push_str(&serde_json::to_string(v).unwrap_or_default());
+            }
+            Kind::Num if self.distinct_bigint && wire::tag(v) == Some("int") => {
+                out.push('b');
+                out.push_str(&normalise_int(text_of(v, "v")));
             }
             Kind::Num if self.skeleton => out.push('N'),
             Kind::Num => match num_of(v) {
@@ -771,7 +791,7 @@ impl Canon<'_> {
                     path.pop();
                     parts.push(s);
                 }
-                if self.unordered || k == Kind::Set {
+                if self.unordered || (k == Kind::Set && !self.ordered_sets) {
                     parts.sort();
                 }
                 out.push('[');
@@ -873,34 +893,36 @@ struct Item<'a> {
     val: &'a Value,
 }
 
+#[derive(Default)]
+struct Links {
+    ab: HashMap<u64, u64>,
+    ba: HashMap<u64, u64>,
+    at_a: HashMap<u64, String>,
+    at_b: HashMap<u64, String>,
+}
+
 struct Walker<'r> {
     rules: &'r Rules,
     ignore: &'r [Vec<Pat>],
     tol: f64,
-    links_ab: HashMap<u64, u64>,
-    links_ba: HashMap<u64, u64>,
-    at_a: HashMap<u64, String>,
-    at_b: HashMap<u64, String>,
+    links: Links,
     /// Only whether values differ matters, not how: no text is made for a difference.
     quiet: bool,
 }
 
 impl<'r> Walker<'r> {
     fn new(rules: &'r Rules, ignore: &'r [Vec<Pat>]) -> Self {
-        Walker {
-            rules,
-            ignore,
-            tol: sane_tolerance(rules.float_tolerance),
-            links_ab: HashMap::new(),
-            links_ba: HashMap::new(),
-            at_a: HashMap::new(),
-            at_b: HashMap::new(),
-            quiet: false,
-        }
+        Walker { rules, ignore, tol: sane_tolerance(rules.float_tolerance), links: Links::default(), quiet: false }
     }
 
     fn canon(&self) -> Canon<'r> {
-        Canon { unordered: self.rules.unordered, ignore: self.ignore, skeleton: false }
+        Canon {
+            unordered: self.rules.unordered,
+            ignore: self.ignore,
+            skeleton: false,
+            ordered_sets: self.rules.ordered_sets,
+            distinct_bigint: self.rules.distinct_bigint,
+        }
     }
 
     fn diff(&self, path: &[Seg], expected: String, got: String) -> ValueDiff {
@@ -939,8 +961,8 @@ impl<'r> Walker<'r> {
         match (sharing(a), sharing(b)) {
             (Sharing::Plain, Sharing::Plain) => {}
             (Sharing::Shared(i, inner_a), Sharing::Shared(j, inner_b)) => {
-                self.at_a.insert(i, render_path(path));
-                self.at_b.insert(j, render_path(path));
+                self.links.at_a.insert(i, render_path(path));
+                self.links.at_b.insert(j, render_path(path));
                 if let Some(d) = self.link(i, j, path) {
                     return Some(d);
                 }
@@ -978,7 +1000,7 @@ impl<'r> Walker<'r> {
                 if frozen(a) != frozen(b) {
                     return Some(self.different(path, a, b));
                 }
-                self.sequence(a, b, true, path, depth)
+                self.sequence(a, b, self.rules.unordered || !self.rules.ordered_sets, path, depth)
             }
             Kind::Dict | Kind::Map => self.dict(a, b, path, depth),
             Kind::Object => self.object(a, b, path, depth),
@@ -1004,7 +1026,7 @@ impl<'r> Walker<'r> {
     /// same as a reference to the same id. Kept out of `cmp` so that deep values cost less stack.
     #[inline(never)]
     fn refs(&mut self, i: u64, j: u64, path: &Path) -> Option<ValueDiff> {
-        if (!self.at_a.contains_key(&i) || !self.at_b.contains_key(&j)) && i != j {
+        if (!self.links.at_a.contains_key(&i) || !self.links.at_b.contains_key(&j)) && i != j {
             return Some(self.diff(
                 path,
                 "a reference to a value that is not in the data".to_string(),
@@ -1017,23 +1039,31 @@ impl<'r> Walker<'r> {
     /// Records that the shared value `i` of the original is the shared value `j` of the candidate,
     /// or says they cannot be, because one of them is already paired with another.
     fn link(&mut self, i: u64, j: u64, path: &Path) -> Option<ValueDiff> {
-        let clash = self.links_ab.get(&i).is_some_and(|x| *x != j) || self.links_ba.get(&j).is_some_and(|y| *y != i);
+        let links = &mut self.links;
+        let clash = links.ab.get(&i).is_some_and(|x| *x != j) || links.ba.get(&j).is_some_and(|y| *y != i);
         if clash {
             let place = |map: &HashMap<u64, String>, id: u64| {
                 map.get(&id).map_or_else(|| "another place".to_string(), |p| format!("the value at {p}"))
             };
             return Some(self.diff(
                 path,
-                format!("the same object as {}", place(&self.at_a, i)),
-                format!("the same object as {}, which is a different one", place(&self.at_b, j)),
+                format!("the same object as {}", place(&self.links.at_a, i)),
+                format!("the same object as {}, which is a different one", place(&self.links.at_b, j)),
             ));
         }
-        self.links_ab.insert(i, j);
-        self.links_ba.insert(j, i);
+        links.ab.insert(i, j);
+        links.ba.insert(j, i);
         None
     }
 
     fn numbers(&self, a: &Value, b: &Value, path: &[Seg]) -> Option<ValueDiff> {
+        if self.rules.distinct_bigint {
+            let bigint = |v| wire::tag(v) == Some("int");
+            if bigint(a) != bigint(b) {
+                let display = |v| if bigint(v) { noted(v, "(BigInt)") } else { noted(v, "(Number)") };
+                return Some(self.diff(path, display(a), display(b)));
+            }
+        }
         let (Some(x), Some(y)) = (num_of(a), num_of(b)) else { return (a != b).then(|| self.different(path, a, b)) };
         let equal = match (&x, &y) {
             (Num::Int(p), Num::Int(q)) => p == q,
@@ -1056,7 +1086,7 @@ impl<'r> Walker<'r> {
     fn cmp_items(&mut self, x: Item<'_>, y: Item<'_>, path: &mut Path, depth: usize) -> Option<ValueDiff> {
         match (x.key, y.key) {
             (Some(kx), Some(ky)) => {
-                if !self.keys_equal(kx, ky) {
+                if !self.keys_equal(kx, ky, path, depth) {
                     return Some(self.diff(path, format!("the key {}", kx.text()), format!("the key {}", ky.text())));
                 }
                 path.push(kx.seg());
@@ -1068,12 +1098,24 @@ impl<'r> Walker<'r> {
         found
     }
 
-    fn keys_equal(&self, a: KeyRef<'_>, b: KeyRef<'_>) -> bool {
+    fn keys_equal(&mut self, a: KeyRef<'_>, b: KeyRef<'_>, path: &mut Path, depth: usize) -> bool {
         match (a, b) {
             (KeyRef::Str(p), KeyRef::Str(q)) => p == q,
             (KeyRef::Val(p), KeyRef::Val(q)) => {
-                let strict = Canon { unordered: false, ignore: &[], skeleton: false };
-                strict.of(p) == strict.of(q)
+                // Keys compare exactly, even under value tolerances. An object used as
+                // a key can also occur in another key, a value or a different argument.
+                let strict = Rules {
+                    ordered_sets: self.rules.ordered_sets,
+                    distinct_bigint: self.rules.distinct_bigint,
+                    ..Rules::default()
+                };
+                let mut key = Walker::new(&strict, &[]);
+                key.links = std::mem::take(&mut self.links);
+                path.push(a.seg());
+                let same = key.cmp(p, q, path, depth + 1).is_none();
+                path.pop();
+                self.links = key.links;
+                same
             }
             _ => false,
         }
@@ -1116,7 +1158,7 @@ impl<'r> Walker<'r> {
                     d
                 });
             }
-            return self.matching(xs, ys, path);
+            return self.matching(xs, ys, path, depth);
         }
         let (cx, cy) = (self.sorted_by_canon(xs, path), self.sorted_by_canon(ys, path));
         // walk both sorted lists: what is left over on either side has no partner
@@ -1184,12 +1226,13 @@ impl<'r> Walker<'r> {
 
     /// Bags compared with a tolerance: an item matches any item it is the same as, and every item
     /// needs its own partner (a matching, so a chain of near values cannot trick it).
-    fn matching(&mut self, xs: &[Item<'_>], ys: &[Item<'_>], path: &mut Path) -> Option<ValueDiff> {
+    fn matching(&mut self, xs: &[Item<'_>], ys: &[Item<'_>], path: &mut Path, depth: usize) -> Option<ValueDiff> {
         let canon = self.canon();
         let text_of_item = |item: &Item<'_>, path: &mut Path| canon.item(item, path);
         // items that are exactly equal go together first: most of a big bag
         let mut by_text: HashMap<String, Vec<usize>> = HashMap::new();
-        for (j, y) in ys.iter().enumerate() {
+        // Pop equal sort keys in their original order, including repeated references.
+        for (j, y) in ys.iter().enumerate().rev() {
             by_text.entry(text_of_item(y, path)).or_default().push(j);
         }
         let mut partner_of_x: Vec<Option<usize>> = vec![None; xs.len()];
@@ -1236,19 +1279,30 @@ impl<'r> Walker<'r> {
             let mut seen = vec![false; left_y.len()];
             augment(u, &adjacent, &mut seen, &mut owner);
         }
-        let mut matched_x = vec![false; left_x.len()];
-        let mut matched_y = vec![false; left_y.len()];
         for (slot, who) in owner.iter().enumerate() {
             if let Some(u) = who {
-                matched_x[*u] = true;
-                matched_y[slot] = true;
+                partner_of_x[left_x[*u]] = Some(left_y[slot]);
+                taken_y[left_y[slot]] = true;
             }
         }
-        let only_x: Vec<Item<'_>> =
-            left_x.iter().enumerate().filter(|(u, _)| !matched_x[*u]).map(|(_, i)| xs[*i]).collect();
-        let only_y: Vec<Item<'_>> =
-            left_y.iter().enumerate().filter(|(s, _)| !matched_y[*s]).map(|(_, j)| ys[*j]).collect();
-        self.report_unmatched(&only_x, &only_y, path)
+        let only_x: Vec<Item<'_>> = left_x.iter().filter(|&&i| partner_of_x[i].is_none()).map(|&i| xs[i]).collect();
+        let only_y: Vec<Item<'_>> = left_y.iter().filter(|&&j| !taken_y[j]).map(|&j| ys[j]).collect();
+        if !only_x.is_empty() || !only_y.is_empty() {
+            return self.report_unmatched(&only_x, &only_y, path);
+        }
+        // A sort key cannot establish object identity or make an opaque item comparable.
+        // Check the chosen pairing in one walk, with the links from the enclosing value.
+        // Quiet walks only select possible partners and need no second pass of their own.
+        if !self.quiet {
+            for (x, partner) in xs.iter().zip(partner_of_x) {
+                if let Some(j) = partner
+                    && let Some(diff) = self.cmp_items(*x, ys[j], path, depth)
+                {
+                    return Some(diff);
+                }
+            }
+        }
+        None
     }
 
     fn lead_of_item(&self, item: &Item<'_>, path: &mut Path) -> Option<f64> {
@@ -1602,7 +1656,8 @@ fn mismatch(kind: FailureKind, path: &str, expected: String, got: String) -> Mis
 /// value where an exception was expected or the other way round, then the exception's type (and
 /// message when the rules ask for it); the returned value; what the call did to its arguments and
 /// receiver (absent means unchanged); a candidate that reached outside for an answer the original
-/// did not need.
+/// did not need. How the answer came (as a promise, as a value that cannot be changed) counts like
+/// the value itself.
 pub fn compare(expected: &Answer, got: &Answer, rules: &Rules) -> Option<Mismatch> {
     match (&expected.failure, &got.failure) {
         (Some(e), Some(g)) if e.same_way(g) => return None,
@@ -1622,6 +1677,10 @@ pub fn compare(expected: &Answer, got: &Answer, rules: &Rules) -> Option<Mismatc
             if e.type_name != g.type_name || (rules.exception_message && e.message != g.message) {
                 return Some(mismatch(FailureKind::Exception, "$", expected.summary(), got.summary()));
             }
+            if rules.exception_message && e.detail != g.detail {
+                let fields = |r: &Raised| r.detail.as_ref().map_or_else(|| "no other fields".to_string(), show);
+                return Some(mismatch(FailureKind::Exception, "$ fields", fields(e), fields(g)));
+            }
         }
         _ => return Some(mismatch(FailureKind::Exception, "$", expected.summary(), got.summary())),
     }
@@ -1632,6 +1691,10 @@ pub fn compare(expected: &Answer, got: &Answer, rules: &Rules) -> Option<Mismatc
         if let Some(d) = diff {
             return Some(mismatch(FailureKind::Result, &d.path, d.expected, d.got));
         }
+    }
+    if expected.traits != got.traits {
+        let list = |traits: &[String]| if traits.is_empty() { "a plain value".into() } else { traits.join(", ") };
+        return Some(mismatch(FailureKind::Result, "$ form", list(&expected.traits), list(&got.traits)));
     }
     if let Some(found) = compare_mutation(expected, got, rules, &ignore) {
         return Some(found);

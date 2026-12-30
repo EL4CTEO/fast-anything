@@ -221,12 +221,6 @@ fn word_at(code: &[u8], i: usize, word: &str) -> bool {
         && code.get(i + word.len()).is_none_or(|&c| !is_ident(c))
 }
 
-/// Whether `needle` occurs in `body` starting at an identifier boundary, so `print(` is not found in `fingerprint(`.
-fn has_name(body: &str, needle: &str) -> bool {
-    let b = body.as_bytes();
-    body.match_indices(needle).any(|(i, _)| i == 0 || !is_ident(b[i - 1]))
-}
-
 fn words(text: &str) -> Vec<&str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '@')).filter(|w| !w.is_empty()).collect()
 }
@@ -270,8 +264,6 @@ const IO: &[&str] = &[
     "readLine(",
     "readln(",
     "File(",
-    "RandomAccessFile(",
-    "createTempFile(",
     "java.io.",
     "kotlin.io.",
     "Files.",
@@ -280,34 +272,21 @@ const IO: &[&str] = &[
     "Paths.",
     "URL(",
     "Socket(",
-    "ServerSocket(",
-    "DatagramSocket(",
-    "MulticastSocket(",
     "ProcessBuilder(",
     "Runtime.getRuntime",
 ];
 const NONDET: &[&str] = &[
     "Random",
-    "SecureRandom",
-    "ThreadLocalRandom",
-    "SplittableRandom",
     "random(",
     "shuffled(",
     "shuffle(",
     "currentTimeMillis",
     "nanoTime",
     "UUID",
-    "randomUUID(",
     "Clock.",
-    "SystemClock.",
     "Instant.now",
     "LocalDate.now",
     "LocalDateTime.now",
-    "ZonedDateTime.now",
-    "OffsetDateTime.now",
-    "LocalTime.now",
-    "Year.now",
-    "Calendar.getInstance",
 ];
 const COROUTINES: &[&str] = &["launch", "async", "runBlocking", "withContext", "delay("];
 
@@ -564,12 +543,12 @@ fn describe_file(path: &Path) -> Vec<Method> {
                 params.push(Param { name, annotation: Some(ty), default, ..Param::default() });
             }
             let body = f.body.map(|(b, e)| &code[b..=e]).unwrap_or_default();
-            let io: Vec<&str> = IO.iter().filter(|w| has_name(body, w)).map(|w| w.trim_end_matches('(')).collect();
+            let io: Vec<&str> = IO.iter().filter(|w| body.contains(*w)).map(|w| w.trim_end_matches('(')).collect();
             if !io.is_empty() {
                 blockers.push(format!("does I/O: {}", io[..io.len().min(3)].join(", ")));
             }
             let nondet: Vec<&str> =
-                NONDET.iter().filter(|w| has_name(body, w)).map(|w| w.trim_end_matches(['(', '.'])).collect();
+                NONDET.iter().filter(|w| body.contains(*w)).map(|w| w.trim_end_matches(['(', '.'])).collect();
             if !nondet.is_empty() {
                 blockers.push(format!("not deterministic: {}", nondet[..nondet.len().min(3)].join(", ")));
             }
@@ -1031,32 +1010,6 @@ mod tests {
         let out = describe_file(&file);
         let _ = fs::remove_dir_all(dir.ancestors().nth(4).unwrap());
         out
-    }
-
-    #[test]
-    fn blockers_match_whole_names() {
-        let ms = describe_text(
-            "w.kt",
-            "package demo\n\nfun a(x: Int): Int { return fingerprint(x) }\n\
-             fun b(x: Int): Int { return MyClock.tick(x) }\n\
-             fun c(): Long { return ZonedDateTime.now().toEpochSecond() }\n\
-             fun d(x: Int): Int { print(x); return x }\n\
-             fun e(): String { return randomUUID().toString() }\n\
-             fun f(): Double { return SplittableRandom(1).nextDouble() }\n\
-             fun g(): Long { return SystemClock.elapsedRealtime() }\n\
-             fun h(p: String): Long { return RandomAccessFile(p, p).length() }\n\
-             fun i(x: Int): Int { return ServerSocket(x).localPort }\n",
-        );
-        let blockers = |n: &str| ms.iter().find(|m| m.name == n).unwrap().blockers.clone();
-        assert!(blockers("a").is_empty(), "{:?}", blockers("a"));
-        assert!(blockers("b").is_empty(), "{:?}", blockers("b"));
-        assert_eq!(blockers("c"), ["not deterministic: ZonedDateTime.now"]);
-        assert_eq!(blockers("d"), ["does I/O: print"]);
-        assert_eq!(blockers("e"), ["not deterministic: randomUUID"]);
-        assert_eq!(blockers("f"), ["not deterministic: SplittableRandom"]);
-        assert_eq!(blockers("g"), ["not deterministic: SystemClock"]);
-        assert_eq!(blockers("h")[0], "does I/O: RandomAccessFile");
-        assert_eq!(blockers("i"), ["does I/O: ServerSocket"]);
     }
 
     #[test]

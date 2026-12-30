@@ -1,34 +1,23 @@
 import type { Attempt } from './model.js';
+import { collectionRule } from './calls/collection-rules.js';
 
 // Replace only an entire recognized membership loop. The trial must still pass
 // all normal gates. Type checks retain the slow path for heterogeneous inputs.
 export function indexedCollection(text: string, attempt: Attempt): string | undefined {
   const file = attempt.focus.file;
+  if (file.endsWith('.rs')) return collectionRule(text, attempt.focus, 'rust-distinct')?.source;
   const normalized = text.replaceAll('\r\n', '\n');
   const transform = (pattern: RegExp, render: (...parts: string[]) => string) => {
-    const apply = (m: RegExpExecArray) => {
-      const out = normalized.slice(0, m.index) + render(...m) + normalized.slice(m.index + m[0].length);
-      return text.includes('\r\n') ? out.replaceAll('\n', '\r\n') : out;
-    };
-    const matches = new RegExp(pattern.source, pattern.flags.replace('g', '') + 'g');
-    const focus = attempt.focus.name;
-    if (focus === '[workload]') {
-      const m = matches.exec(normalized);
-      return m ? apply(m) : undefined;
-    }
-    const name = focus.split(/::|\./).pop();
-    let best: RegExpExecArray | undefined;
-    let closest = Infinity;
-    for (let m = matches.exec(normalized); m; m = matches.exec(normalized)) {
-      if (m[1] !== name) continue;
-      const line = normalized.slice(0, m.index).split('\n').length;
-      const distance = Math.abs(line - attempt.focus.line);
-      if (distance <= 6 && distance < closest) {
-        best = m;
-        closest = distance;
-      }
-    }
-    return best ? apply(best) : undefined;
+    const name = attempt.focus.name;
+    const matches = [...normalized.matchAll(new RegExp(pattern.source, pattern.flags + 'g'))].filter(
+      (m) => name === '[workload]' || m[1] === name.split(/(?:\.|::|\\|->)/).at(-1),
+    );
+    const [m] = matches;
+    if (!m || matches.length !== 1) return;
+    const line = normalized.slice(0, m.index).split('\n').length;
+    if (attempt.focus.name !== '[workload]' && Math.abs(line - attempt.focus.line) > 6) return;
+    const out = normalized.slice(0, m.index) + render(...m) + normalized.slice(m.index + m[0].length);
+    return text.includes('\r\n') ? out.replaceAll('\n', '\r\n') : out;
   };
   if (file.endsWith('.rb'))
     return transform(
@@ -59,13 +48,6 @@ ${body.split('\n').slice(1).join('\n')}`,
 		}
 	}
 	return out
-}`,
-    );
-  if (file.endsWith('.rs'))
-    return transform(
-      /^fn (\w+)\((\w+): &\[(i32|u32|u64|i64|usize)\]\) -> usize \{\s+let mut (\w+) = Vec::new\(\);\s+for (\w+) in \2 \{\s+if !\4.contains\(\5\) \{\s+\4.push\(\*\5\);\s+\}\s+\}\s+\4.len\(\)\s+\}$/m,
-      (_, name, input, ty) => `fn ${name}(${input}: &[${ty}]) -> usize {
-    ${input}.iter().copied().collect::<std::collections::HashSet<_>>().len()
 }`,
     );
   if (file.endsWith('.java'))

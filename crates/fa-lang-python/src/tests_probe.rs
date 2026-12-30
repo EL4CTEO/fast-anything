@@ -120,6 +120,21 @@ main(int(sys.argv[1]))
 "#;
 
 #[test]
+fn the_lines_that_take_the_time_are_known_and_reading_them_loads_nothing() {
+    let project = Project::new(&[("app.py", HOT)]);
+    let run = profile(&project, "app.py");
+    let report = run.main();
+    let heaviest = |name: &str| function(report, name).lines.first().copied().unwrap_or_default();
+    let (inner, hot) = (heaviest("inner"), heaviest("hot"));
+    assert!([6, 7].contains(&inner.0), "{inner:?}");
+    assert_eq!(hot.0, 13, "a caller waits at the line with the call");
+    assert!(hot.1 > function(report, "hot").total_s * 0.8, "{hot:?}");
+    for module in ["dis", "bisect", "opcode"] {
+        assert!(!report.imports.iter().any(|i| i.module == module), "the probe loaded {module}: {:?}", report.imports);
+    }
+}
+
+#[test]
 fn shares_follow_the_real_cost_on_short_runs_and_long_ones() {
     // True shares are 60 / 30 / 10 of the loop work. A sampler that is late for its first look, or that
     // only runs at the GIL's pace, reports a tenth of the run or puts everything on one function.
@@ -130,7 +145,8 @@ fn shares_follow_the_real_cost_on_short_runs_and_long_ones() {
         let run = run_probed(&project, &spec, &["shares.py", rounds]);
         assert!(run.success, "{}", run.stderr);
         let report = run.main();
-        let total: f64 = report.functions.iter().map(|f| f.self_s).sum();
+        // The probe's own work is an entry of its own and not the program's time.
+        let total: f64 = report.functions.iter().filter(|f| f.name != "(probe)").map(|f| f.self_s).sum();
         let share = |name: &str| {
             report.functions.iter().find(|f| f.project && f.name == name).map_or(0.0, |f| f.self_s) / total
         };
@@ -160,6 +176,168 @@ fn shares_follow_the_real_cost_on_short_runs_and_long_ones() {
     // Under a tenth of a second there are only a few samples: the biggest is still biggest, and c (10%
     // of the run) can fall between two samples.
     tries(&rounds(0.08, 6, 60), &|a, b, c| a > c && a + b > 0.6);
+}
+
+#[test]
+fn legacy_timer_falls_back_and_closes_after_sampler_failure() {
+    let project = Project::new(&[(
+        "app.py",
+        r#"import fast_probe as fp, types
+live = fp.PROBE
+live.stop = True
+live.thread.join(1)
+assert not live.thread.is_alive()
+saved = fp.sys, fp._legacy_sample_timer
+seen = []
+def unavailable():
+    raise OSError("no high resolution timer")
+def fail(pause):
+    seen.append(pause)
+    raise RuntimeError("interrupted")
+try:
+    fp.sys = types.SimpleNamespace(platform="win32", version_info=(3, 10))
+    fp._legacy_sample_timer = unavailable
+    live._sample_until_stopped = seen.append
+    live._sample_loop()
+    assert seen == [fp._sleep]
+    fp._legacy_sample_timer = lambda: (42, lambda: seen.append("closed"))
+    live._sample_until_stopped = fail
+    try:
+        live._sample_loop()
+    except RuntimeError:
+        pass
+    assert seen == [fp._sleep, 42, "closed"]
+finally:
+    fp.sys, fp._legacy_sample_timer = saved
+"#,
+    )]);
+    profile(&project, "app.py");
+}
+
+#[test]
+fn sampler_budgets_only_default_windows_scans_and_accounts_for_every_gap() {
+    let project = Project::new(&[(
+        "app.py",
+        r#"import fast_probe as fp
+live = fp.PROBE
+live.stop = True
+live.thread.join(1)
+assert not live.thread.is_alive()
+saved = fp._sleep, fp.perf, fp._thread_time
+
+def simulate(period, cpu):
+    p = fp.Probe(live.spec)
+    p.interval = period
+    p.stop_path = None
+    delays, gaps = [], []
+    def sample(dt):
+        gaps.append(dt)
+        p.stop = len(gaps) == 129
+    p._sample = sample
+    fp._sleep = delays.append
+    fp.perf = lambda: sum(delays)
+    fp._thread_time = iter(cpu).__next__
+    p._sample_until_stopped(fp._sleep)
+    assert len(gaps) == 129 and abs(sum(gaps) - sum(delays)) < 1e-10
+    return delays
+
+try:
+    default = [0.002] * 129
+    assert simulate(0.002, [0, 0, 0]) == default
+    assert simulate(0.0005, [0, 1, 2]) == [0.0005] * 129
+    assert simulate(0.004, [0, 1, 2]) == [0.004] * 129
+    assert simulate(0.002, []) == default
+    if fp.sys.platform == 'win32':
+        assert simulate(0.002, [0, 1]) == default[:64] + [0.006] * 64 + [0.002]
+        assert simulate(0.002, [0, 1, 2]) == default[:64] + [0.006] * 65
+    else:
+        assert simulate(0.002, [0, 1, 2]) == default
+finally:
+    fp._sleep, fp.perf, fp._thread_time = saved
+"#,
+    )]);
+    profile(&project, "app.py");
+}
+
+#[test]
+fn cached_stacks_preserve_lines_recursion_and_callers_beyond_the_cutoff() {
+    let project = Project::new(&[(
+        "app.py",
+        r#"import fast_probe
+from types import SimpleNamespace
+
+live = fast_probe.PROBE
+live.stop = True
+live.thread.join(1)
+assert not live.thread.is_alive()
+p = fast_probe.Probe(live.spec)
+codes = [object() for _ in range(48)]
+p.funcs.by_code = {id(code): i for i, code in enumerate(codes)}
+p.funcs.self_t = [0.] * len(codes)
+p.funcs.total_t = [0.] * len(codes)
+p.main_id = -1
+def take(chain, line):
+    frame = None
+    for i in reversed(chain):
+        frame = SimpleNamespace(f_code=codes[i], f_back=frame, f_lasti=0)
+    frame.f_lasti = line
+    fast_probe._current_frames = lambda: {-1: frame}
+    p._sample(1.)
+    assert len(p._stack_plans) <= 32
+
+original = fast_probe._current_frames
+try:
+    take([1, 1, 1, 2], 7)
+    take([1, 1, 1, 2], 9)
+    assert p.funcs.at[1, 7] == p.funcs.at[1, 9] == 1
+    assert p.edges == {(1, 1): 2, (2, 1): 2}
+    assert p.funcs.total_t[1] == p.funcs.self_t[1] == 2
+    take([1] * 500, 7)
+    take([1] * 500 + [3], 7)
+    take([1] * 500 + [4], 7)
+    assert p.edges[3, 1] == p.edges[4, 1] == 1
+    assert p.funcs.total_t[3] == p.funcs.total_t[4] == 1
+    for i in range(5, len(codes)):
+        take([i], 1)
+    take([1, 1, 1, 2], 9)
+    assert p.edges[2, 1] == 3 and p.funcs.at[1, 9] == 2
+finally:
+    fast_probe._current_frames = original
+"#,
+    )]);
+    profile(&project, "app.py");
+}
+
+#[test]
+fn stack_snapshots_do_not_pin_locals_until_cyclic_gc() {
+    let project = Project::new(&[(
+        "app.py",
+        r#"import fast_probe, gc, sys, time, weakref
+
+# Reference-counted CPython should release each payload as its request ends.
+if sys.implementation.name == "cpython" and getattr(sys, "_is_gil_enabled", lambda: True)():
+    class Payload:
+        pass
+
+    refs = []
+    def request():
+        payload = Payload()
+        refs.append(weakref.ref(payload))
+        time.sleep(0.025)
+
+    gc.collect()
+    gc.disable()
+    for _ in range(8):
+        request()
+    # Even the last in-flight snapshot has finished, without a cyclic collection.
+    probe = fast_probe.PROBE
+    probe.stop = True
+    probe.thread.join(1)
+    assert probe.samples > 0
+    assert not any(ref() is not None for ref in refs), "the sampler kept request data alive"
+"#,
+    )]);
+    profile(&project, "app.py");
 }
 
 #[test]
@@ -426,6 +604,39 @@ files("data é.txt")
 }
 
 #[test]
+fn resolving_an_io_site_does_not_inflate_the_callers_lines_or_total() {
+    let project = Project::new(&[(
+        "app.py",
+        r#"import fast_probe, time
+
+# Simulate a slow filesystem, only when the probe resolves the first I/O site.
+original = fast_probe._realpath
+def classifier_work(path):
+    if path.endswith("app.py"):
+        fast_probe._sleep(0.12)
+    return original(path)
+
+def query():
+    time.sleep(0.10)
+
+fast_probe._realpath = classifier_work
+query()
+fast_probe._realpath = original
+"#,
+    )]);
+    let run = profile(&project, "app.py");
+    let report = run.main();
+    assert!(!report.functions.iter().any(|f| f.name == "classifier_work"), "only the probe called it");
+    let probe = report.functions.iter().position(|f| f.name == "(probe)").expect("the slow path was sampled");
+    let query = function(report, "query");
+    assert!(query.self_s > 0.0, "sleep itself belongs to the program");
+    assert_eq!(query.total_s, query.self_s, "the only child was the probe");
+    assert!(query.lines.iter().map(|(_, t)| t).sum::<f64>() <= query.self_s + 1e-9);
+    assert!(report.edges.iter().all(|e| e.callee as usize != probe));
+    assert!(report.io.iter().any(|g| g.key == "time.sleep" && g.site_name.as_deref() == Some("query")));
+}
+
+#[test]
 fn imports_are_timed_with_who_imported_them() {
     let project = Project::new(&[
         ("app.py", "import slow\n\nprint(slow.X)\n"),
@@ -442,6 +653,85 @@ fn imports_are_timed_with_who_imported_them() {
     assert_eq!(slow.imported_by.as_deref(), Some("__main__"));
     let fast = report.imports.iter().find(|i| i.module == "fast").expect("fast is listed");
     assert_eq!(fast.imported_by.as_deref(), Some("slow"));
+    let site = |i: &fa_core::protocol::ProbeImport| (i.site_file.clone(), i.site_line);
+    assert_eq!(site(slow), (Some("app.py".into()), Some(1)), "the line that loaded it");
+    assert_eq!(site(fast), (Some("slow.py".into()), Some(3)));
+}
+
+#[test]
+fn import_path_resolution_does_not_run_on_the_importing_thread() {
+    // Counting path resolutions is deterministic even on a machine with a fast filesystem. In a
+    // nested import the parent's timer and the sampler would both charge these to the program.
+    let project = Project::new(&[
+        (
+            "app.py",
+            r#"import os, sys, threading
+import fast_probe
+
+owner = threading.get_ident()
+realpath = fast_probe._realpath
+paths = []
+def tracked(path):
+    if threading.get_ident() == owner and path.endswith(("parent.py", "leaf.py")):
+        paths.append(path)
+    return realpath(path)
+
+fast_probe._realpath = tracked
+import parent
+fast_probe._realpath = realpath
+print(paths)
+del sys.modules["parent"]
+os.chdir("..")
+"#,
+        ),
+        ("parent.py", "__spec__.origin = 'parent.py'\nimport leaf\n"),
+        ("leaf.py", "class Origin(str):\n    __hash__ = None\n__spec__.origin = Origin(__file__)\n"),
+    ]);
+    let run = profile(&project, "app.py");
+    assert_eq!(run.stdout.trim(), "[]", "the probe resolved module paths inside the workload");
+    let parent = run.main().imports.iter().find(|i| i.module == "parent").unwrap();
+    assert_eq!(parent.file.as_deref(), Some("parent.py"));
+    let leaf = run.main().imports.iter().find(|i| i.module == "leaf").unwrap();
+    assert!(leaf.project);
+    assert_eq!(leaf.file.as_deref(), Some("leaf.py"));
+    assert_eq!(leaf.imported_by.as_deref(), Some("parent"));
+    assert_eq!(leaf.site_file.as_deref(), Some("parent.py"));
+    assert_eq!(leaf.site_line, Some(2));
+}
+
+#[test]
+fn an_import_through_excluded_code_keeps_its_nearest_project_importer() {
+    let project = Project::new(&[
+        ("app.py", "import parent\n"),
+        ("parent.py", "import helper\n"),
+        ("helper.py", "import leaf\n"),
+        ("leaf.py", "value = 1\n"),
+    ]);
+    let mut spec = project.spec(ProbeMode::Profile);
+    spec.exclude = vec!["helper.py".into()];
+    let run = run_probed(&project, &spec, &["app.py"]);
+    assert!(run.success, "{}", run.stderr);
+    let leaf = run.main().imports.iter().find(|i| i.module == "leaf").unwrap();
+    assert_eq!(leaf.imported_by.as_deref(), Some("parent"));
+    assert_eq!(leaf.site_file, None, "the line in an excluded file is not a project import site");
+    assert_eq!(leaf.site_line, None);
+}
+
+#[test]
+fn what_the_probe_needs_for_itself_is_not_an_import_of_the_program() {
+    let project = Project::new(&[("app.py", HOT)]);
+    let run = profile(&project, "app.py");
+    for import in &run.main().imports {
+        assert!(
+            !["ast", "json", "tokenize", "dis", "opcode", "signal", "warnings"].contains(&import.module.as_str()),
+            "{import:?}"
+        );
+    }
+    // The program's own use of the same module still counts.
+    let project = Project::new(&[("app.py", &format!("import ast\n{HOT}"))]);
+    let run = profile(&project, "app.py");
+    let import = run.main().imports.iter().find(|i| i.module == "ast");
+    assert_eq!(import.and_then(|i| i.site_line), Some(1), "{:?}", run.main().imports);
 }
 
 #[test]
@@ -657,42 +947,70 @@ Shop.Inner().deep(2000000)
 
 #[test]
 fn the_overhead_of_the_sampler_on_cpu_bound_code_stays_under_ten_percent() {
-    let source = "import time\n\ndef work(n):\n    t = 0\n    for i in range(n):\n        t += (i * i) % 7\n    return t\n\ndef main():\n    best = 1e9\n    for _ in range(5):\n        s = time.perf_counter()\n        work(4000000)\n        best = min(best, time.perf_counter() - s)\n    print(best)\n\nmain()\n";
+    let source = r#"
+import time
+
+def work(n):
+    t = 0
+    for i in range(n):
+        t += (i * i) % 7
+    return t
+
+def main():
+    cpu = time.process_time()
+    start = time.perf_counter()
+    result = sum(work(4000000) for _ in range(3))
+    elapsed = time.perf_counter() - start
+    assert result == 23999997
+    print(elapsed, time.process_time() - cpu)
+
+main()
+"#;
     let project = Project::new(&[("bench.py", source)]);
-    let plain = |project: &Project| -> f64 {
-        let out = std::process::Command::new(python())
-            .arg("bench.py")
-            .current_dir(&project.root)
-            .env_remove("FAST_PROBE_SPEC")
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
-    };
     let mut spec = project.spec(ProbeMode::Profile);
     spec.interval_s = 0.002;
-    let probed = |spec: &fa_core::protocol::ProbeSpec| -> f64 {
-        let run = run_probed(&project, spec, &["bench.py"]);
-        assert!(run.success, "{}", run.stderr);
-        run.stdout.trim().parse().unwrap()
+    let measure = |profiled: bool| {
+        let stdout = if profiled {
+            let run = run_probed(&project, &spec, &["bench.py"]);
+            assert!(run.success, "{}", run.stderr);
+            run.stdout
+        } else {
+            let out = std::process::Command::new(python())
+                .arg("bench.py")
+                .current_dir(&project.root)
+                .env_remove("FAST_PROBE_SPEC")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let (wall, cpu) = stdout.trim().split_once(' ').unwrap();
+        (wall.parse::<f64>().unwrap() * 1000.0, cpu.parse::<f64>().unwrap() * 1000.0)
     };
-    // The best of several runs on each side: the question is the cost of the probe, not of the machine's
-    // mood. Other tests run at the same time, so a noisy round is measured again (three rounds at most).
-    let mut best = f64::MAX;
-    for _ in 0..3 {
-        let mut base = f64::MAX;
-        let mut with = f64::MAX;
-        for _ in 0..4 {
-            base = base.min(plain(&project));
-            with = with.min(probed(&spec));
-        }
-        let overhead = (with - base) / base * 100.0;
-        eprintln!("MEASURED probe overhead at 2 ms: {overhead:.2}% (plain {base:.4}s, probed {with:.4}s)");
-        best = best.min(overhead);
-        if best < 5.0 {
-            break;
-        }
+    // Balance launch order within each block. Keep every block, including slow ones.
+    measure(false);
+    measure(true);
+    // Mirror ABBA with BAAB so either mode occupies each launch position equally.
+    let blocks = std::array::from_fn(|_| [false, true, true, false, true, false, false, true].map(measure));
+    for block in blocks {
+        eprintln!("Python ABBABAAB (wall ms, CPU ms): {block:?}");
     }
-    assert!(best < 10.0, "overhead {best:.2}%");
+    let overhead = |samples: [[f64; 8]; 5]| {
+        let mut ratios = samples.map(|block| {
+            assert!(block.iter().all(|v| v.is_finite() && *v > 0.0));
+            let [a, b, c, d, e, f, g, h] = block;
+            ((b / a) * (c / d) * (e / f) * (h / g)).sqrt().sqrt()
+        });
+        ratios.sort_by(f64::total_cmp);
+        100.0 * (ratios[2] - 1.0)
+    };
+    let wall = overhead(blocks.map(|block| block.map(|x| x.0)));
+    let cpu = overhead(blocks.map(|block| block.map(|x| x.1)));
+    eprintln!("Python probe overhead: wall {wall:.2}%, CPU {cpu:.2}%");
+    let (reports, _) = crate::testkit::read_outputs(&project.out_dir());
+    assert_eq!(reports.len(), 21);
+    assert!(reports.iter().all(|report| report.functions.iter().any(|f| f.name == "work")));
+    assert!(wall < 10.0, "overhead {wall:.2}%");
 }
 
 // -------------------------------------------------------------------------------------------- pytest
@@ -803,6 +1121,102 @@ fn census_counts_calls_and_distinct_argument_sets_of_the_targets_only() {
     assert_eq!(function(report, "Calc.twice").distinct_args, Some(5));
     assert!(report.functions.iter().all(|f| f.name != "run"), "only targets are listed in census mode");
     assert!(report.functions.iter().find(|f| f.name == "unused").is_none_or(|f| f.calls.unwrap_or(0) == 0));
+}
+
+#[test]
+fn census_uses_each_code_objects_own_signature_including_variadic_arguments() {
+    let app = r#"
+def collect(value):
+    pass
+
+first = collect
+
+def collect(prefix, *values, limit=1, **options):
+    pass
+
+def empty():
+    pass
+
+first(1)
+collect("x")
+first(2)
+collect("x", 7)
+first(1)
+collect("x", 7, limit=2)
+collect("x", 7, limit=2, role="a")
+collect("x", 7, limit=2, role="b")
+collect("x")
+empty()
+empty()
+"#;
+    let project = Project::new(&[("app.py", app)]);
+    let mut spec = project.spec(ProbeMode::Census);
+    spec.targets = vec![SymbolRef::new("app.py", "collect", 2), SymbolRef::new("app.py", "empty", 10)];
+    let run = run_probed(&project, &spec, &["app.py"]);
+    assert!(run.success, "{}", run.stderr);
+    let collect = function(run.main(), "collect");
+    assert_eq!((collect.calls, collect.distinct_args), (Some(9), Some(7)));
+    let empty = function(run.main(), "empty");
+    assert_eq!((empty.calls, empty.distinct_args), (Some(2), Some(1)));
+}
+
+#[test]
+fn census_does_not_run_metaclass_equality_or_container_overrides_to_identify_input_types() {
+    let app = r#"
+effects = []
+
+def unexpected(*args):
+    effects.append("called")
+    raise AssertionError("application code ran during inspection")
+
+class Meta(type):
+    __eq__ = __hash__ = unexpected
+    __name__ = __mro__ = __dict__ = property(unexpected)
+
+class Record(metaclass=Meta):
+    __slots__ = ("value",)
+    def __init__(self, value):
+        self.value = value
+
+class Items(list, metaclass=Meta):
+    __iter__ = __len__ = __hash__ = __repr__ = unexpected
+
+def visit(value):
+    pass
+
+for i in [1, 2, 1]:
+    visit(Record(i))
+    visit(Items([i]))
+
+class Label(str):
+    __hash__ = __str__ = unexpected
+
+Dynamic = type(Label("Dynamic"), (), {})
+visit(Dynamic())
+print(len(effects))
+"#;
+    let project = Project::new(&[("app.py", app)]);
+    let mut spec = project.spec(ProbeMode::Census);
+    spec.targets = vec![SymbolRef::new("app.py", "visit", 20)];
+    let run = run_probed(&project, &spec, &["app.py"]);
+    assert!(run.success, "{}", run.stderr);
+    assert_eq!(run.stdout.trim(), "0", "the census must not invoke application methods");
+    let visit = function(run.main(), "visit");
+    assert_eq!((visit.calls, visit.distinct_args), (Some(7), Some(5)));
+}
+
+#[test]
+fn distinct_arguments_of_a_function_called_very_often_are_still_counted() {
+    let app = "def tiny(s, n):\n    return n\n\ndef wide(n):\n    return n\n\nfor i in range(210000):\n    tiny('text', i % 9)\n    wide(i % 30000)\n";
+    let project = Project::new(&[("app.py", app)]);
+    let mut spec = project.spec(ProbeMode::Census);
+    spec.targets = vec![SymbolRef::new("app.py", "tiny", 1), SymbolRef::new("app.py", "wide", 4)];
+    let run = run_probed(&project, &spec, &["app.py"]);
+    assert!(run.success, "{}", run.stderr);
+    let tiny = function(run.main(), "tiny");
+    assert_eq!((tiny.calls, tiny.distinct_args), (Some(210_000), Some(9)));
+    let wide = function(run.main(), "wide");
+    assert_eq!((wide.calls, wide.distinct_args), (Some(210_000), Some(30_000)));
 }
 
 // ------------------------------------------------------------------------------------------- capture
@@ -1212,4 +1626,26 @@ fn walking_every_environment_variable_is_not_recorded_but_asking_for_one_is() {
     assert_eq!(case.result, Some(json!([true, "yes"])));
     let keys: Vec<&str> = case.effects.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(keys, ["FAST_ANYTHING_TEST_ONE"], "the whole environment is not copied into the case");
+}
+
+#[test]
+fn the_time_of_the_probe_itself_is_not_the_programs() {
+    let project = Project::new(&[("app.py", HOT)]);
+    let mut spec = project.spec(ProbeMode::Profile);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    spec.started_us = Some(u64::try_from(now.as_micros()).unwrap());
+    spec.starter = Some(std::process::id());
+    let started = std::time::Instant::now();
+    let run = run_probed(&project, &spec, &["app.py"]);
+    let whole = started.elapsed().as_secs_f64();
+    let report = run.main();
+    let sampled: f64 = report.stacks.iter().map(|s| s.self_s).sum();
+    assert!(sampled <= report.watched_s * 1.05 && sampled > report.watched_s * 0.8, "{sampled} {}", report.watched_s);
+    // Loading the probe and writing its report are left out of those times already. No entry may hold them
+    // too, or they would be taken out of the run twice.
+    let entries: f64 = report.functions.iter().map(|f| f.self_s).sum();
+    assert!(entries <= report.watched_s * 1.05, "{entries} {}", report.watched_s);
+    if let Some(ran) = report.ran_s {
+        assert!(ran > report.watched_s && ran < whole, "{ran} of {whole}");
+    }
 }

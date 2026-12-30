@@ -6,7 +6,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writ
 import { Engine } from '../dist/engine.js';
 import { choose, experiments, recombine, searchSettings } from '../dist/optimizer.js';
 import { plan } from '../dist/planner.js';
-import { compact } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 
 const root = mkdtempSync(join(tmpdir(), 'fa optimizer v4 '));
 process.env.FAST_ANYTHING_HOME = join(root, 'artifacts');
@@ -179,7 +179,10 @@ test(
       assert.deepEqual(readFileSync(file), bytes);
     } else {
       assert.equal(trial.result.status, 'inconclusive');
-      await assert.rejects(e.execute('apply', { session: r.session }), /winning/);
+      await assert.rejects(
+        e.execute('apply', { session: r.session }),
+        /No verified change to apply|is not the verified change/,
+      );
     }
   },
 );

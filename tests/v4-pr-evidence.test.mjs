@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import { recheckTime } from '../dist/calibration.js';
-import { exitFor } from '../dist/pr/command.js';
+import { githubRange, exitFor } from '../dist/pr/command.js';
 import { changedLines, primaryFault } from '../dist/pr/diagnosis.js';
 import { combined, completeOutput, completeTests, evidence } from '../dist/pr/measure.js';
 import { readPolicy, reviewInputs } from '../dist/pr/policy.js';
@@ -342,7 +344,72 @@ test('only the single verified, fully replayed built-in winner can produce a pat
     assert.equal(proofOf(x.view, x.hot, x.fault), undefined, String(mutate));
   }
 });
-test('Markdown summary distinguishes the failing head from a verified fix and omits project logs', () => {
+test('GitHub event rejects forks, non-owners, public repositories, reruns by another actor and symbolic revisions', () => {
+  const owner = { id: 1, login: 'alice' },
+    repo = { id: 7, owner, private: true, full_name: 'alice/private' };
+  const event = {
+    sender: owner,
+    action: 'opened',
+    repository: repo,
+    pull_request: {
+      user: owner,
+      base: { repo: { id: 7 }, sha: 'a'.repeat(40) },
+      head: { repo: { id: 7 }, sha: 'b'.repeat(40) },
+    },
+  };
+  const env = {
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_REPOSITORY_ID: '7',
+    GITHUB_REPOSITORY: repo.full_name,
+    GITHUB_ACTOR: 'alice',
+    GITHUB_TRIGGERING_ACTOR: 'alice',
+  };
+  assert.deepEqual(githubRange(event, env), { base: 'a'.repeat(40), head: 'b'.repeat(40) });
+  for (const change of [
+    (e) => (e.repository.private = false),
+    (e) => (e.sender = { id: 3, login: 'alice' }),
+    (e) => (e.action = 'closed'),
+    (e) => (e.pull_request.user = { ...owner, id: 2 }),
+    (e) => (e.pull_request.head.repo.id = 9),
+    (e) => (e.pull_request.base.repo.id = 9),
+    (e) => (e.pull_request.head.sha = 'HEAD'),
+    (_, x) => (x.GITHUB_EVENT_NAME = 'pull_request_target'),
+    (_, x) => (x.GITHUB_TRIGGERING_ACTOR = 'eve'),
+    (_, x) => (x.GITHUB_ACTOR = 'eve'),
+    (_, x) => (x.GITHUB_REPOSITORY_ID = '1'),
+    (_, x) => (x.GITHUB_REPOSITORY = 'alice/other'),
+  ]) {
+    const e = structuredClone(event),
+      x = { ...env };
+    change(e, x);
+    assert.throws(() => githubRange(e, x), /owner-triggered/);
+  }
+});
+test('the review workflow checks out the pinned base, denies writes and uploads only a verified patch', () => {
+  const text = readFileSync('.github/workflows/fast-anything-pr.yml', 'utf8');
+  const workflow = parse(text);
+  assert.deepEqual(Object.keys(workflow.on), ['pull_request']);
+  assert.deepEqual(workflow.permissions, { contents: 'read' });
+  const job = workflow.jobs.performance;
+  assert.equal(job['runs-on'], 'ubuntu-24.04');
+  assert.ok(job['timeout-minutes'] <= 12);
+  for (const term of [
+    'repository.private',
+    'pull_request.head.repo.id',
+    'github.repository_owner',
+    'github.triggering_actor',
+  ])
+    assert.ok(job.if.includes(term));
+  const actions = job.steps.filter((s) => s.uses);
+  for (const s of actions) assert.match(s.uses, /^actions\/[a-z-]+@[0-9a-f]{40}$/);
+  assert.equal(actions[0].with['persist-credentials'], false);
+  assert.equal(actions[0].with['fetch-depth'], 0);
+  assert.match(actions[0].with.ref, /pull_request\.base\.sha/);
+  assert.match(actions.at(-1).if, /!cancelled\(\).*outputs\.verified/);
+  assert.match(actions.at(-1).with.path, /runner\.temp.*\/fast-anything\.patch$/);
+  assert.doesNotMatch(text, /secrets\.|pull_request_target|write-all|github\.token/);
+});
+test('GitHub summary distinguishes the failing head from a verified fix and omits project logs', () => {
   const c = evidence(w, plan, comparison, measured());
   const s = {
     schema: 1,

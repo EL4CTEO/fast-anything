@@ -3,9 +3,9 @@
 Use a deterministic command in a trusted Git project. A normal [Git comparison](regressions.md) checks elapsed time. Adding a resource goal checks that resource and elapsed time independently.
 
 ```sh
-fast-anything guard --goal memory --max-growth 5 --max-slowdown 8 -- node bench.mjs
-fast-anything guard --goal cpu --workload invoices --runs 9
-fast-anything investigate --base main --head HEAD --goal memory --max-growth 5 -- node bench.mjs
+fast guard --goal memory --max-growth 5 --max-slowdown 8 -- node bench.mjs
+fast guard --goal cpu --workload invoices --runs 9
+fast investigate --base main --head HEAD --goal memory --max-growth 5 -- node bench.mjs
 ```
 
 Choose `memory` for peak memory, `cpu` for CPU time, `gpu` for sampled GPU engine time or `vram` for sampled video memory. Use the same platform and workload across revisions. For graphics, launch the GPU program directly and give it enough work to collect repeated samples.

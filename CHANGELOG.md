@@ -1,5 +1,30 @@
 # Changelog
 
+## 4.5.0
+
+See the [upgrade guide](docs/migrating-from-v4.md), [agent setup](docs/agents.md) and [contributor credits](CONTRIBUTORS.md).
+
+### Profiling and diagnosis
+
+- Align `languages` and `doctor` with the 21 source families that have built-in function timing. Vue and Svelte expose component calls and profile generated JavaScript on Node.
+- The JSON inventory now reports `profile` as `builtin`, `node` or `custom`. Use `replay` to distinguish integrated replay, automatic probes and drivers. Ruby call replay now works with JSON 3.
+- Add `fast_diagnose` alongside the 14 existing MCP tools. Report measured child process costs where available, gaps in function coverage and steps for investigating wrappers.
+- Compare saved scans, inspect input scaling and estimate timing noise with `compare`, `scale` and `noise`.
+- Separate build time from runtime. Report repeated inputs by call site, costly imports, callers and incomplete samples. Represent unavailable call counts as null.
+- Reuse compatible source graphs, follow more TypeScript re-exports and group Python edits by file.
+
+### Verification and delivery
+
+- Estimate the cost of copying, building, checking, warming up and comparing programs. Keep the trial available when verification needs more time.
+- Configure project builds before scanning. Flag stale compiled targets and explain when a port can supply its own build command.
+- Support batch search and whole-command edits across multiple files. Use `--confirm` for a second comparison of the selected patch in fresh copies. Isolate these sessions from clients that cannot enforce confirmation.
+- Record paired rounds, early settlement, interference warnings and replay gaps. Keep fixed-run controls for reproducibility. Expose patch digests for comparison with a delivered diff.
+- Tighten executable lookup, temporary copy checks, private file exclusions and Windows command quoting.
+
+### Distribution
+
+- Check version metadata, archived measurements and installed package contents before release. Validate the main and legacy MCP catalogs and the six native package targets.
+
 ## 4.0.1
 
 Fast Anything 4 is free and open source. Run `fast-anything` to open the guided terminal or `fast-anything demo memory` to try it on an included example.

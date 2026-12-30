@@ -114,7 +114,7 @@ test('the additional time check warns on disagreement, stays descriptive and ski
   assert.equal(r.passesTimeThreshold, false);
   assert.match(recheckLabel(r), /disagree/);
   assert.deepEqual(t, before);
-  for (const n of [3, 4, 6, 10, 11, 20, 21]) {
+  for (const n of [3, 4, 6, 10, 11, 20, 21, 22, 50, 99, 100]) {
     const a = Array.from({ length: n }, (_, i) => 200 + i);
     const out = recheckTime(
       samples(
@@ -128,7 +128,7 @@ test('the additional time check warns on disagreement, stays descriptive and ski
     samples([1, 2], [1, 2]),
     samples([0, 2, 3], [2, 3, 4]),
     samples([2, 3, 3], [3, 3]),
-    samples(Array(22).fill(2), Array(22).fill(1)),
+    samples(Array(101).fill(2), Array(101).fill(1)),
     { ...t, goal: 'memory' },
   ])
     assert.equal(recheckTime(value), undefined);

@@ -3,6 +3,13 @@
 
 use crate::describe::{median_of_sorted, quantile};
 
+/// The seed of a verification when the project pins no `proof.seed`. It is one fixed number, so the
+/// same runs always give the same verdict, whatever order they were taken in. The intervals are
+/// drawn from it, and the replay behind `noise` (see [`power`](crate::power)) draws its intervals
+/// from it too: a replay with a seed of its own would answer for a verification that does not
+/// exist.
+pub const DEFAULT_SEED: u64 = 831_557;
+
 /// How many resamples a verdict uses. Enough that the interval ends do not wobble with the seed.
 pub const RESAMPLES: u32 = 2000;
 

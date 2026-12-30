@@ -3,7 +3,7 @@
 Choose a deterministic function reached by the project's normal command. Use `scan --calls --focus path::name` with that command. For example, a tracked Haxe application with a public static function called `edit` can run the probe through its interpreter.
 
 ```sh
-fast-anything scan --calls --focus Main.hx::edit -- haxe --main Main --interp
+fast scan --calls --focus Main.hx::edit -- haxe --main Main --interp
 ```
 
 The check uses disposable source copies. Recording snapshots the inputs before the call, saves the result, final arguments and elapsed nanoseconds, and lets the application continue. Replay takes over at the function's first call, processes the JSON input lines and exits. A guard prevents recursion from starting another replay. Timing includes calls made by the selected function.

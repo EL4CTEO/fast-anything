@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
-import { compact } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 import { judge, judgePair } from '../dist/regression/index.js';
 
 const secret = 'private-token\n::error::[untrusted](https://invalid.example/file.txt)';

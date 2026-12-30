@@ -1,13 +1,10 @@
-import { z } from 'zod';
-import { symbolId, type Plan, type Scan } from './model.js';
+import { schemas } from './lazy.js';
+import type { Plan, Scan } from './model.js';
+import { symbolId } from './meta.js';
 import { briefContext } from './insights.js';
 import { clean } from './system.js';
 
 // The model can rank an allow-list. It cannot change the gate, add commands or widen scope.
-const recommendation = z.strictObject({
-  strategy: z.string().min(1),
-  reason: z.string().trim().min(4).max(700),
-});
 export function question(plan: Plan, scan: Scan) {
   const stats = scan.hot.find((f) => symbolId(f.symbol) === symbolId(plan.focus));
   const list = plan.choices
@@ -35,7 +32,7 @@ export function advise(plan: Plan, text: string) {
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/, '');
-  const answer = recommendation.parse(JSON.parse(raw));
+  const answer = schemas().recommendation.parse(JSON.parse(raw));
   const chosen = plan.choices.find((c) => c.strategy === answer.strategy && c.available);
   if (!chosen) throw new Error('The editor recommended an unavailable strategy');
   const reason = clean(answer.reason).replace(/\s+/g, ' ');

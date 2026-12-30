@@ -5,7 +5,7 @@ Find what makes a build output large, price its downloads and stage smaller copi
 ## Inspect a build
 
 ```sh
-fast-anything size --artifact dist
+fast size --artifact dist
 ```
 
 The result shows logical bytes, the file count, the 12 largest files and groups of identical files by SHA-256. Duplicates are information only because each path may be needed.
@@ -15,7 +15,7 @@ The result shows logical bytes, the file count, the 12 largest files and groups 
 ## Compare two builds
 
 ```sh
-fast-anything size --artifact dist --compare previous/dist
+fast size --artifact dist --compare previous/dist
 ```
 
 Keep the previous build inside the project. `size.baseline.changeBytes` is the net difference. For two directories, `size.baseline.paths` lists the 12 largest gains and 12 largest reductions by relative path. Counts include files with zero bytes. A renamed file is an addition and a removal. Two files of equal size may have different contents.
@@ -23,7 +23,7 @@ Keep the previous build inside the project. `size.baseline.changeBytes` is the n
 ## Cap the size in CI
 
 ```sh
-fast-anything size --artifact dist --max-bytes 50000000 --json
+fast size --artifact dist --max-bytes 50000000 --json
 ```
 
 | Exit code | Meaning |
@@ -39,7 +39,7 @@ Use `size` for a cap on the files as built. `optimize` also accepts `--max-bytes
 This prices 100,000 downloads at 0.05 per GB.
 
 ```sh
-fast-anything size --artifact dist/app.zip --downloads 100000 --price-per-gb 0.05 --currency EUR
+fast size --artifact dist/app.zip --downloads 100000 --price-per-gb 0.05 --currency EUR
 ```
 
 For a file of 1,000,000,000 bytes, that is 100,000 GB of transfer and 5,000 EUR. Add `--storage-per-gb 0.02 --months 12` to include storage at your rate.
@@ -54,7 +54,7 @@ For a file of 1,000,000,000 bytes, that is 100,000 GB of transfer and 5,000 EUR.
 ## Stage smaller copies
 
 ```sh
-fast-anything optimize --goal size --artifact dist
+fast optimize --goal size --artifact dist
 ```
 
 A copy is kept only when it is strictly smaller and passes its content check.
@@ -72,7 +72,7 @@ Empty files, hard-linked files and files with a detached signature beside them a
 ## Prepare compressed web delivery
 
 ```sh
-fast-anything optimize --goal size --artifact dist --delivery brotli
+fast optimize --goal size --artifact dist --delivery brotli
 ```
 
 Use `brotli` for `.br` files at quality 6 or `gzip` for `.gz` files at level 9. This covers HTML, JavaScript, CSS, JSON, source maps, SVG, XML, Wasm, web manifests, text, CSV and Markdown. It does not repack PNG, ZIP or gzip files, so run the previous command for those. A file with an existing sidecar of the same type is skipped.
@@ -92,15 +92,15 @@ Fast Anything does not configure or test a server. Estimates assume downloads ar
 If you already use gzip on demand, try a per-file comparison against that baseline.
 
 ```sh
-fast-anything optimize --goal cost --artifact dist --delivery brotli --baseline-delivery gzip --downloads 50000 --price-per-gb 0.05 --storage-per-gb 0.02 --currency EUR
+fast optimize --goal cost --artifact dist --delivery brotli --baseline-delivery gzip --downloads 50000 --price-per-gb 0.05 --storage-per-gb 0.02 --currency EUR
 ```
 
-Supply the original web build without existing `.br` or `.gz` files. The reference uses gzip level 9 on eligible files only when that shrinks them. The trial uses Brotli quality 6 only when it beats the reference. V4 decodes and checks each candidate. When optimizing for cost, the transfer gain must also pay for the added storage. Rejected files retain their reference sizes. The reference assumes the server compresses on demand and stores just the originals. Actual provider settings and traffic can differ.
+Supply the original web build without existing `.br` or `.gz` files. The reference uses gzip level 9 on eligible files only when that shrinks them. The trial uses Brotli quality 6 only when it beats the reference. Fast Anything decodes and checks each candidate. When optimizing for cost, the transfer gain must also pay for the added storage. Rejected files retain their reference sizes. The reference assumes the server compresses on demand and stores just the originals. Actual provider settings and traffic can differ.
 
 `size.transferBaseline.bytes` is the transfer before the trial. `size.bytes` is the original logical size. `size.after` is the proposed transfer and `size.storedAfter` counts originals and staged copies. If extra storage has a cost and each download saves money, `size.cost.firstSavingDownload` is the first whole download count yielding a positive net saving. A tie is never counted as a saving. See the [Monaco Editor check](v4-benchmarks.md).
 
 ```sh
-fast-anything optimize --goal cost --artifact dist --delivery brotli --downloads 10000 --price-per-gb 0.05 --storage-per-gb 0.02 --months 12 --currency EUR
+fast optimize --goal cost --artifact dist --delivery brotli --downloads 10000 --price-per-gb 0.05 --storage-per-gb 0.02 --months 12 --currency EUR
 ```
 
 Supply at least one nonzero rate. Each copy must lower the estimate. A sidecar adds storage, so its transfer saving has to exceed that added cost. A storage rate alone never selects one.

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { compact } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 import { judge, judgePair, renderRegression, runRegression } from '../dist/regression/index.js';
 import { judgeResource } from '../dist/regression/resources.js';
 

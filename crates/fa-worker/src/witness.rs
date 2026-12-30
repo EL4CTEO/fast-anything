@@ -6,9 +6,10 @@ use serde::Serialize;
 const LIMIT: usize = 40;
 const POSITIONS: usize = 4;
 const BUDGET: usize = 2 * 1024 * 1024;
-// Two successful extrema per argument plus one real call and one project test.
-// Even if all ten differ, their combined reservation stays below 1/4 of the budget.
-const RESERVABLE: usize = BUDGET / (4 * (2 * POSITIONS + 2));
+// Two successful integer extrema per argument, plus the smallest and largest
+// affordable successes for each real source. A protected call may use its
+// fair share of the wire budget. Even twelve distinct ones use at most 30%.
+const RESERVABLE: usize = BUDGET / LIMIT;
 
 struct Entry<T> {
     bytes: usize,
@@ -83,6 +84,18 @@ impl<T> Witnesses<T> {
             if let Some(i) = self.entries.iter().position(|e| reservable(e) && e.origin == origin) {
                 protect[i] = true;
             }
+            // A structured call has no integer coordinates. Picking only the
+            // cheapest calls can leave, for example, forty singleton lists and
+            // no input that ever enters a loop. Preserve cost order for replay.
+            if let Some((i, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| reservable(e) && e.origin == origin)
+                .min_by_key(|(_, e)| std::cmp::Reverse(e.bytes))
+            {
+                protect[i] = true;
+            }
         }
         for j in 0..POSITIONS {
             let eligible = self.entries.iter().enumerate().filter_map(|(i, e)| {
@@ -114,6 +127,44 @@ impl<T> Witnesses<T> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn protecting_structured_calls_does_not_evict_a_large_integer_boundary() {
+        let mut pool = Witnesses::new();
+        let mut edge = Case { origin: CaseOrigin::Edge, ..Case::default() };
+        for value in 1..=LIMIT {
+            edge.args = vec![json!(value)];
+            pool.insert(&edge, false, 100, "small");
+        }
+        edge.args = vec![json!(4096)];
+        pool.insert(&edge, false, 48_000, "large");
+        assert!(pool.iter().any(|(_, &item)| item == "large"));
+        assert_eq!(pool.len(), LIMIT);
+        assert!(pool.bytes <= BUDGET);
+    }
+
+    #[test]
+    fn structured_calls_keep_a_nontrivial_example_from_each_real_source() {
+        let mut pool = Witnesses::new();
+        for origin in [CaseOrigin::Recorded, CaseOrigin::Test] {
+            let mut case = Case { args: vec![json!({"mass": [1, 2, 3]})], origin, ..Case::default() };
+            pool.insert(&case, false, 16_614, "full");
+            case.args = vec![json!({"mass": [1]})];
+            for _ in 0..LIMIT {
+                pool.insert(&case, false, 450, "constant");
+            }
+            pool.insert(&case, true, 18_000, "raised");
+            pool.insert(&case, false, RESERVABLE + 1, "too large");
+        }
+        for origin in [CaseOrigin::Recorded, CaseOrigin::Test] {
+            for name in ["full", "constant"] {
+                assert!(pool.iter().any(|(source, &item)| source == origin && item == name), "{origin:?} {name}");
+            }
+        }
+        assert_eq!(pool.len(), LIMIT);
+        assert!(pool.bytes <= BUDGET);
+        assert_eq!(pool.composition().raised, 0);
+    }
 
     #[test]
     fn large_successful_boundaries_survive_a_flood_of_short_errors() {

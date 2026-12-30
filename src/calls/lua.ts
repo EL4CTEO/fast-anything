@@ -24,7 +24,12 @@ function luaSites(text: string) {
   // A class is a table used as the metatable of its objects: `Deck.__index = Deck`.
   const classes: { name: string; at: number }[] = [];
   for (const [i, t] of ts.entries())
-    if (t.value === '__index' && ts[i - 1]?.value === '.' && ts[i + 1]?.value === '=' && ts[i + 2]?.value === ts[i - 2]?.value)
+    if (
+      t.value === '__index' &&
+      ts[i - 1]?.value === '.' &&
+      ts[i + 1]?.value === '=' &&
+      ts[i + 2]?.value === ts[i - 2]?.value
+    )
       classes.push({ name: ts[i - 2]!.value, at: ts[i]!.end });
   const word = /^[a-z_]\w*$/i;
   const found: LuaSite[] = [];
@@ -71,7 +76,11 @@ type LuaSite = Site & { classes: string[] };
 /** `Owner.name = …` outside its declaration would change which function a call reaches. */
 function reassigned(ts: ReturnType<typeof tokens>, owner: string, name: string) {
   return ts.some(
-    (t, i) => t.value === owner && ts[i + 1]?.value === '.' && ts[i + 2]?.value === name && ts[i + 3]?.value === '=',
+    (t, i) =>
+      t.value === owner &&
+      ts[i + 1]?.value === '.' &&
+      ts[i + 2]?.value === name &&
+      ts[i + 3]?.value === '=',
   );
 }
 

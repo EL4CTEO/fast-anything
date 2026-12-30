@@ -1,95 +1,31 @@
-import type { Action, Command, Options, Outcome, View, Timing, Result } from './model.js';
-import { priorities, builtIn, outputWarnings } from './insights.js';
-import { symbolId, timingThreshold, uncertainTiming } from './meta.js';
-import { fileURLToPath } from 'node:url';
-import { relative, isAbsolute } from 'node:path';
-import { benefit, targetMetric, quantity } from './measurements.js';
+import { action, commandText } from './commands.js';
+import { confirmationText } from './confirmation.js';
+import type { Action, Command, Hot, Options, Outcome, View } from './model.js';
+import {
+  nothingToEdit,
+  priorities,
+  builtIn,
+  outputWarnings,
+  overshadowing,
+  reach,
+  opportunity,
+} from './insights.js';
+import {
+  rebuildHint,
+  verificationWarning,
+  scopeId,
+  subject,
+  symbolId,
+  uncertainTiming,
+  unrecorded,
+  wholeFile,
+} from './meta.js';
+import { benefit, quantity } from './measurements.js';
 import { limitSummary } from './limits.js';
-
-// Build CLI and MCP continuations from the same typed arguments. Clients never
-// need to split shell commands or interpret localized terminal prose.
-export function action(command: Command, title: string, input: Options = {}): Action {
-  const args = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)) as Options;
-  const argv = ['fast-anything', command];
-  const flag = (key: string) => '--' + key.replace(/[A-Z]/g, (s) => '-' + s.toLowerCase());
-  for (const [key, value] of Object.entries(args)) {
-    if (key === 'mode') argv.push('--' + value);
-    else if (key === 'gain') argv.push('--gain', String(Number(value) * 100));
-    else if (key === 'slowdown') argv.push('--max-slowdown', String(Number(value) * 100));
-    else if (key === 'growth') argv.push('--max-growth', String(Number(value) * 100));
-    else if (key === 'also' && Array.isArray(value)) for (const id of value) argv.push('--also', id);
-    else if (key === 'objectives' && Array.isArray(value)) argv.push('--objectives', value.join(','));
-    else if (key === 'argv') continue;
-    else if (typeof value === 'boolean') {
-      if (value) argv.push(flag(key));
-    } else if (Array.isArray(value)) argv.push(flag(key), JSON.stringify(value));
-    else argv.push(flag(key), String(value));
-  }
-  if (args.argv) argv.push('--', ...args.argv);
-  const effect =
-    command === 'check'
-      ? args.dryRun
-        ? 'read'
-        : 'run'
-      : command === 'optimize' && (args.goal === 'size' || args.goal === 'cost')
-        ? 'stage'
-        : command === 'apply' || command === 'undo'
-          ? command
-          : [
-                'scan',
-                'go',
-                'optimize',
-                'guard',
-                'investigate',
-                'service',
-                'resources',
-                'leaks',
-                'verify',
-                'doctor',
-              ].includes(command)
-            ? 'run'
-            : ['prepare', 'init', 'report', 'studio'].includes(command)
-              ? 'stage'
-              : 'read';
-  return { command, title, effect, tool: 'fast_' + command, args, argv };
-}
-
-export function printArg(value: string) {
-  if (/^[a-zA-Z0-9_./:@+=,-]+$/.test(value)) return value;
-  // Display a copyable command for the project's native shell.
-  if (process.platform === 'win32') return "'" + value.replaceAll("'", "''") + "'";
-  return "'" + value.replaceAll("'", "'\\''") + "'";
-}
-export const commandText = (item: Action) => {
-  const command = item.argv.map(printArg).join(' ');
-  return process.platform === 'win32' && command.startsWith("'") ? '& ' + command : command;
-};
-// If a user starts from a different directory, keep that directory in every
-// suggestion. Machine actions pin the CLI path even when another version is on PATH.
-export function forProject(view: View, root: string, machine = false, legacy = false) {
-  if (!view.actions?.length) return view;
-  const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
-  const local = (path: string) => {
-    const rel = relative(process.cwd(), path);
-    const short = !rel ? '.' : isAbsolute(rel) || rel.startsWith('..') ? path : rel;
-    return process.platform === 'win32' ? short.replaceAll('\\', '/') : short;
-  };
-  const start = machine
-    ? [process.execPath, cli]
-    : cli.includes('node_modules')
-      ? ['fast-anything']
-      : ['node', local(cli)];
-  const directory = machine
-    ? ['--cwd', root, '--json', ...(legacy ? ['--legacy-tools'] : [])]
-    : local(root) === '.'
-      ? []
-      : ['--cwd', local(root)];
-  const actions = view.actions.map((a) => ({
-    ...a,
-    argv: [...start, a.command, ...directory, ...a.argv.slice(2)],
-  }));
-  return { ...view, actions, next: commandText(actions[0]!) };
-}
+import { scaleSummary, steep, withSize } from './scale.js';
+import { headline } from './compare.js';
+import { noiseSummary } from './noise-report.js';
+import { budgetReason } from './engine/verification-budget.js';
 
 export function guide(view: View): View {
   const actions: Action[] = [];
@@ -100,11 +36,31 @@ export function guide(view: View): View {
     attempt ?? (view.currentAttempt ? list.find((a) => a.id === view.currentAttempt) : list.at(-1));
   const add = (name: Command, title: string, o: Options = {}) =>
     actions.push(action(name, title, { session, ...o }));
+  const readDraft = (file: string) => {
+    if (!selected || !session) return;
+    const focus = [selected.focus, ...(selected.additional ?? []).map((h) => h.focus)].find(
+      (t) => t.file === file,
+    );
+    if (!focus) return;
+    const first = Math.max(1, (focus.line || 1) - 5);
+    add('context', 'Read the trial source before editing', {
+      attempt: selected.id,
+      focus: file,
+      lines: first + ':' + (first + 29),
+    });
+  };
   function done(outcome: Outcome, summary: string) {
+    const checked =
+      outcome === 'applied'
+        ? list.find((a) => a.id === (view.applied ?? attempt?.id))
+        : outcome === 'verified'
+          ? win
+          : undefined;
+    const warning = verificationWarning(checked?.result);
     return {
       ...view,
       outcome,
-      summary,
+      summary: warning ? summary + ' ' + warning : summary,
       actions,
       next: actions.length ? commandText(actions[0]!) : undefined,
     };
@@ -117,6 +73,23 @@ export function guide(view: View): View {
       session
         ? 'Another operation is running in this project. Showing saved evidence.'
         : 'The first measurement is running. No session has been saved yet.',
+    );
+  }
+  const budget =
+    view.budget ??
+    (!winner && ['go', 'optimize', 'status', 'report', 'diff'].includes(cmd)
+      ? selected?.result?.budget
+      : undefined);
+  if (budget && selected && !view.applied && !view.delivery) {
+    view = { ...view, budget };
+    if (cmd === 'verify' || cmd === 'go' || cmd === 'optimize') add('status', 'Inspect the saved trial');
+    const retry = { attempt: selected.id, runs: budget.fixedRuns };
+    if (budget.minimumSeconds <= 86_400)
+      add('verify', 'Retry the saved edits with more time', { ...retry, budget: budget.minimumSeconds });
+    add('verify', 'Manually verify the saved edits without a time budget', retry);
+    return done(
+      'inconclusive',
+      budgetReason(budget) + ' Resume the saved trial without sending the edits again.',
     );
   }
   if (view.check) {
@@ -198,6 +171,26 @@ export function guide(view: View): View {
         '.',
     );
   }
+  if (view.scale) {
+    const r = view.scale;
+    const top = r.functions[0];
+    const largest = r.sizes.at(-1)!;
+    // The run at the largest size is the saved session. A fast-growing function can be planned from it.
+    if (top && session && steep(top.label))
+      add('plan', 'Compare changes for ' + top.id.split('::').at(-1), { focus: top.id });
+    actions.push(
+      action('scan', 'Profile the largest size in full', { argv: withSize(r.command, largest) }),
+    );
+    return done('measured', scaleSummary(r));
+  }
+  if (view.noise) {
+    const r = view.noise;
+    // A noisy machine cannot prove small gains: measure it again once it is quiet. Otherwise go on.
+    if (r.rating === 'noisy')
+      add('noise', 'Measure the noise again after closing other programs', r.selector);
+    add('scan', 'Find where the time goes', r.selector);
+    return done('measured', noiseSummary(r));
+  }
   if (view.leaks) {
     add('studio', 'View the memory trend');
     const { status, reason } = view.leaks;
@@ -212,6 +205,8 @@ export function guide(view: View): View {
     if (project.scenario) add('service', 'Measure the local HTTP scenario', { scenario: project.scenario });
     if (project.workloads.length) {
       for (const workload of project.workloads) add('scan', 'Measure ' + workload, { workload });
+    } else if (project.benchmark) {
+      add('scan', 'Measure the standalone benchmark', { argv: project.benchmark });
     } else if (project.suggestion) {
       const { script, workspace } = project.suggestion;
       add('scan', 'Measure the suggested benchmark', {
@@ -247,12 +242,36 @@ export function guide(view: View): View {
       view.history?.length ? 'Recent sessions for this project' : 'No sessions for this project yet.',
     );
   }
+  if (view.compare) {
+    const c = view.compare;
+    if (c.focus)
+      add('context', 'Explain ' + c.focus.split('::').slice(1).join('::'), {
+        session: c.after.session,
+        focus: c.focus,
+      });
+    // One scan per side is a reading. Only repeated runs give a verified answer,
+    // for a slowdown and for a speedup.
+    add(
+      'guard',
+      c.total.verdict === 'slower'
+        ? 'Check for a regression with repeated runs'
+        : c.total.verdict === 'faster'
+          ? 'Verify the change with repeated runs'
+          : 'Settle it with repeated runs',
+      c.workload ? { workload: c.workload } : { argv: c.command },
+    );
+    // A stated change is still a reading of profiles; an unclear one already says so.
+    return done(
+      'measured',
+      headline(c) + (c.total.verdict === 'unclear' ? '' : ' · a sign from the scans, not a proof'),
+    );
+  }
   if (cmd === 'init') {
     add('scan', 'Measure the configured workload');
     return done('ready', view.message ?? 'Created fast.toml.');
   }
-  if (view.delivery && cmd === 'status') {
-    // undo reads the interrupted attempt from the session; its tool takes no attempt.
+  if (view.delivery && ['status', 'diff', 'report', 'context'].includes(cmd)) {
+    // undo finds the interrupted attempt itself, and fast_undo takes no attempt.
     add('undo', 'Recover the original files');
     return done(
       'inconclusive',
@@ -272,6 +291,33 @@ export function guide(view: View): View {
     add('diff', 'Review the saved patch');
     return done('undone', 'Restored the original files for ' + (view.undone ?? attempt?.id) + '.');
   }
+  if (view.missingEdit && selected) {
+    const { file, projectChanged } = view.missingEdit;
+    readDraft(file);
+    add('verify', 'Supply edits or change the trial file first', { attempt: selected.id });
+    add('status', 'Review the measured files before choosing another focus');
+    return done(
+      'needs-edit',
+      file +
+        ' is unchanged in the trial copy. ' +
+        (projectChanged
+          ? 'The project file differs from the original scan. No changes were imported. '
+          : '') +
+        'Read the draft and submit the intended change there. If the file is wrong, prepare a new focus.',
+    );
+  }
+  if (view.draftSource) {
+    const { attempt: id, editable, file, start, end, total } = view.draftSource;
+    if (editable) add('verify', 'Supply edits or change the trial file first', { attempt: id });
+    else add('diff', 'Review the saved patch', { attempt: id });
+    if (end < total)
+      add('context', 'Read the next lines', {
+        attempt: id,
+        focus: file,
+        lines: end + 1 + ':' + Math.min(total, end + 1 + end - start),
+      });
+    return done('ok', 'Trial source ' + file + ' · lines ' + start + '–' + end + ' of ' + total + '.');
+  }
   if (cmd === 'context' && view.context) {
     const { opportunity: selected } = view.context;
     const focus = symbolId(selected.focus);
@@ -282,22 +328,72 @@ export function guide(view: View): View {
     return done('measured', selected.evidence);
   }
   if (cmd === 'plan' && plan) {
-    const focus = symbolId(plan.focus);
+    const focus = scopeId(plan.focus);
     const first = plan.choices.find((c) => c.available) ?? plan.choices[0]!;
     const args = {
       ...view.objective,
       mode: plan.mode,
       focus,
       strategy: first.strategy,
-      also: plan.additional?.map((h) => symbolId(h.focus)),
+      also: plan.additional?.map((h) => scopeId(h.focus)),
     };
+    const decision = plan.decision;
+    if (decision?.favors === 'keep' && plan.mode === 'port')
+      add('plan', 'Compare changes in ' + decision.keep.language, {
+        ...view.objective,
+        mode: 'native',
+        focus,
+      });
     if (first.rewrite && (!plan.additional || plan.additional.every((h) => h.rewrite)))
-      add('go', 'Try the measured change in a copy', { ...args, limit: 1 });
+      add('go', 'Test the proposed change in a copy', { ...args, limit: 1 });
     add('prepare', 'Open a copy for editing', args);
-    if (plan.focus.name !== '[workload]') add('context', 'Inspect callers and constraints', { focus });
+    if (plan.focus.name !== wholeFile) add('context', 'Inspect callers and constraints', { focus });
     return done(
       'planned',
-      first.rewrite?.title ?? 'Start with ' + first.strategy + ' in ' + first.language + '.',
+      decision?.favors === 'keep' && plan.mode === 'port'
+        ? 'Keep ' + decision.keep.language + ' first. ' + decision.why
+        : decision?.favors === 'open' && !plan.advice
+          ? 'Keep ' + decision.keep.language + ' or port this function. ' + decision.why
+          : (first.rewrite?.title ?? 'Start with ' + first.strategy + ' in ' + first.language + '.'),
+    );
+  }
+  // A cancelled check saved the draft. Resume that attempt before planning another change.
+  if (
+    !winner &&
+    !view.applied &&
+    !view.draftChanged &&
+    ['status', 'report', 'diff'].includes(cmd) &&
+    selected?.result?.status === 'inconclusive' &&
+    selected.result.reason?.startsWith('Verification cancelled.')
+  ) {
+    add('verify', 'Resume verification of the saved edit', { attempt: selected.id });
+    if (cmd !== 'report') add('report', 'Inspect the saved evidence');
+    return done(
+      'inconclusive',
+      (view.search?.stop === 'budget' ? 'Time budget reached. ' : '') + selected.result.reason,
+    );
+  }
+  // Replay can stop a trial before any comparison. The scan's baseline is not a trial timing.
+  const replayPrefix = 'inconclusive replay.';
+  if (
+    !winner &&
+    !view.applied &&
+    !view.draftChanged &&
+    (!view.confirmation || view.confirmation.status === 'no-winner') &&
+    ['status', 'report', 'diff', 'verify'].includes(cmd) &&
+    selected?.result?.status === 'inconclusive' &&
+    !selected.result.timing &&
+    selected.result.reason?.startsWith(replayPrefix)
+  ) {
+    const cause = selected.result.reason.slice(replayPrefix.length).trim();
+    if (cause.startsWith('The original cannot run on its own'))
+      actions.push(action('inspect', 'Review workloads before a new whole-command scan'));
+    else add('verify', 'Recheck the saved edit after resolving the replay issue', { attempt: selected.id });
+    if (cmd !== 'report') add('report', 'Inspect the saved evidence');
+    return done(
+      'inconclusive',
+      `Replay for ${selected.id} was inconclusive. No comparison timing was recorded.` +
+        (cause ? ' ' + cause : ''),
     );
   }
   if (cmd === 'diff') {
@@ -316,25 +412,70 @@ export function guide(view: View): View {
         view.applied ? 'This patch is applied.' : 'Review the verified patch before applying it.',
       );
     }
+    const result = attempt?.result;
+    if (attempt && result) {
+      if (result.status !== 'keep') {
+        add('report', 'Inspect the verification evidence');
+        if (!view.applied && !unrecorded.test(result.reason))
+          add('verify', 'Recheck after addressing the finding', { attempt: attempt.id });
+        return done(result.status, result.reason);
+      }
+      // A local keep can lose to another edit or fail the separate confirmation.
+      if (winner) add('diff', 'Review the winning patch', { attempt: winner });
+      else add('status', 'Check eligibility under the current settings');
+      if (view.confirmation?.attempt === attempt.id && !winner)
+        return done(
+          view.confirmation.status === 'rejected' ? 'rejected' : 'inconclusive',
+          confirmationText(view.confirmation),
+        );
+      return done('inconclusive', 'This patch is not the selected winner.');
+    }
     if (attempt && !view.applied) add('verify', 'Check this edit', { attempt: attempt.id });
-    return done(
-      attempt?.result?.status === 'rejected' ? 'rejected' : 'needs-edit',
-      'This patch is not eligible for application.',
-    );
+    return done('needs-edit', 'Unverified draft. Check the edit before applying it.');
   }
   if (
     cmd === 'prepare' ||
     (['go', 'optimize'].includes(cmd) && !winner && view.workspace) ||
-    (cmd === 'status' && !winner && selected && !selected.result)
+    (['status', 'report'].includes(cmd) && !winner && selected && !selected.result)
   ) {
-    if (selected) add('verify', 'Check the change after editing', { attempt: selected.id });
+    if (cmd === 'report') add('status', 'Locate the draft workspace');
+    else if (selected) {
+      add('verify', 'Supply edits or change the trial file first', { attempt: selected.id });
+      if (view.workspace) readDraft(selected.focus.file);
+    }
+    const draft = view.search?.tried === 0 ? 'This search tested no edits. ' : 'Unverified draft. ';
+    const targets = selected ? [selected.focus, ...(selected.additional ?? []).map((h) => h.focus)] : [];
+    const files = [...new Set(targets.map((target) => target.file))];
+    const paths = files.join(', ') || 'the source';
+    const edit =
+      selected?.focus.name === wholeFile
+        ? 'No function was timed. Check that the command uses ' +
+          (files.length > 1 ? `these ${files.length} files (${paths})` : paths) +
+          ' before editing the copy.'
+        : targets.length > 1
+          ? `In the trial copy, edit the ${targets.length} selected functions in ${paths}.`
+          : 'Edit ' + paths + ' in the trial copy.';
     return done(
       'needs-edit',
-      'Edit ' +
-        (selected?.additional?.length
-          ? [selected.focus, ...selected.additional.map((h) => h.focus)].map((h) => h.file).join(', ')
-          : (selected?.focus.file ?? 'the source')) +
-        ' in the trial copy. Your project is unchanged.',
+      (view.search?.stop === 'budget' ? 'Time budget reached. ' : '') +
+        draft +
+        edit +
+        ' Then verify. Your project is unchanged.',
+    );
+  }
+  const confirmation = view.confirmation;
+  if (
+    !winner &&
+    confirmation &&
+    confirmation.status !== 'no-winner' &&
+    ['go', 'optimize', 'verify', 'status', 'report'].includes(cmd)
+  ) {
+    if (confirmation.attempt && list.some((a) => a.id === confirmation.attempt))
+      add('verify', 'Repeat both checks for this patch', { attempt: confirmation.attempt });
+    if (cmd !== 'report') add('report', 'Inspect the saved measurements');
+    return done(
+      confirmation.status === 'rejected' ? 'rejected' : 'inconclusive',
+      confirmationText(confirmation) + (view.search?.stop === 'budget' ? ' Time budget reached.' : ''),
     );
   }
   if (cmd === 'optimize' && !winner && session && view.search?.stop === 'budget') {
@@ -354,12 +495,7 @@ export function guide(view: View): View {
     }
     if (scan?.opportunities?.length) add('context', 'Review the measured bottleneck');
     add('plan', 'Plan a custom change');
-    return done(
-      view.search.stop === 'budget' ? 'inconclusive' : 'needs-edit',
-      view.search.stop === 'budget'
-        ? 'Time budget reached. The scan has been saved.'
-        : 'No built-in edit matched this workload. Use prepare to try a custom fix.',
-    );
+    return done('needs-edit', 'No built-in edit matched this workload. Use prepare to try a custom fix.');
   }
   if (
     !winner &&
@@ -406,7 +542,10 @@ export function guide(view: View): View {
       add('verify', 'Measure again on a quiet machine', { attempt: selected.id, runs });
     }
     if (cmd !== 'report') add('report', 'Inspect trial results');
-    add('plan', 'Compare other changes', { focus: symbolId(selected.focus) });
+    add('plan', 'Compare other changes', { focus: scopeId(selected.focus) });
+    // More runs only help if the gain is within reach on this machine. `noise` says how small a gain can be proven.
+    // noise times a command. It refuses a session that measured a service scenario.
+    if (session && !view.scenario) add('noise', 'See the smallest gain that can be proven here');
     if (timing.promising && samples < 100 && repeated)
       add('verify', 'Recheck after reducing noise', {
         attempt: selected.id,
@@ -415,16 +554,36 @@ export function guide(view: View): View {
     return done('inconclusive', timing.message);
   }
   if (cmd === 'verify' && attempt && attempt.result?.status !== 'keep') {
-    // The function never ran in the workload: the same edit would record nothing again.
-    if (/no replayable calls were recorded/i.test(attempt.result?.reason ?? '')) {
-      add('context', 'Choose another measured function');
-      add('plan', 'Compare other changes');
-    } else add('verify', 'Retry after revising the trial', { attempt: attempt.id });
+    const reason = attempt.result?.reason ?? 'The trial needs further checks.';
+    // Checking the same trial again cannot record calls that were never recorded. Compare the whole
+    // command, pick a function the workload reaches, or bring a driver that makes the calls itself.
+    if (unrecorded.test(reason)) {
+      const { argv, workload, script, workspace, noInfer } = view.rerun ?? {};
+      const { scenario } = view;
+      // A scenario names its own driver and is always measured whole.
+      const again: Options | undefined = scenario
+        ? { scenario }
+        : argv?.length || workload || script
+          ? { argv, workload, script, workspace, noInfer, whole: true }
+          : undefined;
+      if (again) actions.push(action('scan', 'Measure the whole command instead of single calls', again));
+      add('status', 'Choose another measured function');
+      if (!again) add('plan', 'Review the measured alternatives');
+      add('report', 'Inspect the evidence');
+      return done('inconclusive', reason);
+    }
+    add('verify', 'Retry after revising the trial', { attempt: attempt.id });
     add('report', 'Inspect the evidence');
-    return done(
-      attempt.result?.status === 'inconclusive' ? 'inconclusive' : 'rejected',
-      attempt.result?.reason ?? 'The trial needs further checks.',
-    );
+    if (attempt.result?.status === 'rejected' && !view.applied) {
+      if (attempt.result.timing)
+        add('plan', 'Compare alternative strategies', {
+          ...view.objective,
+          focus: scopeId(attempt.focus),
+          also: attempt.additional?.map((h) => scopeId(h.focus)),
+        });
+      else readDraft(attempt.focus.file);
+    }
+    return done(attempt.result?.status === 'inconclusive' ? 'inconclusive' : 'rejected', reason);
   }
   if (
     !winner &&
@@ -437,6 +596,22 @@ export function guide(view: View): View {
     if (cmd !== 'report') add('report', 'Review the measurements for each goal');
     add('plan', 'Plan a different change');
     return done('inconclusive', view.decision.headline + ' Your project is unchanged.');
+  }
+  // A worker can report a keep for a different threshold or an earlier
+  // policy. Only the coordinator can nominate an applicable result.
+  if (
+    !winner &&
+    selected?.result?.status === 'keep' &&
+    ['go', 'optimize', 'verify', 'status', 'report'].includes(cmd)
+  ) {
+    if (cmd !== 'report') add('report', 'Inspect the saved measurements');
+    add('verify', 'Check the patch under the current settings', { attempt: selected.id });
+    return done(
+      'inconclusive',
+      confirmation
+        ? confirmationText(confirmation)
+        : 'This trial does not qualify under the current verification settings.',
+    );
   }
   if (winner && ['go', 'optimize', 'verify', 'status', 'report'].includes(cmd)) {
     if (!view.applied) add('diff', 'Review the winning patch', { attempt: winner });
@@ -471,14 +646,25 @@ export function guide(view: View): View {
         ? 'Verified ' + saving + '. '
         : speed
           ? speed.toFixed(2) + '× speedup measured. '
-          : 'Verified change. ') + (view.applied ? 'Patch applied.' : 'Your project is unchanged.'),
+          : 'Verified change. ') +
+        (confirmation ? confirmationText(confirmation, winner) + ' ' : '') +
+        (view.applied ? 'Patch applied.' : 'Your project is unchanged.'),
     );
   }
   if ((cmd === 'scan' || cmd === 'status') && scan && !selected) {
+    if (scan.prebuilt || view.execution?.prebuilt) {
+      const first = scan.level !== 'workload' && scan.hot[0];
+      if (first) add('context', 'Inspect the sampled function', { focus: symbolId(first.symbol) });
+      return done('measured', rebuildHint);
+    }
     if (scan.callReplay) {
       const c = scan.callReplay,
-        focus = symbolId(c.target);
-      add('plan', 'Plan a change to ' + c.target.name, { focus, mode: 'native' });
+        focus = scopeId(c.target);
+      const h = scan.hot.find((row) => symbolId(row.symbol) === focus);
+      const larger = beyondReplay(scan, h);
+      if (larger)
+        add('plan', 'Plan a change to ' + subject(larger.symbol), { focus: symbolId(larger.symbol) });
+      add('plan', 'Plan a change to ' + subject(c.target), { focus, mode: 'native' });
       add(
         'go',
         c.adapter === 'command'
@@ -486,12 +672,38 @@ export function guide(view: View): View {
           : 'Try a local optimization with call replay',
         { focus, mode: 'native', limit: 1 },
       );
+      if (larger)
+        return done(
+          'measured',
+          'Start with ' +
+            subject(larger.symbol) +
+            ', ' +
+            Math.round(larger.share * 100) +
+            '% of the run. The recorded inputs are for ' +
+            c.target.name +
+            ', and no edit to it can save the required ' +
+            Math.round((scan.gain ?? 0.03) * 100) +
+            '%.',
+        );
       return done(
         'measured',
-        'Ready to replay ' + c.distinct + ' distinct inputs for ' + c.target.name + '.',
+        (scan.level === 'workload' ? 'No function was timed. ' : '') +
+          (h && h.share >= 0.05
+            ? subject(c.target) + ' takes ' + Math.round(h.share * 100) + '% of the run. '
+            : '') +
+          'An edit to ' +
+          (h && h.share >= 0.05 ? 'it' : subject(c.target)) +
+          ' will be checked on ' +
+          c.distinct +
+          (c.distinct === 1 ? ' recorded input.' : ' recorded inputs.'),
       );
     }
     if (scan.level === 'workload') {
+      if (!scan.hot.length && scan.files)
+        return done(
+          'measured',
+          'Measured the whole command. No function was timed. Choose --focus path/to/source or supply a function profile.',
+        );
       const editable = scan.hot.find((h) => h.rewrites?.length);
       if (editable)
         add('go', 'Test the proposed change on the entire workload', {
@@ -499,23 +711,23 @@ export function guide(view: View): View {
           focus: editable.symbol.file,
           limit: 1,
         });
-      for (const h of scan.hot.slice(0, 5))
-        add('plan', 'Choose ' + h.symbol.file, { focus: h.symbol.file });
+      for (const h of scan.hot.slice(0, 3))
+        add('plan', 'Plan a change to ' + h.symbol.file, { focus: h.symbol.file });
       return done(
         'measured',
-        editable
-          ? 'Found a candidate edit. Only the full workload can confirm the gain.'
-          : 'Measured the full command. Choose a file to edit. Per-call replay is unavailable.',
+        'Measured the whole command. No function was timed.' +
+          (editable
+            ? ' Test the candidate edit on the full workload.'
+            : scan.hot.length
+              ? ' Confirm which source file the command uses before editing.'
+              : ''),
       );
     }
     const ranked = priorities(scan);
     const lead = ranked[0];
     if (!lead) {
       actions.push(action('inspect', 'Find another workload'));
-      return done(
-        'measured',
-        'No editable function was measured. Try a longer command that exercises application code.',
-      );
+      return done('measured', nothingToEdit(scan));
     }
     if (Object.values(scan.stdoutChecks ?? {}).includes(false)) {
       add('context', 'Inspect the measurement limits', { focus: symbolId(lead.symbol) });
@@ -526,13 +738,24 @@ export function guide(view: View): View {
     if (ready && ranked.filter((h) => h.rewrites?.length).length > 1 && scan.level === 'replay')
       add('go', 'Try the local changes together', { mode: 'native', bundle: true });
     if (ready) add('go', 'Try a local optimization', { mode: 'native', focus: symbolId(ready.symbol) });
-    add('context', 'Explain ' + lead.symbol.name, { focus: symbolId(lead.symbol) });
+    add('context', 'Explain ' + subject(lead.symbol), { focus: symbolId(lead.symbol) });
     add('plan', 'Compare possible changes');
+    if (ready) return done('measured', 'Found a local optimization for ' + subject(ready.symbol) + '.');
+    const dominant = overshadowing(scan, lead);
+    // visibleScan already resolved calls, effects and blockers before dropping
+    // the private graph. Recomputing from the public rows can reverse its advice.
+    const saved =
+      !scan.links &&
+      scan.opportunities?.find(
+        ({ focus }) => focus.line === lead.symbol.line && symbolId(focus) === symbolId(lead.symbol),
+      );
+    const place = saved || opportunity(scan, lead);
+    // Keep the function available in context without asking the user to start there
+    // when even its measured share is below the requested whole-command gain.
+    if (dominant && place.share < (scan.gain ?? 0.03)) return done('measured', dominant.text);
     return done(
       'measured',
-      ready
-        ? 'Found a local optimization for ' + ready.symbol.name + '.'
-        : 'Start with ' + lead.symbol.name + '. Inspect its calls and constraints.',
+      (dominant?.text.concat(' ') ?? '') + 'Start with ' + subject(lead.symbol) + '. ' + place.suggestion,
     );
   }
   if (selected?.result && selected.result.status !== 'keep') {
@@ -549,195 +772,12 @@ export function guide(view: View): View {
   return done('ok', view.message ?? 'Done.');
 }
 
-function timingSummary(t?: Timing) {
-  if (!t) return;
-  const { samples, resources, ...summary } = t;
-  return {
-    ...summary,
-    resources: withoutSamples(resources),
-    threshold: targetMetric(t) ? undefined : timingThreshold(t),
-    runs: samples.base.length,
-  };
-}
-function withoutSamples(values?: Record<string, { samples: unknown } | null | undefined>) {
-  if (!values) return;
-  return Object.fromEntries(
-    Object.entries(values).map(([k, v]) => {
-      if (!v) return [k, null];
-      const { samples, ...rest } = v;
-      return [k, rest];
-    }),
-  );
-}
-function resultSummary(r?: Result) {
-  return r && { ...r, timing: timingSummary(r.timing) };
-}
-// Compact mode retains the paths, edit scope, evidence and next tool arguments.
-export function compact(view: View) {
-  const {
-    scan,
-    context,
-    attempt,
-    attempts,
-    plan,
-    project,
-    regression,
-    resources,
-    leaks,
-    architecture,
-    reviewPlan,
-    search,
-    ...rest
-  } = view;
-  const f = context?.facts;
-  const { reviewPlan: _duplicate, ...compactSearch } = search ?? {};
-  return {
-    ...rest,
-    ...(reviewPlan
-      ? {
-          reviewPlan: { checks: reviewPlan.checks, planHash: reviewPlan.planHash, steps: reviewPlan.steps },
-        }
-      : {}),
-    ...(search ? { search: compactSearch } : {}),
-    ...(architecture
-      ? {
-          architecture: {
-            opportunities: architecture.opportunities.slice(0, 2).map(({ edges, ...row }) => row),
-            notes: architecture.notes.slice(0, 1),
-          },
-        }
-      : {}),
-    ...(view.check ? { message: undefined } : {}),
-    ...(resources
-      ? {
-          resources: {
-            ...resources,
-            samples: undefined,
-            metrics: withoutSamples(resources.metrics),
-            directGpu: resources.directGpu
-              ? {
-                  scope: resources.directGpu.scope,
-                  ...withoutSamples({ gpu: resources.directGpu.gpu, vram: resources.directGpu.vram }),
-                }
-              : undefined,
-          },
-        }
-      : {}),
-    ...(leaks
-      ? { leaks: { ...leaks, passes: leaks.passes.map(({ checkpoints, sites, ...pass }) => pass) } }
-      : {}),
-    ...(regression
-      ? {
-          regression: {
-            ...regression,
-            comparisons: regression.comparisons.map(({ samples, ...row }) => ({
-              ...row,
-              runs: samples?.base.length,
-            })),
-          },
-        }
-      : {}),
-    ...(attempt
-      ? {
-          attempt: {
-            id: attempt.id,
-            implementation: attempt.implementation,
-            objective: attempt.objective,
-            focus: attempt.focus,
-            runtime: attempt.runtime,
-            additional: attempt.additional,
-            choice: attempt.choice,
-            paths: attempt.paths,
-            verifiedAt: attempt.verifiedAt,
-            result: resultSummary(attempt.result),
-            previous: attempt.previous?.map((p) => ({
-              at: p.at,
-              status: p.result.status,
-              timing: timingSummary(p.result.timing),
-            })),
-          },
-        }
-      : {}),
-    ...(context
-      ? {
-          context: {
-            ...context,
-            alternatives: context.alternatives.map(({ focus, kind, share, selfShare }) => ({
-              focus,
-              kind,
-              share,
-              selfShare,
-            })),
-            facts: f && {
-              ...f,
-              imports: f.imports.slice(0, 4),
-              sites: f.sites.slice(0, 4),
-              callers: f.callers.slice(0, 3),
-              callees: f.callees.slice(0, 3),
-              io: f.io.slice(0, 3),
-              patterns: f.patterns.slice(0, 3),
-            },
-          },
-        }
-      : {}),
-    ...(scan
-      ? {
-          scan: {
-            level: scan.level,
-            callReplay: scan.callReplay,
-            index: scan.index,
-            phases: scan.phases,
-            quick: scan.quick,
-            stdoutChecks: scan.stdoutChecks,
-            stdoutPolicy: scan.stdoutPolicy,
-            opportunities: scan.opportunities?.slice(0, 3),
-            command: scan.command,
-            seconds: scan.seconds,
-            hot: scan.hot.slice(0, 5),
-            issues: scan.issues.slice(0, 3),
-            notes: scan.notes.slice(0, 2),
-            omitted: {
-              hot: Math.max(0, scan.hot.length - 5),
-              issues: Math.max(0, scan.issues.length - 3),
-              notes: Math.max(0, scan.notes.length - 2),
-            },
-          },
-        }
-      : {}),
-    ...(project
-      ? {
-          project: {
-            ...project,
-            packages: project.packages.map(({ scripts, ...pkg }) => ({
-              ...pkg,
-              scriptCount: scripts.length,
-            })),
-          },
-        }
-      : {}),
-    ...(plan
-      ? { plan: { ...plan, choices: plan.choices.slice(0, 5), choiceCount: plan.choices.length } }
-      : {}),
-    ...(attempts
-      ? {
-          attempts: attempts.map((a) => ({
-            id: a.id,
-            implementation: a.implementation,
-            objective: a.objective,
-            focus: a.focus,
-            additional: a.additional,
-            strategy: a.choice.strategy,
-            status: a.result?.status ?? 'ready',
-            reason: a.result?.reason,
-            speedup: a.result?.timing?.speedup,
-            timing: timingSummary(a.result?.timing),
-            checks: a.result?.checks,
-            testCounts: a.result?.testCounts,
-            suite: a.result?.suite,
-            observed: a.result?.observed,
-            replay: a.result?.replay,
-          })),
-        }
-      : {}),
-  };
+// Inputs are recorded for the first function whose arguments can be written down, and that one may take
+// next to none of the run. When removing it entirely would not reach the required gain, the function to
+// start with is another one. Inputs that a person provided choose the function themselves.
+function beyondReplay(scan: NonNullable<View['scan']>, h: Hot | undefined) {
+  const gain = scan.gain ?? 0.03;
+  if (!h || scan.callReplay?.provided || h.sampled === false || h.rewrites?.length) return;
+  if (reach(h) >= gain) return;
+  return priorities(scan).find((row) => row.sampled !== false && row.share >= gain);
 }

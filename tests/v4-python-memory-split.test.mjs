@@ -4,8 +4,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { analyzer } from '../dist/python/analyzer.js';
-import { catalogPython, transformPython } from '../dist/python/index.js';
+import { analyzerCommand, catalogPython, transformPython } from '../dist/python/index.js';
 
 const root = mkdtempSync(join(tmpdir(), 'fa split '));
 test.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 4 }));
@@ -35,7 +34,7 @@ async function rewrite(source, id, line = 2) {
 }
 
 test('the isolated Python command has room for Windows quoting and the launcher', () => {
-  const quoted = analyzer.replace(/(\\*)"/g, '$1$1\\"');
+  const quoted = analyzerCommand.replace(/(\\*)"/g, '$1$1\\"');
   assert.ok(('python3 -I -S -B -X utf8 -c "' + quoted + '"\0').length < 31000);
 });
 

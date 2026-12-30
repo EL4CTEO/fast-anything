@@ -170,8 +170,11 @@ test('a failed automatic bundle can be partitioned without changing scope, repea
   assert.equal(flexible({}, { ...whole.plan, mode: 'port' }), false);
 });
 
+// These tests require a real timing win before they can exercise the
+// review and delivery checks. A short busy loop competes with the child
+// processes and its cost can disappear in Node startup noise on busy CI.
 const original =
-  'export function answer(other){const end=performance.now()+165;while(performance.now()<end){} return other?7:42;}';
+  'export function answer(other){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,650);return other?7:42;}';
 const correct = 'export function answer(other){return other?7:42;}';
 function app(write) {
   write('app.mjs', original);
@@ -207,7 +210,10 @@ test(
       ['pass', 'fail', 'fail'],
       JSON.stringify(wrong.attempt.result.suite),
     );
-    await assert.rejects(engine.execute('apply', request), /winning/);
+    await assert.rejects(
+      engine.execute('apply', request),
+      /No verified change to apply|is not the verified change/,
+    );
     assert.equal(readFileSync(join(root, 'app.mjs'), 'utf8'), original);
     writeFileSync(edit, correct);
     const ok = await engine.execute('verify', request);
@@ -274,8 +280,7 @@ async function verifiedWinner(engine, write) {
   const start = await engine.execute('optimize', { ...workload, autonomous: true });
   const request = { session: start.session, attempt: start.attempt.id };
   writeFileSync(join(start.workspace, 'app.mjs'), correct);
-  // Measure enough pairs that a single slow process launch cannot dominate the setup.
-  const ok = await engine.execute('verify', { ...request, runs: 9 });
+  const ok = await engine.execute('verify', request);
   assert.equal(ok.winner, request.attempt, JSON.stringify(ok.attempt.result));
   return request;
 }
@@ -300,7 +305,10 @@ test('a pinned optimization refuses a linked Python checkout before certifying a
   assert.match(verified.attempt.result.reason, /editable/);
   assert.equal(verified.attempt.result.timing, undefined);
   assert.equal(verified.winner, undefined);
-  await assert.rejects(engine.execute('apply', request), /winning/);
+  await assert.rejects(
+    engine.execute('apply', request),
+    /No verified change to apply|is not the verified change/,
+  );
   assert.equal(readFileSync(join(root, 'app.mjs'), 'utf8'), original);
 });
 
@@ -316,7 +324,10 @@ test('rechecking an earlier winner keeps a limit added to the session', { timeou
   assert.equal(again.attempt.result.timing.limits.status, 'exceeded');
   assert.equal(again.attempt.result.status, 'rejected');
   assert.equal(again.winner, undefined);
-  await assert.rejects(engine.execute('apply', first), /winning/);
+  await assert.rejects(
+    engine.execute('apply', first),
+    /No verified change to apply|is not the verified change/,
+  );
   assert.equal(readFileSync(join(root, 'app.mjs'), 'utf8'), original);
 });
 

@@ -1,11 +1,12 @@
 //! fast-anything 1.x, kept whole as a library: scan, port, verify, enable, disable, bench, check,
 //! go, report, status, doctor, languages, import, cuda-* and mcp for 14 languages.
-//! The v2 binary calls [`run`] for `fast-anything classic ...`.
+//! The v2 binary calls [`run`] for `fast classic ...`.
 
 mod agent;
 mod android;
 mod backend;
 mod bench;
+mod called;
 mod cfamily;
 mod check;
 mod cli;
@@ -19,6 +20,7 @@ mod java;
 mod kotlin;
 mod languages;
 mod mcp;
+mod measurement;
 mod native;
 mod node;
 mod php;
@@ -97,26 +99,66 @@ where
     cli::run_args(args)
 }
 
-/// Export only measurements. V3 owns all strategy decisions and patch application.
-pub fn measure_command(argv: Vec<String>) -> anyhow::Result<serde_json::Value> {
-    ui::set_quiet(true);
-    let root = std::env::current_dir()?;
-    anyhow::ensure!(root.join(".git").exists(), "expected an isolated checkout");
-    if rust::handles(&argv) {
-        return rust::measure(&root, &argv);
-    }
-    let out = pipeline::scan(&root, argv, None)?;
-    let functions: Vec<_> = out
-        .hotspots
-        .iter()
+pub use measurement::measure_command;
+
+/// The functions that took the most time of their own. The ranking puts what can be ported first,
+/// which must not push the slowest function past the limit.
+fn measured_functions(lang: backend::Lang, hotspots: &[hotspot::Hotspot]) -> Vec<serde_json::Value> {
+    let mut slowest: Vec<&hotspot::Hotspot> = hotspots.iter().collect();
+    slowest.sort_by(|a, b| b.tottime.total_cmp(&a.tottime));
+    slowest
+        .into_iter()
         .take(80)
         .map(|h| {
             serde_json::json!({
                 "name": if h.qualname.is_empty(){ &h.name }else{ &h.qualname },
-                "file":h.file, "line":h.line, "calls":h.ncalls, "total":h.cumtime, "self":h.tottime,
-                "share":h.self_share, "portable":h.portable(), "blockers":h.blockers
+                "file":h.file, "line":h.line, "calls":lang.counts_calls().then_some(h.ncalls), "total":h.cumtime, "self":h.tottime,
+                "share":h.self_share, "portable":h.portable(), "blockers":h.blockers, "lines":h.lines
             })
         })
+        .collect()
+}
+
+#[test]
+fn a_nonportable_cpu_leader_survives_the_profile_limit() {
+    use hotspot::Hotspot;
+    let mut measurements: Vec<_> = (0..80)
+        .map(|i| Hotspot {
+            name: format!("small_{i}"),
+            tottime: 0.001,
+            cumtime: 0.001,
+            portability: 1.0,
+            ..Default::default()
+        })
         .collect();
-    Ok(serde_json::json!({"functions":functions,"notes":out.notes,"wall":out.wall}))
+    measurements.push(Hotspot {
+        name: "expensive".into(),
+        tottime: 0.8,
+        cumtime: 0.8,
+        blockers: vec!["uses a runtime feature".into()],
+        ..Default::default()
+    });
+    let rows = measured_functions(backend::Lang::Python, &hotspot::rank(measurements, 1.0));
+    assert_eq!(rows.len(), 80);
+    assert_eq!(rows[0]["name"], "expensive");
+    assert_eq!(rows[0]["portable"], false);
+    assert_eq!(rows[0]["self"], 0.8);
+}
+
+#[test]
+fn measured_functions_distinguish_sampling_from_a_counted_zero() {
+    use backend::Lang;
+    use hotspot::Hotspot;
+    let row = Hotspot { name: "work".into(), tottime: 0.4, ..Hotspot::default() };
+    for lang in [Lang::Node, Lang::Go, Lang::Java, Lang::Kotlin, Lang::CSharp, Lang::R] {
+        let rows = measured_functions(lang, std::slice::from_ref(&row));
+        assert_eq!(rows[0].get("calls"), Some(&serde_json::Value::Null), "{lang:?}");
+        assert_eq!(rows[0]["self"], 0.4);
+    }
+    for lang in [Lang::Python, Lang::Ruby, Lang::Php, Lang::C, Lang::Cpp, Lang::Cuda, Lang::Swift, Lang::PowerShell] {
+        let counted = Hotspot { ncalls: 23, ..row.clone() };
+        let rows = measured_functions(lang, &[row.clone(), counted]);
+        assert_eq!(rows[0]["calls"], 0, "{lang:?}");
+        assert_eq!(rows[1]["calls"], 23, "{lang:?}");
+    }
 }

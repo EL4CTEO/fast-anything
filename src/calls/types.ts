@@ -19,6 +19,8 @@ export type Inline = { payload?: string; prefix: string };
 export interface Adapter {
   languages: readonly string[];
   inline?: boolean;
+  // The program to build instead of the workload's own, where the probe is one by itself.
+  entry?(mode: ProbeMode): string | undefined;
   // root is the snapshot that holds the file, for adapters that read the
   // types a signature names from the files next to it.
   discover(text: string, file: string, root?: string): Binding[];

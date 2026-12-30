@@ -56,7 +56,7 @@ fn finite_or_zero(x: f64) -> f64 {
 /// The ratio a speedup has to beat for `min_gain` (a share of time saved) to be met:
 /// `1 / (1 - min_gain)`. A negative gain asks for nothing; a gain of 100% or more, or a NaN, can
 /// never be met, so nothing is "faster" then.
-fn gain_ratio(min_gain: f64) -> f64 {
+pub(crate) fn gain_ratio(min_gain: f64) -> f64 {
     if min_gain.is_nan() || min_gain >= 1.0 {
         f64::INFINITY
     } else if min_gain <= 0.0 {
@@ -152,7 +152,7 @@ pub fn was_judged(result: &AbResult) -> bool {
 fn memory_ratio(base: &[u64], candidate: &[u64]) -> Option<f64> {
     let as_floats = |xs: &[u64]| xs.iter().map(|x| *x as f64).collect::<Vec<f64>>();
     let (b, c) = (median(&as_floats(base)), median(&as_floats(candidate)));
-    (b.is_finite() && c.is_finite() && b > 0.0 && c > 0.0).then(|| c / b)
+    (b.is_finite() && c.is_finite() && b > 0.0 && c > 0.0).then_some(c / b)
 }
 
 /// Judge one workload from all its runs and fill an [`AbResult`]: the three sets of samples as
@@ -194,6 +194,17 @@ pub fn memory_decide(base: &[u64], candidate: &[u64], max_growth: f64) -> (f64, 
         Some(ratio) => (ratio, ratio <= 1.0 + max_growth + 1e-9),
         None => (f64::NAN, false),
     }
+}
+
+/// For a median peak that [`memory_decide`] found over the budget: may that be the scatter of the
+/// readings? True when the 95% interval of the growth reaches below the limit, so that another
+/// session could end the other way. It never makes a growth acceptable: it tells "too much memory" from "could not tell".
+/// `original` are the peaks of every run of the original code, control included.
+pub fn memory_unsettled(original: &[u64], candidate: &[u64], max_growth: f64, seed: u64) -> bool {
+    let as_floats = |xs: &[u64]| xs.iter().map(|x| *x as f64).collect::<Vec<f64>>();
+    // the interval is of original over candidate, so its high end is the smallest growth
+    let ends = bootstrap_ratio(&as_floats(original), &as_floats(candidate), RESAMPLES, seed);
+    ends.is_known() && ends.high * (1.0 + max_growth) >= 1.0
 }
 
 #[cfg(test)]
@@ -339,6 +350,22 @@ mod tests {
         let mut doubled = scaled(&wobble(0.02, 3, 7), 2.0);
         doubled[6] *= 10.0;
         assert_eq!(decide(&base, &doubled, &control, 0.03, 1).standing, Standing::Slower);
+    }
+
+    #[test]
+    fn a_growth_the_readings_cannot_place_is_told_from_a_real_one() {
+        const MIB: u64 = 1 << 20;
+        // a small Go program, 14.4 MiB, and an edit that builds a map in it: small, steady and real
+        let tight = |mid: u64| [mid - MIB / 4, mid, mid, mid + MIB / 8, mid, mid - MIB / 8, mid + MIB / 4];
+        let original: Vec<u64> = [tight(14 * MIB + MIB / 2), tight(14 * MIB + MIB / 2)].concat();
+        assert!(!memory_decide(&original, &tight(17 * MIB), 0.15).1);
+        assert!(!memory_unsettled(&original, &tight(17 * MIB), 0.15, 1));
+        // the same medians from a program that takes 14 or 20 MiB from run to run
+        let loose: [u64; 7] = [14, 20, 17, 14, 20, 14, 20].map(|x| x * MIB);
+        let around: Vec<u64> = [14, 20, 14, 14, 20, 14, 20, 14, 14, 20, 14, 14, 20, 14].map(|x| x * MIB).to_vec();
+        assert!(!memory_decide(&around, &loose, 0.15).1 && memory_unsettled(&around, &loose, 0.15, 1));
+        // no readings say nothing
+        assert!(!memory_unsettled(&[], &tight(14 * MIB), 0.15, 1));
     }
 
     #[test]

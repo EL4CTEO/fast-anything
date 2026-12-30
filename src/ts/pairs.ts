@@ -2,6 +2,7 @@ import * as t from '@babel/types';
 import type { Rewrite } from '../model.js';
 import { change, code, edit, type NamedFunction, type Unit } from './syntax.js';
 import { indent, localName } from './membership.js';
+import { touchesSplitBuiltins } from './prefix.js';
 import { remainder, separator } from './split.js';
 
 const method = (n: t.Node | null | undefined, name: string, count: number) =>
@@ -106,11 +107,13 @@ function pairLoop(fn: NamedFunction, cb: t.Node | undefined, out: string) {
     value = access(assign.value, 1);
   if (key == null || value == null) return;
   const arg = pair.value.arguments[0];
+  const ref = t.isIdentifier(arg) ? arg.name : undefined;
+  const guarded = body !== cb.body.body;
   const split = remainder(fn.path.scope, arg);
-  if (split) return { ...split, rest: true, key, value };
+  if (split) return { ...split, rest: true, key, value, ref, guarded };
   const literal = separator(fn.path.scope, arg);
   if (t.isStringLiteral(literal))
-    return { delimiter: literal.value, nonempty: false, rest: false, key, value };
+    return { delimiter: literal.value, nonempty: false, rest: false, key, value, ref, guarded };
 }
 
 function rows(fn: NamedFunction, arg?: t.Node) {
@@ -132,7 +135,12 @@ function rows(fn: NamedFunction, arg?: t.Node) {
 
 export function parsePairs(unit: Unit, fn: NamedFunction) {
   const result: { source: string; rule: Rewrite }[] = [];
-  if (!unit.text.includes('.forEach') || /\bRegExp\s*(?:\.|\[)/.test(unit.text)) return result;
+  if (
+    !unit.text.includes('.forEach') ||
+    /\bRegExp\s*(?:\.|\[)/.test(unit.text) ||
+    touchesSplitBuiltins(unit, fn, true)
+  )
+    return result;
   const { body, params } = fn.path.node;
   if (
     !t.isBlockStatement(body) ||
@@ -183,14 +191,20 @@ export function parsePairs(unit: Unit, fn: NamedFunction) {
   const fallback = t.isIdentifier(receiver)
     ? code(unit, stmt)
     : unit.text.slice(stmt.start!, receiver.start!) + text + unit.text.slice(receiver.end!, stmt.end!);
+  // A hoisted parser can run during module initialization. The first
+  // split always reads its separator, the second may skip empty rows.
+  const rowArg = outer.arguments[0];
+  const ready = t.isIdentifier(rowArg) ? ` && ${rowArg.name} !== null` : '';
   const nonempty = pair.nonempty ? ` && ${mid} + 1 < ${part}.length` : '';
   const lines = [
     ...(text === input ? [] : [`const ${text} = ${code(unit, receiver)};`]),
-    `let ${end} = typeof ${text} === 'string' ? ${text}.indexOf(${delimiter}) : null;`,
+    `let ${end} = typeof ${text} === 'string'${ready} ? ${text}.indexOf(${delimiter}) : null;`,
     `if (${end} !== null${guard}) {`,
+    ...(pair.ref && !pair.guarded ? [`  void ${pair.ref};`] : []),
     `  let ${start} = 0;`,
     `  while (${start} < ${text}.length) {`,
     `    const ${part} = ${end} < 0 ? ${text}.slice(${start}) : ${text}.slice(${start}, ${end});`,
+    ...(pair.ref && pair.guarded ? [`    if (${part}) void ${pair.ref};`] : []),
     `    const ${mid} = ${part}.indexOf(${mark});`,
     `    if (${mid} >= 0${nonempty}) {`,
     ...(pair.rest ? [] : [`      const ${next} = ${part}.indexOf(${mark}, ${mid} + 1);`]),

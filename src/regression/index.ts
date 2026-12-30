@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { snapshot } from '../checkout.js';
+import { slowdownByRounds } from '../calibration.js';
 import { labels, quantity } from '../measurements.js';
 import type { Options, Progress, Result, Timing } from '../model.js';
 import { clean, worker } from '../system.js';
@@ -130,6 +131,22 @@ export function judge(t: Timing, slowdown: number) {
     };
   if (status === 'pass')
     return { ...timing, status: 'pass' as const, reason: 'The full interval is within the limit.' };
+  // Runs taken seconds apart can answer where a busy machine widens the interval of the session.
+  const { drawn, load } = t as { drawn?: boolean; load?: Timing['samples'] };
+  const rounds = drawn ? slowdownByRounds(samples, slowdown, load) : undefined;
+  const against = `rounds, against both runs of the reference${rounds?.load ? ' at the same load of the machine' : ''}.`;
+  if (rounds?.status === 'regression' && change > slowdown)
+    return {
+      ...timing,
+      status: 'regression' as const,
+      reason: `Slower than the limit in ${rounds.wins} of ${rounds.rounds} ${against}`,
+    };
+  if (rounds?.status === 'pass' && change <= slowdown)
+    return {
+      ...timing,
+      status: 'pass' as const,
+      reason: `Within the limit in ${rounds.wins} of ${rounds.rounds} ${against}`,
+    };
   return {
     ...timing,
     status: 'inconclusive' as const,
@@ -255,6 +272,7 @@ export async function runRegression(
           argv: exe.argv,
           workload: o.workload,
           runs: o.runs,
+          ...(o.slowdown === undefined ? {} : { slowdown: o.slowdown }),
           jsLinks: [...new Set([...baseModules, ...trialModules])],
           jsBuild: exe.build,
           jsCheck: exe.typecheck,
@@ -269,7 +287,7 @@ export async function runRegression(
         (evidence.status !== 'measured' || !evidence.timing)
       )
         throw new Error(
-          'Expected whole-workload guard evidence from the V4 worker. Check the installed version.',
+          'Expected whole-workload guard evidence from the worker. Check that the installed worker matches this version.',
         );
       if (action === 'guard' && evidence.status === 'measured' && evidence.timing)
         onMeasured?.(evidence.timing);
@@ -396,7 +414,8 @@ export async function runRegression(
 export function renderRegression(result: RegressionResult, details = false): string {
   const lines = [
     result.status.toUpperCase() + '  ' + result.summary,
-    result.workload +
+    // A command typed after `--` is filed under a name that means nothing to a person.
+    (result.workload === 'adhoc' ? 'Command' : result.workload) +
       '  ·  maximum slowdown ' +
       percent(result.slowdown) +
       (result.goal ? '  ·  ' + labels[result.goal] + ' growth limit ' + percent(result.growth!) : '') +
@@ -455,7 +474,11 @@ export function renderRegression(result: RegressionResult, details = false): str
       );
     }
     if (row.mirroredCrlf)
-      lines.push('  Matched clean CRLF checkout bytes in ' + row.mirroredCrlf + ' baseline files.');
+      lines.push(
+        '  Matched clean CRLF checkout bytes in ' +
+          row.mirroredCrlf +
+          (row.mirroredCrlf === 1 ? ' baseline file.' : ' baseline files.'),
+      );
     if (details && row.observed)
       lines.push(
         '  stdout ' +
@@ -471,7 +494,7 @@ export function renderRegression(result: RegressionResult, details = false): str
   if (result.files?.length)
     lines.push(
       result.fileCount +
-        ' changed paths  ·  ' +
+        (result.fileCount === 1 ? ' changed path  ·  ' : ' changed paths  ·  ') +
         result.files
           .slice(0, details ? 25 : 4)
           .map(clean)

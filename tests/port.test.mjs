@@ -14,7 +14,9 @@ test('a Rust port is built, verified, deployed with its library and reverted byt
   cpSync(resolve('examples/kernel'), root, { recursive: true });
   const before = readFileSync(join(root, 'kernel.py'));
   const engine = new Engine(root);
-  const trial = await engine.execute('go', { target: 'rust', runs: 3 });
+  // Under load the paired proof needs P <= 0.0005. Even 3/3 wins give 1/27.
+  // With ten rounds, 9/10 wins suffice (21/59049) despite one slow launch.
+  const trial = await engine.execute('go', { target: 'rust', runs: 10 });
   const result = trial.attempts[0];
   assert.equal(result.choice.language, 'rust');
   assert.equal(result.result.status, 'keep', JSON.stringify(result.result));

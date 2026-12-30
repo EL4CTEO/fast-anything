@@ -35,8 +35,8 @@ The worker retains a limited number of neighbors and sites. Missing edges can re
 In the [workspace example](../examples/ts-workspace), `firstQuotes` calls `canonicalSku` while selecting the first quote per product. From a saved scan of that example, inspect both sides independently.
 
 ```sh
-fast-anything context --focus packages/catalog/src/orders.ts::firstQuotes --details
-fast-anything context --focus packages/normalizers/sku.ts::canonicalSku --details
+fast context --focus packages/catalog/src/orders.ts::firstQuotes --details
+fast context --focus packages/normalizers/sku.ts::canonicalSku --details
 ```
 
 For this example, check whether keys repeat within one order list. Compare whitespace, case and Unicode normalization, and ensure the first original row for each product is still returned in arrival order. The observed workload determines whether this boundary qualifies for a suggestion.

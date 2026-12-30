@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Engine } from '../dist/engine.js';
 import { git, commit } from '../dist/workspace.js';
-import { compact } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 import { render } from '../dist/ui.js';
 import { symbolId } from '../dist/model.js';
 
@@ -80,7 +80,7 @@ test('a changing recorder cannot certify a patch or proceed to timing', { timeou
   assert.equal(outcome.status, 'inconclusive', outcome.reason);
   assert.match(outcome.reason, /Output changed during call recording/);
   assert.ok(!outcome.timing);
-  await assert.rejects(e.execute('apply', { session: v.session }), /winning/);
+  await assert.rejects(e.execute('apply', { session: v.session }), /No verified change to apply/);
 });
 
 test(
@@ -372,9 +372,13 @@ limit = 10
     });
     mkdirSync(join(e.vault.root, 'node_modules'));
     symlinkSync(resolve('node_modules/tsx'), join(e.vault.root, 'node_modules/tsx'), 'junction');
-    const v = await e.execute('go', { focus: 'core.ts::select', mode: 'native', limit: 1 });
+    // This exercises call replay and build flags. Fix the sample count so a
+    // noisy timing result cannot extend three rounds to 21 inside this test.
+    const v = await e.execute('go', { focus: 'core.ts::select', mode: 'native', limit: 1, runs: 3 });
     const result = v.attempts[0].result;
     assert.ok(result.timing, result.reason);
+    assert.equal(result.timing.samples.base.length, 3);
+    assert.equal(result.timing.samples.trial.length, 3);
     assert.ok(result.replay.recorded > 0);
     assert.deepEqual(result.replay.buildFlags, ['__DEV__']);
     const context = await e.execute('context', { session: v.session, attempt: v.attempts[0].id });

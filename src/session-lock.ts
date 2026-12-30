@@ -59,7 +59,7 @@ export async function locked<T>(home: string, task: () => Promise<T>) {
   const db = database(home);
   const lock = join(home, 'session.lock');
   const token = 'v4-' + nonce();
-  const running = () => new Error('Another comparison is running for this project. Lock file ' + lock);
+  const running = (file = '') => new Error('Another comparison is running for this project.' + file);
   try {
     try {
       db.exec('BEGIN EXCLUSIVE');
@@ -70,7 +70,8 @@ export async function locked<T>(home: string, task: () => Promise<T>) {
     // Older clients use a PID file. Keep them out of the transaction, too.
     // The exclusive lock, never an old PID or its age, owns V4 markers.
     const previous = marker(lock);
-    if (legacyBusy(previous)) throw running();
+    // Only an older version leaves a file that can outlive its process: name it.
+    if (legacyBusy(previous)) throw running(' Lock file ' + lock);
     if (previous !== undefined && marker(lock) === previous) unlinkSync(lock);
     writeFileSync(lock, token, { flag: 'wx', mode: 0o600 });
     try {

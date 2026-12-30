@@ -292,7 +292,7 @@ def numbers(x):
 sample(Rows([1, 2]))
 sample(Rows([1, 3]))
 unknown(Hidden())
-for i in range(10002):
+for i in range(410002):
     cap(i)
 for value in [-1, -2, 0.0, -0.0]:
     numbers(value)
@@ -309,8 +309,70 @@ print(reads)
     assert_eq!(seen("sample"), (Some(2), Some(2)));
     assert_eq!(seen("numbers"), (Some(4), Some(4)));
     assert_eq!(seen("unknown"), (Some(1), None));
-    assert_eq!(seen("cap"), (Some(10002), None));
+    assert_eq!(seen("cap"), (Some(410_002), None));
     assert!(report.notes.iter().any(|n| n.contains("cap") && n.contains("distinct")));
+}
+
+#[test]
+fn census_gives_up_on_inputs_too_large_to_compare_and_still_counts_the_calls() {
+    // Each call hands over a graph of some 60,000 values: comparing them all would take minutes.
+    let app = r#"
+class Node:
+    def __init__(self, n):
+        self.rows = [[[n, i, j] for j in range(20)] for i in range(50)]
+
+nodes = {i: Node(i) for i in range(60)}
+
+def visit(tree, i):
+    return i
+
+def small(i):
+    return i
+
+for i in range(3000):
+    visit(nodes, i)
+    small(i)
+"#;
+    let project = Project::new(&[("app.py", app)]);
+    let mut spec = project.spec(ProbeMode::Census);
+    spec.targets = ["visit", "small"].iter().map(|n| SymbolRef::new("app.py", *n, 0)).collect();
+    let started = std::time::Instant::now();
+    let run = run_probed(&project, &spec, &["app.py"]);
+    assert!(run.success, "{}", run.stderr);
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+    let report = run.main();
+    let seen = |name: &str| (function(report, name).calls, function(report, name).distinct_args);
+    assert_eq!(seen("visit"), (Some(3000), None));
+    assert_eq!(seen("small"), (Some(3000), Some(3000)));
+    assert!(
+        report.notes.iter().any(|n| n.contains("visit") && n.contains("too large to compare")),
+        "{:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn census_stops_reading_objects_that_never_come_back() {
+    let app = r#"
+class Row:
+    def __init__(self, n):
+        self.cells = [n + j for j in range(30)]
+
+def visit(row):
+    return row
+
+for i in range(3000):
+    visit(Row(i))
+"#;
+    let project = Project::new(&[("app.py", app)]);
+    let mut spec = project.spec(ProbeMode::Census);
+    spec.targets = vec![SymbolRef::new("app.py", "visit", 0)];
+    let run = run_probed(&project, &spec, &["app.py"]);
+    assert!(run.success, "{}", run.stderr);
+    let report = run.main();
+    let visit = function(report, "visit");
+    assert_eq!((visit.calls, visit.distinct_args), (Some(3000), None));
+    assert!(report.notes.iter().any(|n| n.contains("nearly every one of the first was new")), "{:?}", report.notes);
 }
 
 #[test]

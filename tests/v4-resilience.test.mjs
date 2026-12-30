@@ -250,3 +250,30 @@ test(
     assert.equal(opened.dir(id), join(older, id));
   },
 );
+
+test('a trial follows an edit made only in the file of another measured function', async (t) => {
+  const v = sandbox(t);
+  for (const file of ['a.py', 'b.py', 'c.py']) writeFileSync(join(v.root, file), initial);
+  const snapshot = await v.snapshot();
+  const { id, commit, state, modules } = snapshot;
+  const row = (file) => ({ symbol: { file, name: 'work' }, runtime: 'python', known: true });
+  const scan = { level: 'workload', hot: [row('b.py')], issues: [] };
+  const s = { ...snapshot, root: v.root, attempts: [], request: {}, scan };
+  const trial = (attempt, file) => {
+    const a = { id: attempt, focus: { file: 'a.py', name: 'slow' }, choice: { kind: 'native' } };
+    mkdirSync(join(state, attempt));
+    const edit = join(state, attempt, 'edit');
+    v.clone({ id, commit, modules }, edit);
+    writeFileSync(join(edit, file), updated);
+    return { a, run: () => v.patch(s, a) };
+  };
+
+  const followed = trial('a1', 'b.py');
+  assert.deepEqual(followed.run().paths, ['b.py']);
+  assert.deepEqual(followed.a.focus, row('b.py').symbol);
+
+  // No function of c.py was measured, and replayed calls belong to the function they were recorded from.
+  assert.throws(trial('a2', 'c.py').run, /a\.py is unchanged in the trial copy.*--focus/);
+  scan.callReplay = {};
+  assert.throws(trial('a3', 'b.py').run, /a\.py is unchanged/);
+});

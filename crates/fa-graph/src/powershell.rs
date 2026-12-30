@@ -744,7 +744,6 @@ impl<'a> Walker<'a> {
         let sorts = lower == "sort-object" || lower == "sort" || lower.ends_with(".sort");
         let for_rules = if sorts { "it.sort".to_string() } else { written.clone() };
         st.scan.calls.push(CallFact {
-            leaves: false,
             canon: for_rules.clone(),
             callee: for_rules,
             line: line_of(node),
@@ -756,6 +755,7 @@ impl<'a> Walker<'a> {
             io,
             is_new: lower == "new-object" || lower.ends_with(".new"),
             source: one_line(txt(node, self.src), 120),
+            once: false,
         });
         st.written.push(written);
     }
@@ -894,7 +894,13 @@ fn imports(root: Node<'_>, src: &str, out: &mut Vec<Import>) {
                 };
                 if let Some(module) = module {
                     let module = module.trim().trim_matches(['"', '\'']).to_string();
-                    out.push(Import { module, names: Vec::new(), line: line_of(n), top_level: true, resolved: None });
+                    out.push(Import {
+                        module,
+                        names: Vec::new(),
+                        line: line_of(n),
+                        top_level: true,
+                        ..Import::default()
+                    });
                 }
             }
             _ => imports(n, src, out),

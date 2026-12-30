@@ -1,4 +1,4 @@
-// fast-anything: calls the verified Rust port of /*ID*/. Generated; remove with  fast-anything disable /*ID*/
+// fast-anything: calls the verified Rust port of /*ID*/. Generated; remove with  fast disable /*ID*/
 // FAST_ANYTHING_DISABLE=1 runs the C# version instead.
 #nullable enable
 #pragma warning disable

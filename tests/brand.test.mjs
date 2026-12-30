@@ -55,9 +55,17 @@ test('graphics stay out of JSON, pipes, text mode and unsupported terminals', ()
   assert.equal(logoMode({ FAST_ANYTHING_LOGO: 'blocks', WT_SESSION: 'demo' }, true), 'blocks');
   assert.equal(logoMode({ TERM_PROGRAM: 'vscode', WT_SESSION: 'demo' }, true), 'blocks');
   assert.equal(logoMode({ FAST_ANYTHING_LOGO: 'sixel' }, true), 'sixel');
-  const lines = blockIcon(false);
-  assert.equal(lines.length, 7);
-  assert.ok(lines.every((row) => stripVTControlCharacters(row).length === 16));
+  assert.equal(logoMode({ WT_SESSION: 'demo' }, true, true), 'blocks');
+  assert.equal(logoMode({ FAST_ANYTHING_LOGO: 'sixel' }, true, true), 'sixel');
+  for (const light of [false, true]) {
+    const lines = blockIcon(light);
+    assert.deepEqual(
+      lines.map((row) => stripVTControlCharacters(row).trimEnd()),
+      ['  ▄████████▀', ' ▄█████▀', '▄██▀'],
+    );
+    assert.ok(lines.every((row) => stripVTControlCharacters(row).length === 12 && !row.includes('48;2;')));
+    assert.ok(lines[2].includes(light ? '184;65;13' : '255;106;43'));
+  }
   for (const flags of [
     ['--help'],
     ['--help', '--json'],
@@ -71,4 +79,27 @@ test('graphics stay out of JSON, pipes, text mode and unsupported terminals', ()
     assert.equal(r.status, 0, r.stderr);
     assert.ok(!r.stdout.includes('\x1b'));
   }
+});
+
+test('the project header keeps its version and path in a narrow coloured terminal', () => {
+  const code = [
+    "Object.defineProperty(process.stdout, 'isTTY', { value: true });",
+    "Object.defineProperty(process.stdout, 'columns', { value: 46 });",
+    "Object.defineProperty(process.stdout, 'rows', { value: 28 });",
+    "const {logo, columns} = await import('./dist/terminal.js');",
+    "const rows = logo('invoices',true,'C:/code/invoices').trimEnd().split('\\n').slice(1);",
+    'console.log(JSON.stringify({ rows, widths: rows.map(columns) }));',
+  ].join('\n');
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, NO_COLOR: '', TERM: 'xterm-256color', FAST_ANYTHING_LOGO: 'blocks' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const { rows, widths } = JSON.parse(result.stdout);
+  assert.equal(rows.length, 3);
+  assert.ok(widths.every((n) => n <= 44));
+  assert.match(stripVTControlCharacters(rows[0]), /FAST ANYTHING  v4\.5\./);
+  assert.match(stripVTControlCharacters(rows[1]), /invoices/);
+  assert.match(stripVTControlCharacters(rows[2]), /C:\/code\/invoices/);
 });

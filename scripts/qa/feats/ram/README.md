@@ -8,11 +8,11 @@ The task converts the [Stanford SNAP AstroPh collaboration archive](https://snap
 
 The [repeat study](./replication.json) used the same worker as the [automatic VS Code study](../count-lines/automatic.json). The graph, original source, patch, export workload and output hashes match the earlier study. This worker records the peak working set of the direct Python process alongside job commitment.
 
-| Median over 11 runs per group | Original | Edited | Reduction |
-| --- | ---: | ---: | ---: |
-| Peak RAM of Python | 191.02 MiB | 82.49 MiB | 56.8% |
-| Peak Windows job commitment | 533.95 MiB | 73.93 MiB | 86.2% |
-| Elapsed time | 2.499 s | 1.810 s | 27.6% |
+| Median over 11 runs per group |   Original |    Edited | Reduction |
+| ----------------------------- | ---------: | --------: | --------: |
+| Peak RAM of Python            | 191.02 MiB | 82.49 MiB |     56.8% |
+| Peak Windows job commitment   | 533.95 MiB | 73.93 MiB |     86.2% |
+| Elapsed time                  |    2.499 s |   1.810 s |     27.6% |
 
 Three additional in-process measurements on each side found 191.41 and 82.65 MiB respectively. Both medians agree with the worker within 1%. Without site packages, the separate control still found 54.6% lower physical memory use. The repeated checks confirmed identical files, matching graph structure and the same test and differential results.
 
@@ -20,16 +20,16 @@ Three additional in-process measurements on each side found 191.41 and 82.65 MiB
 
 **Peak working set dropped 56.7%, from 191.24 MiB to 82.75 MiB**, in three fresh-process observations per version. V4 independently verified an **86.1% reduction in peak Windows job commitment** across 33 interleaved runs. Elapsed time improved from 2.540 s to 1.818 s.
 
-| Measurement | Original median | Edited median | Reduction |
-| --- | ---: | ---: | ---: |
-| Python peak working set, normal startup | 191.24 MiB | 82.75 MiB | 56.7% |
-| Python peak working set, site packages disabled | 181.57 MiB | 82.52 MiB | 54.6% |
-| V4 peak job commitment, normal startup | 533.86 MiB | 73.97 MiB | 86.1% |
-| V4 whole-command elapsed time | 2.540 s | 1.818 s | 28.4% |
+| Measurement                                     | Original median | Edited median | Reduction |
+| ----------------------------------------------- | --------------: | ------------: | --------: |
+| Python peak working set, normal startup         |      191.24 MiB |     82.75 MiB |     56.7% |
+| Python peak working set, site packages disabled |      181.57 MiB |     82.52 MiB |     54.6% |
+| V4 peak job commitment, normal startup          |      533.86 MiB |     73.97 MiB |     86.1% |
+| V4 whole-command elapsed time                   |         2.540 s |       1.818 s |     28.4% |
 
 V4 alternated 11 original, 11 edited and 11 repeated original runs with `--goal memory`, a 3% minimum saving and a 5% slowdown allowance. The 95% interval for original over edited commitment was 7.204–7.230×, with 0.5% control noise. Elapsed speedup was 1.397×, with an interval of 1.371–1.458× and 6.1% control noise. The elapsed lower bound clears that noise. The verdict was `keep`.
 
-The direct measurements use [working_set.py](working_set.py) outside V4. After the same export, each Python process queries its own `PeakWorkingSetSize` and `PeakPagefileUsage` through `K32GetProcessMemoryInfo`. Each mode runs in the order original, edited, edited, original, original, edited. These six readings per mode are descriptive, with no confidence interval. Every run prints the same file digest.
+The direct measurements use [working_set.py](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/ram/working_set.py) outside V4. After the same export, each Python process queries its own `PeakWorkingSetSize` and `PeakPagefileUsage` through `K32GetProcessMemoryInfo`. Each mode runs in the order original, edited, edited, original, original, edited. These six readings per mode are descriptive, with no confidence interval. Every run prints the same file digest.
 
 The large difference between commitment and working set matters here. Normal startup makes NumPy 2.5.4 available to both versions. The original exporter imports it and the edited branch does not. In a separate `python -S` control that excludes host site packages on both sides, the peak working set still falls 54.6%. This control also excludes other site-package initialization, so it cannot isolate NumPy’s cost exactly. A process that already loaded NumPy should expect less benefit from avoiding the import.
 
@@ -50,7 +50,7 @@ The extra validation pass costs time and the label cache grows with node count. 
 
 ## Reproduce
 
-Use the built V4 repository, Git, Node and a Python environment with NumPy installed in its site-packages. The study host used Python 3.15.3 and NumPy 2.5.4. The following commands assume a fresh checkout. Skip existing inputs when reusing the [NetworkX clustering study](../networkx/README.md).
+Use the built V4 repository, Git, Node and a Python environment with NumPy installed in its site-packages. The study host used Python 3.15.3 and NumPy 2.5.4. The following commands assume a fresh checkout. Skip existing inputs when reusing the [NetworkX clustering study](https://github.com/EL4CTEO/fast-anything/blob/v4.5.0/scripts/qa/feats/networkx/README.md).
 
 ```sh
 git clone --branch networkx-3.7 --depth 1 https://github.com/networkx/networkx.git target/feats/r/networkx

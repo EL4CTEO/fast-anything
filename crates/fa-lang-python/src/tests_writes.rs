@@ -153,6 +153,77 @@ with tempfile.TemporaryDirectory() as d:
 }
 
 #[test]
+fn pathlib_tracks_writes_regardless_of_import_order() {
+    let script = r#"
+import copy, io, os, sys, weakref
+import fast_hooks, fast_outside, fast_probe
+
+if sys.argv[1] == "early":
+    import pathlib
+    if sys.version_info < (3, 11):
+        def custom_rename(src, dst):
+            raise AssertionError("unrelated override")
+        pathlib._NormalAccessor.rename = staticmethod(custom_rename)
+fast_hooks.set_root(os.getcwd())
+log = fast_outside.WriteLog(10)
+fast_probe._install_touch_hooks(fast_outside.hooks_after_import)
+fast_outside.install(write_list=log)
+fast_outside.install(write_list=log)
+from pathlib import Path
+if sys.argv[1] == "early" and sys.version_info < (3, 11):
+    assert pathlib._normal_accessor.rename is custom_rename
+assert open is io.open
+assert copy.deepcopy(open) is open
+assert weakref.ref(open)() is open
+
+def recorded(fn, *args, **kwargs):
+    rec, token = fast_hooks.enter_recording(True)
+    try:
+        result = fn(*args, **kwargs)
+        return result, rec.touched
+    finally:
+        fast_hooks.leave(token)
+
+path = Path("check.txt")
+assert recorded(path.write_text, "hello", encoding="utf-8") == (5, True)
+assert recorded(path.read_text, encoding="utf-8") == ("hello", False)
+assert recorded(path.unlink) == (None, True)
+log.settle(final=True)
+assert [(w["kind"], w["key"]) for w in log.items] == [("file-write", "check.txt")] * 2, log.items
+assert log.items[0]["digest"] != log.items[1]["digest"]
+
+class Closed:
+    def __init__(self):
+        self.denied = []
+
+    def refuse(self, kind, key):
+        self.denied.append((kind, key))
+
+fast_hooks.world = Closed()
+protected = Path("protected.txt")
+for operation in (lambda: path.write_bytes(b"blocked"), protected.unlink):
+    try:
+        operation()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("pathlib missed the write guard")
+assert fast_hooks.world.denied == [("file-write", "check.txt"), ("file-write", "protected.txt")]
+assert not path.exists() and protected.exists()
+"#;
+    let p = Project::new(&[("protected.txt", "keep")]);
+    for order in ["early", "late"] {
+        let out = Command::new(python())
+            .args(["-S", "-c", script, order])
+            .env("PYTHONPATH", &p.rt)
+            .current_dir(&p.root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{order}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
 fn writes_are_only_collected_when_asked_for() {
     let script = "open('out.txt', 'w').write('x')\n";
     let p = Project::new(&[("w.py", script)]);
@@ -654,12 +725,7 @@ fn outside_call_hooks_cost_a_few_microseconds_per_call_and_the_probes_own_time_i
     // Whether a sample lands in the probe's own code is still a matter of timing, so the name is
     // looked for in every run and has to turn up in one of them.
     let mut named = None;
-    // Three runs for the timing, then more only while no sample has landed in the probe: a shared
-    // runner can miss it three times in a row.
-    for attempt in 0..10 {
-        if attempt >= 3 && named.is_some() {
-            break;
-        }
+    for _ in 0..3 {
         let run = run_probed_in(&python(), &p, &spec, &["h.py"], &[]);
         assert!(run.success, "{}", run.stderr);
         probed = probed.min(seconds_of(&run.stdout));
@@ -687,7 +753,7 @@ fn outside_call_hooks_cost_a_few_microseconds_per_call_and_the_probes_own_time_i
     assert!(group.site_line.is_some());
     let probe = named.unwrap_or_else(|| {
         panic!(
-            "no (probe) in ten runs; the last had {:?}",
+            "no (probe) in three runs; the last had {:?}",
             report.functions.iter().map(|f| &f.name).collect::<Vec<_>>()
         )
     });

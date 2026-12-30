@@ -1,4 +1,4 @@
-//! `repeated-io`: the same query or request sent again and again, where one answer would do.
+//! `repeated-io`: queries or requests with recurring parameter sets.
 
 use crate::ctx::{allowed, ev, finish, make_id, num, one_line, pct, secs, share};
 use crate::io::bundles;
@@ -11,12 +11,12 @@ pub const MIN_COUNT: u64 = 5;
 /// At least this many calls per different parameter set: below that, the calls are mostly
 /// different from each other and batching (`n-plus-one`) is the better story.
 pub const REPEAT_FACTOR: u64 = 5;
-/// With this many calls and the loop in the function itself, the saving is dependable.
+/// Historical threshold for recognizing a repeated pattern, independent of cache savings.
 pub const SURE_COUNT: u64 = 20;
 /// A batched version still needs a couple of calls, so the saving is never total.
 pub const CALLS_LEFT: u64 = 2;
-/// The part of the repeated wait a cache is sure to remove (the rest depends on hit rate).
-pub const SURE_PART: f64 = 0.7;
+/// Parameter counts alone cannot guarantee a positive saving from a cache.
+pub const SURE_PART: f64 = 0.0;
 
 /// Finds outside calls that repeat with the same input.
 #[derive(Debug, Clone, Copy, Default)]
@@ -47,8 +47,6 @@ impl Detector for RepeatedIo {
             let distinct = b.distinct().unwrap_or(1).max(1);
             let total = b.total_s();
             let sh = share(input, total);
-            let saved = sh * (1.0 - (distinct as f64 / n as f64).min(1.0));
-            let sure = n >= SURE_COUNT && b.in_site && b.line_known;
             let mut evidence = vec![
                 ev(&format!("{many} per run"), num(n)),
                 ev("different ones among them", num(distinct)),
@@ -61,24 +59,22 @@ impl Detector for RepeatedIo {
             let name = &b.target.name;
             let (title, summary, estimate, effort) = if plays[0] == PlayKind::Cache {
                 (
-                    format!("{} identical {many} where {} would do", num(n), num(distinct)),
+                    format!("{} {many} with {} observed parameter sets", num(n), num(distinct)),
                     format!(
-                        "`{name}` sends the same {one} {} times, and only {} of them are really different. Each repeat waits on {waits_on} \
-                         again for an answer it already has. Keeping the answers the first time they arrive, and reusing them, \
-                         removes the repeats.",
-                        num(n),
-                        num(distinct)
+                        "`{name}` contacts {waits_on} {} times. Check the source, permissions and freshness of each read. \
+                         Preserve writes, errors and retries. Measure elapsed time and memory with a bounded cache.",
+                        num(n)
                     ),
                     Estimate {
-                        low: SURE_PART * saved,
-                        high: saved,
-                        confidence: if sure { Level::High } else { Level::Medium },
+                        low: SURE_PART * sh,
+                        high: sh,
+                        confidence: Level::Low,
                         basis: format!(
-                            "{} {many} took {} ({} of the run) but only {} of them are different. Answering the repeats from memory saves up to that share; the low end allows for answers that cannot be reused.",
+                            "{} {many} took {} ({} of the run). Counts leave reuse scope, wait per repeat and \
+                             cache overhead unknown.",
                             num(n),
                             secs(total),
-                            pct(sh),
-                            num(distinct)
+                            pct(sh)
                         ),
                     },
                     Level::Low,
@@ -150,18 +146,19 @@ mod tests {
     }
 
     #[test]
-    fn identical_queries_in_a_loop_are_found_with_their_exact_estimate() {
+    fn repeated_queries_have_an_observed_wait_but_no_guaranteed_saving() {
         let found = run(&world(100, Some(4), 3.0));
         assert_eq!(found.len(), 1);
         let f = &found[0];
         assert_eq!(f.id, "repeated-io:shop/prices.py::price_all");
-        assert_eq!(f.title, "100 identical database queries where 4 would do");
+        assert_eq!(f.title, "100 database queries with 4 observed parameter sets");
         assert_eq!(target_ids(f), ["shop/prices.py::price_all"]);
         assert_eq!(f.plays, [PlayKind::Cache, PlayKind::BatchIo]);
         close(f.share, 0.3);
-        close(f.estimate.high, 0.3 * 0.96);
-        close(f.estimate.low, 0.7 * 0.3 * 0.96);
-        assert_eq!(f.estimate.confidence, Level::High);
+        close(f.estimate.high, f.share);
+        close(f.estimate.low, 0.0);
+        assert_eq!(f.estimate.confidence, Level::Low);
+        assert!(f.summary.contains("freshness"));
         assert_readable(&found);
     }
 
@@ -188,8 +185,8 @@ mod tests {
     }
 
     #[test]
-    fn a_few_repeats_are_medium_confidence() {
-        assert_eq!(run(&world(10, Some(1), 3.0))[0].estimate.confidence, Level::Medium);
+    fn a_few_repeats_are_low_confidence() {
+        assert_eq!(run(&world(10, Some(1), 3.0))[0].estimate.confidence, Level::Low);
     }
 
     #[test]
@@ -221,7 +218,7 @@ mod tests {
     #[test]
     fn big_counts_have_separators() {
         let f = &run(&world(1500, Some(20), 3.0))[0];
-        assert_eq!(f.title, "1,500 identical database queries where 20 would do");
+        assert_eq!(f.title, "1,500 database queries with 20 observed parameter sets");
         assert!(f.summary.contains("1,500 times"), "{}", f.summary);
     }
 
@@ -241,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn a_site_without_a_line_is_medium_confidence() {
+    fn a_site_without_a_line_is_low_confidence() {
         let mut w = world(100, Some(4), 3.0);
         w.profile.io[0].site_line = None;
         let mut s = sym("price_all", 5, 30).looping(8, 20).calls("db.execute", 12, 1, None);
@@ -249,6 +246,6 @@ mod tests {
         w.graph.files[0].symbols[0] = s;
         let found = run(&w);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].estimate.confidence, Level::Medium);
+        assert_eq!(found[0].estimate.confidence, Level::Low);
     }
 }

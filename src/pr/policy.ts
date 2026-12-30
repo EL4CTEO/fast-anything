@@ -1,5 +1,5 @@
-import { privateComponent } from '../private-files.js';
 import { z } from 'zod';
+import { privateComponent } from '../private-files.js';
 import { parse } from 'smol-toml';
 import { posix } from 'node:path';
 
@@ -48,10 +48,12 @@ const workload = z
     }),
   })
   .refine((w) => Boolean(w.run) !== Boolean(w.workload));
+/** The most runs per group a policy may ask for, and the size of the one repeat of an unsettled reading. */
+export const mostRuns = 21;
 const schema = z.strictObject({
   schema: z.literal(1),
   project: z.union([z.literal('.'), relative]).default('.'),
-  runs: z.number().int().min(3).max(21).default(7),
+  runs: z.number().int().min(3).max(mostRuns).default(7),
   timeout: z.number().int().min(1).max(180).default(45),
   build: command.optional(),
   test: command.optional(),

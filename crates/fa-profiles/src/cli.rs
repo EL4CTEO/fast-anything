@@ -10,13 +10,13 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "fast-anything",
-    bin_name = "fast-anything classic",
+    bin_name = "fast classic",
     version = concat!(env!("CARGO_PKG_VERSION"), " (classic 1.8.2 pipeline)"),
     about = "Find the slow 5% of your app, have your coding agent rewrite just that in Rust, and prove it still behaves the same.",
     arg_required_else_help = true
 )]
 #[command(
-    after_help = "One command:\n  fast-anything go --agent claude -- python app.py\n\nStep by step:\n  fast-anything scan -- python app.py\n  fast-anything port\n  fast-anything verify\n  fast-anything enable <id>\n  fast-anything bench"
+    after_help = "One command:\n  fast go --agent claude -- python app.py\n\nStep by step:\n  fast scan -- python app.py\n  fast port\n  fast verify\n  fast enable <id>\n  fast bench"
 )]
 pub(crate) struct Cli {
     /// Project folder (default: the current folder)
@@ -158,7 +158,7 @@ enum Cmd {
     },
     /// Write a shareable report (markdown + SVG card; the card needs a saved bench)
     Report {
-        /// Require on-device (ART) evidence from fast-anything import (it's included whenever there is some)
+        /// Require on-device (ART) evidence from fast import (it's included whenever there is some)
         #[arg(long)]
         include_android: bool,
     },
@@ -381,7 +381,7 @@ fn dispatch(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                     bail!("{agent} couldn't get {} right in {attempts} attempts", out.id);
                 }
                 if !json && !v.slower() && !v.too_cheap() {
-                    show::next(&format!("fast-anything enable {}", out.id));
+                    show::next(&format!("fast enable {}", out.id));
                 }
             } else if json {
                 show::json(&out)?;
@@ -421,7 +421,7 @@ fn dispatch(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                 if state::Ctx::open(root)?.state.ports.get(&id).is_some_and(|p| p.enabled) {
                     ui::ok(format!("{} is still switched on", ui::bold(&id)));
                 } else if !v.slower() && !v.too_cheap() {
-                    show::next(&format!("fast-anything enable {id}"));
+                    show::next(&format!("fast enable {id}"));
                 }
             }
             Ok(())
@@ -432,7 +432,7 @@ fn dispatch(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                 return show::json(&json!({ "enabled": id }));
             }
             ui::ok(format!("{} now runs in Rust", ui::bold(&id)));
-            show::next("fast-anything bench");
+            show::next("fast bench");
             Ok(())
         }
         Cmd::Disable { all: true, .. } => {
@@ -465,7 +465,7 @@ fn dispatch(cmd: Cmd, root: &Path, json: bool) -> Result<()> {
                 show::json(&out)
             } else {
                 show::bench(&out);
-                show::next("fast-anything report");
+                show::next("fast report");
                 Ok(())
             }
         }

@@ -5,7 +5,8 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, cpSync } from 'node:fs';
 import { Engine } from '../dist/engine.js';
-import { coverage, language, languageInfo } from '../dist/languages.js';
+import { coverage, integrate, language, languageInfo } from '../dist/languages.js';
+import { git } from '../dist/workspace.js';
 import { indexedCollection } from '../dist/collections.js';
 import { advise, question } from '../dist/advisor.js';
 import { targets } from '../dist/planner.js';
@@ -49,11 +50,251 @@ test('source support matrix distinguishes installed launchers, profiles, automat
     assert.equal(row.replay, replay);
     assert.deepEqual(row.onPath, []);
   }
-  assert.equal(languageInfo('Rust', {})[0].profile, 'optional');
+  assert.equal(languageInfo('Rust', {})[0].profile, 'builtin');
   assert.equal(languageInfo('Zig', {})[0].profile, 'custom');
-  assert.equal(languageInfo('Go', {})[0].profile, 'optional');
+  assert.equal(languageInfo('Go', {})[0].profile, 'builtin');
   assert.deepEqual(languageInfo('d', { ldc2: 'yes' })[0].onPath, ['ldc2']);
   assert.throws(() => languageInfo('__proto__', {}), /unknown language/i);
+});
+test('function timers, Node components and call probes are independent capabilities', () => {
+  const rows = languageInfo(undefined, {});
+  const direct =
+    'python javascript typescript blood c cpp cuda csharp dart go java kotlin lua php powershell r ruby rust scala shell swift'
+      .split(' ')
+      .sort();
+  assert.deepEqual([...coverage.profile].sort(), direct);
+  assert.deepEqual(
+    rows
+      .filter((r) => r.profile === 'builtin')
+      .map((r) => r.language)
+      .sort(),
+    direct,
+  );
+  assert.deepEqual(
+    rows.filter((r) => r.profile === 'node').map((r) => r.language),
+    ['vue', 'svelte'],
+  );
+  const groups = new Map();
+  for (const row of rows) {
+    const key = row.profile + '/' + row.replay;
+    groups.set(key, (groups.get(key) ?? 0) + 1);
+  }
+  assert.deepEqual(Object.fromEntries(groups), {
+    'builtin/integrated': 3,
+    'builtin/automatic': 18,
+    'node/automatic': 2,
+    'custom/automatic': 27,
+    'custom/driver': 12,
+  });
+  assert.match(languageInfo('bash', {})[0].note, /Bash 5/);
+  assert.match(languageInfo('shell', {})[0].example, /-- bash app.sh/);
+  assert.match(languageInfo('cuda', {})[0].note, /host/);
+  assert.equal(languageInfo('luau', {})[0].profile, 'custom');
+  for (const id of ['vue', 'svelte']) assert.match(languageInfo(id, {})[0].note, /generated JavaScript/);
+});
+test('doctor and languages describe the same support as the README', () => {
+  const [doctor, languages] = ['doctor', 'languages'].map((action) => {
+    const proc = spawnSync(process.execPath, [resolve('dist/cli.js'), action, '--json'], {
+      encoding: 'utf8',
+      cwd: home,
+      timeout: 30000,
+      windowsHide: true,
+    });
+    assert.equal(proc.status, 0, proc.stderr || proc.stdout);
+    return JSON.parse(proc.stdout);
+  });
+  assert.deepEqual(doctor.support, languages.support);
+  assert.deepEqual(doctor.languageSupport, languages.languageSupport);
+  for (const view of [doctor, languages]) {
+    assert.match(view.message, /Built-in function profiling for 21 source families/);
+    assert.match(view.message, /Rust.*Dart.*Lua.*Scala.*Bash/);
+    assert.match(view.message, /Vue and Svelte/);
+  }
+  const readme = readFileSync(resolve('README.md'), 'utf8')
+    .split('## Supported languages')[1]
+    .split('\n## ')[0];
+  const counts = [...readme.matchAll(/^\| \*\*(\d+)\*\*/gm)].map((m) => Number(m[1]));
+  assert.deepEqual(counts, [3, 18, 2, 27, 12]);
+  assert.equal(
+    counts.reduce((sum, n) => sum + n, 0),
+    languages.languageSupport.length,
+  );
+  assert.ok(readme.includes('function profiling for ' + coverage.profile.length));
+  assert.ok(
+    readme.includes('check calls in **' + (coverage.replay.length + coverage.callProbes.length) + '**'),
+  );
+});
+test('profile paths match only tracked, unprotected files after normalization', () => {
+  const root = join(home, 'tracked');
+  mkdirSync(join(root, 'src'), { recursive: true });
+  for (const file of ['app.foo', 'ignored.foo', 'app.test.foo'])
+    writeFileSync(join(root, 'src', file), 'code');
+  git(root, ['init', '-q', '--template=']);
+  git(root, ['add', '--', 'src/app.foo', 'src/app.test.foo']);
+  const scan = {
+    level: 'workload',
+    notes: [],
+    seconds: 1,
+    functions: [
+      { file: join(root, 'src', 'app.foo'), name: 'first', line: 2, self: 0.4 },
+      { file: '.\\src\\app.foo', name: 'second', line: 7, self: 0.3 },
+      { file: 'src/ignored.foo', name: 'untracked', self: 0.1 },
+      { file: 'src/app.test.foo', name: 'protected', self: 0.1 },
+      { file: 'app.foo', name: 'same name', self: 0.1 },
+    ],
+  };
+  integrate(scan, root);
+  assert.equal(scan.symbols, 2);
+  assert.deepEqual(
+    scan.hot.map((h) => h.symbol),
+    [
+      { file: 'src/app.foo', name: 'first', line: 2 },
+      { file: 'src/app.foo', name: 'second', line: 7 },
+    ],
+  );
+});
+test('a command or profile can name a binary without making it an edit target', () => {
+  const root = join(home, 'binary');
+  mkdirSync(root);
+  git(root, ['init', '-q', '--template=']);
+  const binary = Buffer.from('MZ\x01\x00machine code');
+  const scan = (profileArgv, functions = [], focus) => {
+    const data = { level: 'workload', seconds: 1, notes: [], profileArgv, functions };
+    integrate(data, root, undefined, focus);
+    return data;
+  };
+  for (const file of ['app.exe', 'program']) writeFileSync(join(root, file), binary);
+  git(root, ['add', '--', 'app.exe', 'program']);
+  for (const file of ['app.exe', 'program']) {
+    const result = scan(['./' + file], [{ file, name: 'main', self: 0.6 }]);
+    assert.equal(result.level, 'workload');
+    assert.equal(result.files, 0);
+    assert.deepEqual(result.hot, []);
+    assert.deepEqual(result.languages, []);
+  }
+  writeFileSync(join(root, 'driver'), '#!/bin/sh\necho ok\n');
+  writeFileSync(join(root, 'bad.js'), binary);
+  git(root, ['add', '--', 'driver', 'bad.js']);
+  assert.deepEqual(scan(['./app.exe'], [], 'bad.js').hot, []);
+  assert.deepEqual(
+    scan(['./program', 'driver']).hot.map((row) => row.symbol.file),
+    ['driver'],
+  );
+});
+test('a same-named overload never inherits another definition’s slow pattern', () => {
+  const root = join(home, 'overloads');
+  mkdirSync(root);
+  writeFileSync(join(root, 'app.foo'), 'code');
+  git(root, ['init', '-q', '--template=']);
+  git(root, ['add', 'app.foo']);
+  const row = { file: 'app.foo', name: 'compute', self: 0.3 };
+  const scan = {
+    level: 'workload',
+    notes: [],
+    seconds: 1,
+    functions: [
+      { ...row, line: 1, self: 0.4 },
+      { ...row, line: 20, smells: [{ kind: 'nested-loop', line: 23, detail: 'quadratic' }] },
+    ],
+  };
+  integrate(scan, root);
+  assert.equal(scan.issues[0].targets[0].line, 1);
+  assert.equal(scan.issues[0].kind, 'hot-compute');
+  assert.equal(scan.issues[0].locations, undefined);
+  assert.equal(scan.issues[1].targets[0].line, 20);
+  assert.equal(scan.issues[1].kind, 'nested-loop');
+  assert.equal(scan.issues[1].locations[0].line, 23);
+});
+test('a function whose work is spread below it stays listed after the forty heaviest', () => {
+  const root = join(home, 'spread-work');
+  mkdirSync(root);
+  writeFileSync(join(root, 'app.foo'), 'code');
+  git(root, ['init', '-q', '--template=']);
+  git(root, ['add', '--', 'app.foo']);
+  const leaf = (_, i) => ({ file: 'app.foo', name: 'leaf::' + i, line: i + 1, self: 1 - i / 100 });
+  const scan = {
+    level: 'workload',
+    notes: [],
+    seconds: 40,
+    functions: [
+      ...Array.from({ length: 50 }, leaf),
+      { file: 'app.foo', name: 'plain', line: 60, self: 0, total: 30 },
+      { file: 'app.foo', name: 'publish', line: 70, self: 0, total: 30, spans: true },
+    ],
+  };
+  integrate(scan, root);
+  assert.equal(scan.hot.length, 41);
+  assert.equal(scan.hot[0].symbol.name, 'leaf::0');
+  assert.equal(scan.hot.at(-1).symbol.name, 'publish');
+  assert.equal(scan.hot.at(-1).total, 30);
+});
+test('custom profile rows distinguish a zero count from an unmeasured one', () => {
+  const root = join(home, 'call-counts');
+  mkdirSync(root);
+  writeFileSync(join(root, 'app.foo'), 'code');
+  git(root, ['init', '-q', '--template=']);
+  git(root, ['add', '--', 'app.foo']);
+  const scan = {
+    level: 'workload',
+    notes: [],
+    seconds: 1,
+    functions: [
+      { file: 'app.foo', name: 'measured', self: 0.4, calls: 3 },
+      { file: 'app.foo', name: 'zero', self: 0.3, calls: 0 },
+      { file: 'app.foo', name: 'sampled', self: 0.2 },
+      { file: 'app.foo', name: 'unknown', self: 0.1, calls: null },
+    ],
+  };
+  integrate(scan, root);
+  assert.deepEqual(
+    scan.hot.map((row) => row.calls),
+    [3, 0, null, null],
+  );
+  assert.deepEqual(
+    scan.issues.map((issue) => issue.evidence),
+    [[{ label: 'calls', value: '3' }], [{ label: 'calls', value: '0' }], [], []],
+  );
+});
+test('a profile of a later C++ overload cannot inherit the first definition’s loops', async () => {
+  const root = join(home, 'overload-map');
+  mkdirSync(root);
+  writeFileSync(
+    join(root, 'math.cpp'),
+    `int compute(int a[], int b[], int n, int m) {
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < m; j++) total += a[i] == b[j];
+    }
+    return total;
+}
+double compute(double n) {
+    return n + 1;
+}
+`,
+  );
+  const profile = JSON.stringify({
+    functions: [
+      { file: 'math.cpp', name: 'compute', line: 8, self: 0.4, share: 0.4 },
+      { file: 'math.cpp', name: 'compute', line: 1, self: 0.3, share: 0.3 },
+    ],
+  });
+  const { scan } = await new Engine(root).execute('scan', {
+    argv: ['node', '-e', 'console.log(42)'],
+    profileCommand: [
+      '@json',
+      'node',
+      '-e',
+      'process.stdin.resume(); console.log(' + JSON.stringify(profile) + ')',
+    ],
+  });
+  assert.deepEqual(
+    scan.issues.map((issue) => [issue.targets[0].line, issue.kind]),
+    [
+      [8, 'hot-compute'],
+      [1, 'nested-loop'],
+    ],
+  );
+  assert.equal(scan.issues[0].locations, undefined);
 });
 test('a configured profiling command attributes a separate timed executable, and --whole bypasses it', async () => {
   const root = join(home, 'configured-profile');
@@ -81,28 +322,6 @@ test('a configured profiling command attributes a separate timed executable, and
   assert.equal(whole.scan.level, 'workload');
   assert.equal(whole.scan.callReplay, undefined);
 });
-test(
-  'the Windows batch example runs when the current folder is hidden from cmd.exe',
-  { skip: process.platform === 'win32' ? false : 'Requires Windows cmd.exe' },
-  () => {
-    const [row] = languageInfo('batch', {});
-    const argv = row.example.split(' -- ')[1].split(' ');
-    assert.equal(argv[0], 'cmd.exe');
-    // Windows can be configured to leave the current folder out of the search path.
-    const run = spawnSync(argv[0], argv.slice(1), {
-      cwd: resolve('examples/v4-batch'),
-      env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' },
-      input: 'IT-0421\n',
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 10000,
-    });
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(run.stdout.trim(), 'IT');
-    const doc = readFileSync(resolve('docs/calls-command.md'), 'utf8');
-    assert.ok(doc.includes('-- ' + argv.join(' ')), 'the guide shows the same command');
-  },
-);
 test('advice can reorder eligible strategies but never add a command or change scope', () => {
   const p = {
     mode: 'auto',
@@ -171,59 +390,6 @@ test('source recognition, editable languages and bounded local edits', () => {
       1000,
   );
 });
-test('indexedCollection edits the focused function when an earlier function has the same loop', () => {
-  const source = `def earlier(values)
-  seen = []
-  values.each do |value|
-    seen << value unless seen.include?(value)
-  end
-  seen
-end
-
-def focused(values)
-  seen = []
-  values.each do |value|
-    seen << value unless seen.include?(value)
-  end
-  seen
-end
-`;
-  const a = { focus: { name: 'focused', line: 9, file: 'main.rb' } };
-  const result = indexedCollection(source, a);
-  assert.ok(result);
-  const split = result.indexOf('def focused');
-  assert.match(result.slice(0, split), /def earlier\(values\)\n  seen = \[\]/);
-  assert.match(result.slice(split), /return values\.uniq/);
-});
-test('qualified focus names match the last segment and the nearest repeated loop', () => {
-  const swift = `func uniqueCount(_ ids: [Int]) -> Int { var seen = [Int]() for x in ids where !seen.contains(x) { seen.append(x) } return seen.count }\n`;
-  const swiftResult = indexedCollection(swift, {
-    focus: { name: 'A.uniqueCount', line: 1, file: 'main.swift' },
-  });
-  assert.ok(swiftResult);
-  assert.match(swiftResult, /return Set\(ids\)\.count/);
-
-  const cppFn = `int unique_count(const std::vector<int>& ids) { std::vector<int> seen; for (int id : ids) { bool found = false; for (int prior : seen) if (prior == id) { found = true; break; } if (!found) seen.push_back(id); } return static_cast<int>(seen.size()); }`;
-  const cpp = `${cppFn}\n${cppFn}\n`;
-  const cppResult = indexedCollection(cpp, {
-    focus: { name: 'fast.unique_count', line: 2, file: 'main.cpp' },
-  });
-  assert.ok(cppResult);
-  const cppBody = cppResult.replace(/^#include <unordered_set>\n/, '');
-  const cppSplit = cppBody.indexOf('\n');
-  assert.match(cppBody.slice(0, cppSplit), /std::vector<int> seen/);
-  assert.match(cppBody.slice(cppSplit), /std::unordered_set<int>/);
-
-  const rustFn = `fn unique_count(ids: &[i32]) -> usize { let mut seen = Vec::new(); for x in ids { if !seen.contains(x) { seen.push(*x); } } seen.len() }`;
-  const rust = `${rustFn}\n${rustFn}\n`;
-  const rustResult = indexedCollection(rust, {
-    focus: { name: 'fast::unique_count', line: 2, file: 'main.rs' },
-  });
-  assert.ok(rustResult);
-  const rustSplit = rustResult.indexOf('\n');
-  assert.match(rustResult.slice(0, rustSplit), /Vec::new/);
-  assert.match(rustResult.slice(rustSplit), /HashSet/);
-});
 test('an arbitrary runtime needs observable results, and a wrong answer never reaches timing', async () => {
   const root = join(home, 'foreign');
   mkdirSync(root);
@@ -271,23 +437,42 @@ test('Rust sources build outside the timed command and retain workload-only evid
   assert.equal(verdict.timing.samples.base.length, 3);
   assert.match(readFileSync(r.report, 'utf8'), /No per-call replay/);
 });
-test('a Cargo project is timed by function and its sources stay as they were', async (t) => {
+test('a named Cargo workload times functions and leaves the manifest, lock and sources untouched', async (t) => {
   if (spawnSync('cargo', ['--version'], { stdio: 'ignore' }).status !== 0)
     return t.skip('cargo is not installed');
   const root = join(home, 'cargo');
-  cpSync(resolve('examples/rust-cargo'), root, { recursive: true });
-  const before = readFileSync(join(root, 'src/main.rs'), 'utf8');
-  const e = new Engine(root);
-  const { scan } = await e.execute('scan', { argv: ['cargo', 'run', '--release', '--quiet'] });
+  cpSync(resolve('examples/rust-cargo'), root, {
+    recursive: true,
+    filter: (path) => !path.endsWith('target'),
+  });
+  const contents = () =>
+    ['Cargo.toml', 'Cargo.lock', 'src/main.rs'].map((file) => readFileSync(join(root, file)));
+  const before = contents();
+  const { scan } = await new Engine(root).execute('scan', { workload: 'catalog' });
   assert.equal(scan.level, 'profile', scan.notes.join('\n'));
   assert.ok(scan.languages.includes('rust'));
-  assert.deepEqual(
-    [scan.hot[0].symbol.file, scan.hot[0].symbol.name, scan.hot[0].calls],
-    ['src/main.rs', 'unique_count', 1],
-  );
-  assert.ok(scan.hot[0].self > 0 && scan.hot[0].share > 0);
-  assert.equal(readFileSync(join(root, 'src/main.rs'), 'utf8'), before);
-  assert.ok(!readFileSync(join(root, 'Cargo.toml'), 'utf8').includes('fa_prof_rt'));
+  const [hot] = scan.hot;
+  assert.deepEqual([hot.symbol.file, hot.symbol.name], ['src/main.rs', 'unique_count']);
+  assert.ok(hot.self > 0 && hot.share > 0);
+  assert.equal(scan.callReplay?.adapter, 'rust', scan.notes.join('\n'));
+  assert.equal(scan.callReplay.recorded, 1);
+  assert.equal(scan.callReplay.target.name, 'unique_count');
+  assert.deepEqual(contents(), before);
+  assert.ok(!existsSync(join(root, 'target')));
+});
+test('a program the project builds with rustc gets a function profile, and the project is left as it was', async () => {
+  const root = join(home, 'rustc profile');
+  cpSync(resolve('examples/rust'), root, { recursive: true });
+  const before = readFileSync(join(root, 'main.rs'), 'utf8');
+  // run = ["./catalog"], build = ["rustc", "-O", "main.rs", "-o", "catalog"]: neither is `cargo run`
+  // nor a path under target/, and the profiler used to answer "no function profiler for catalog".
+  const r = await new Engine(root).execute('scan', {});
+  assert.equal(r.scan.level, 'profile', JSON.stringify(r.scan.notes));
+  const hot = r.scan.hot.find((h) => h.symbol.name === 'unique_count');
+  assert.ok(hot && hot.share > 0 && hot.symbol.file === 'main.rs', JSON.stringify(r.scan.hot));
+  assert.ok(!r.scan.notes.some((note) => /no function profiler/.test(note)), JSON.stringify(r.scan.notes));
+  assert.equal(readFileSync(join(root, 'main.rs'), 'utf8'), before);
+  assert.ok(!existsSync(join(root, 'catalog')) && !existsSync(join(root, 'catalog.exe')));
 });
 test('custom collector can profile a new source language and cannot nominate a file outside the snapshot', async () => {
   const root = join(home, 'plugin');
@@ -317,4 +502,28 @@ test('custom collector can profile a new source language and cannot nominate a f
   );
   const plan = await e.execute('plan', { mode: 'native' });
   assert.equal(plan.plan.choices[0].language, 'foo');
+});
+
+test('unattributed whole-command scans do not propose unrelated files outside a bounded project', () => {
+  const root = join(home, 'unattributed');
+  mkdirSync(root);
+  for (let i = 0; i < 42; i++) writeFileSync(join(root, 'module' + i + '.js'), 'for(;;)break;');
+  git(root, ['init', '-q', '--template=']);
+  git(root, ['add', '--', '.']);
+  const bare = () => ({ level: 'workload', notes: [], seconds: 1, profileArgv: ['node', 'module0.js'] });
+  const noEvidence = bare();
+  integrate(noEvidence, root);
+  assert.equal(noEvidence.files, 42);
+  assert.deepEqual(noEvidence.hot, []);
+  assert.match(noEvidence.notes.join(' '), /--focus/);
+  const focused = bare();
+  integrate(focused, root, undefined, './module41.js::parse');
+  assert.deepEqual(
+    focused.hot.map((h) => h.symbol.file),
+    ['module41.js'],
+  );
+  const measured = { ...bare(), functions: [{ file: 'module25.js', line: 1, self: 0.35, name: 'parse' }] };
+  integrate(measured, root);
+  assert.equal(measured.hot[0].symbol.name, 'parse');
+  assert.equal(measured.level, 'profile');
 });

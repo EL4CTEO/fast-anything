@@ -12,7 +12,8 @@ pub(crate) fn scripts_only(text: &str) -> String {
             continue;
         }
         let tag = ["script", "style"].into_iter().find(|name| {
-            rest[1..].starts_with(name) && matches!(rest.as_bytes().get(name.len() + 1), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
+            rest[1..].starts_with(name)
+                && matches!(rest.as_bytes().get(name.len() + 1), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'))
         });
         let Some(tag) = tag else {
             at = found + 1;

@@ -1,10 +1,128 @@
 use super::Project;
-use crate::{Built, CacheStatus, IndexOptions, Scope, build_cached};
+use crate::{Built, CacheStatus, IndexOptions, Scope, build_cached, build_cached_with};
 use fa_core::NoProgress;
+use fa_core::progress::{ProgressEvent, Recorded};
 use std::fs;
 
 fn scan(p: &Project, home: &Project, scope: Scope<'_>) -> (Built, CacheStatus) {
     build_cached(p.root(), &IndexOptions::default(), home.root(), &NoProgress, scope).expect("scan")
+}
+
+#[test]
+fn changes_to_the_complete_selection_force_relinking() {
+    let (p, home) = (Project::new(), Project::new());
+    p.write("app.py", "from source import helper\ndef run(): return helper()\n");
+    p.write("source.py", "def helper(): return 1\n");
+    let all = IndexOptions::default();
+    let filtered = IndexOptions { exclude: vec!["source.py".into()], ..IndexOptions::default() };
+    let check = |opts: &IndexOptions, expect_link: bool| {
+        let progress = Recorded::default();
+        let (built, _) = build_cached(p.root(), opts, home.root(), &progress, Scope::Full).unwrap();
+        let linked = progress.events().contains(&ProgressEvent::Detail("connecting imports and calls".into()));
+        assert_eq!(linked, expect_link);
+        let fresh = crate::build(p.root(), opts, &Default::default(), &NoProgress).unwrap();
+        assert_eq!(built.graph, fresh.graph);
+        built
+    };
+    check(&all, true);
+    let unchanged = check(&all, false);
+    assert_eq!(unchanged.graph.callees("app.py::run"), ["source.py::helper"]);
+    assert_eq!(unchanged.report.files_reused, 2);
+
+    // Neither the caller nor its imports changed, only discovery.
+    let removed = check(&filtered, true);
+    assert!(removed.changed.is_empty());
+    assert_eq!(removed.removed, ["source.py"]);
+    assert!(check(&filtered, false).graph.callees("app.py::run").is_empty());
+    assert_eq!(check(&all, true).changed, ["source.py"]);
+    p.write("source.py", "def renamed(): return 1\n");
+    assert_eq!(check(&all, true).changed, ["source.py"]);
+    assert!(check(&all, false).graph.callees("app.py::run").is_empty());
+}
+
+#[test]
+fn repeated_body_edits_only_reuse_edges_while_every_resolver_input_matches() {
+    let (p, home) = (Project::new(), Project::new());
+    let check = |changed: &[&str], expect_link: bool| {
+        let progress = Recorded::default();
+        let (built, _) = build_cached(p.root(), &IndexOptions::default(), home.root(), &progress, Scope::Full).unwrap();
+        let linked = progress.events().contains(&ProgressEvent::Detail("connecting imports and calls".into()));
+        assert_eq!(linked, expect_link, "{changed:?}");
+        assert_eq!(built.changed, changed);
+        let fresh = p.build();
+        assert_eq!(built.graph, fresh.graph);
+        assert_eq!(scan(&p, &home, Scope::Full).0.graph, fresh.graph, "cache persisted every edit");
+        built.graph
+    };
+    let edit = |constant: u8, alias: &str| {
+        p.write("api.ts", &format!(
+            "import {{ inc }} from './math';\nfunction inner() {{ return inc({constant}); }}\nexport {{ inner as {alias} }};\n"
+        ));
+    };
+    p.write("main.ts", "import { run } from './api'; export function main() { run(); }");
+    p.write("math.ts", "export function inc(n: number) { return n + 1; }");
+    edit(1, "run");
+    let first = check(&["api.ts", "main.ts", "math.ts"], true);
+    for n in 2..5 {
+        edit(n, "run");
+        let next = check(&["api.ts"], false);
+        assert_ne!(next.files[0].symbols[0].body_hash, first.files[0].symbols[0].body_hash);
+        assert_eq!(next.callees("api.ts::inner"), ["math.ts::inc"]);
+    }
+    // Same definition, different alias in private facts.
+    edit(4, "act");
+    assert!(check(&["api.ts"], true).callees("main.ts::main").is_empty());
+    edit(5, "run");
+    assert_eq!(check(&["api.ts"], true).callees("main.ts::main"), ["api.ts::inner"]);
+    // An individually reusable edit must lose its edge when another file changes.
+    edit(6, "run");
+    p.write("math.ts", "export function add(n: number) { return n + 1; }");
+    assert!(check(&["api.ts", "math.ts"], true).callees("api.ts::inner").is_empty());
+    edit(7, "run");
+    assert!(check(&["api.ts"], false).callees("api.ts::inner").is_empty());
+    edit(8, "run");
+    p.write("math.ts", "export function add(n: number) { return n + 2; }");
+    check(&["api.ts", "math.ts"], false);
+}
+
+#[test]
+fn a_deep_star_collision_cannot_make_a_shorter_alias_look_unique_after_edits() {
+    let (p, home) = (Project::new(), Project::new());
+    let check = |expected: &[&str]| {
+        let cached = scan(&p, &home, Scope::Full).0;
+        let fresh = p.build();
+        assert_eq!(cached.graph, fresh.graph);
+        assert_eq!(scan(&p, &home, Scope::Full).0.graph, fresh.graph);
+        assert_eq!(fresh.graph.callees("use.ts::run"), expected);
+    };
+    p.write("use.ts", "import { helper } from './top'; export function run() { helper(); }");
+    p.write("a.ts", "function alpha(x: number) {} export { alpha as helper };");
+    p.write("b.ts", "function beta() {} export { beta as helper };");
+    p.write("top.ts", "export * from './a'; export * from './chain1';");
+    for i in 1..8 {
+        p.write(&format!("chain{i}.ts"), &format!("export * from './chain{}';", i + 1));
+    }
+    p.write("chain8.ts", "export * from './b';");
+    check(&[]); // The conflicting export is just beyond the depth limit.
+    p.write("chain7.ts", "export * from './b';");
+    check(&[]);
+    p.write("chain7.ts", "export * from './a';");
+    check(&["a.ts::alpha"]);
+    p.write("a.ts", "function alpha(x: string) {} export { alpha as helper };");
+    check(&["a.ts::alpha"]);
+    fs::remove_file(p.root().join("a.ts")).unwrap();
+    check(&[]);
+}
+
+#[test]
+fn a_caller_supplied_graph_cannot_vouch_for_its_edges() {
+    let p = Project::new();
+    p.write("a.py", "def f(): pass\ndef g(): f()\n");
+    let mut previous = p.build().graph;
+    previous.files[0].symbols[1].calls[0].resolved = Some("old.py::gone".into());
+    let built = crate::build(p.root(), &IndexOptions::default(), &previous, &NoProgress).unwrap();
+    assert_eq!(built.report.files_reused, 1);
+    assert_eq!(built.graph.callees("a.py::g"), ["a.py::f"]);
 }
 
 #[test]
@@ -182,4 +300,87 @@ fn an_unsafe_or_unwritable_cache_never_prevents_a_scan() {
     }
     assert!(!p.root().join("index-full.faidx").exists());
     assert!(home.root().join("index-full.faidx").is_dir());
+}
+
+/// Vouches for the files of a project with contents kept apart from it, and remembers what was asked.
+struct Vouched {
+    files: std::collections::BTreeMap<String, String>,
+    fail_after: usize,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::Contents for Vouched {
+    fn id(&self, path: &str) -> Option<&str> {
+        self.files.get(path).map(String::as_str)
+    }
+    fn read(&self, ids: &[&str], each: &mut dyn FnMut(Vec<u8>) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        for (n, id) in ids.iter().enumerate() {
+            anyhow::ensure!(n < self.fail_after, "no more");
+            self.asked.lock().unwrap().push(id.to_string());
+            // The name of the bytes tells them apart here: "7" is `def f7(): return 7`.
+            each(format!("def f{id}(): return {id}\n").into_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn known_contents_replace_reads_and_an_unknown_or_changed_file_is_still_read() {
+    let (home, p) = (Project::new(), Project::new());
+    let mut known = Vouched { files: Default::default(), fail_after: usize::MAX, asked: Default::default() };
+    for n in 0..40 {
+        p.write(&format!("m{n:02}.py"), &format!("def f{n}(): return {n}\n"));
+        known.files.insert(format!("m{n:02}.py"), n.to_string());
+    }
+    p.write("own.py", "def own(): return f1()\n");
+    let with = |known: &Vouched| {
+        build_cached_with(p.root(), &IndexOptions::default(), home.root(), &NoProgress, Scope::Full, Some(known))
+            .unwrap()
+    };
+    // The first contents come from the caller, the rest from the disk when that fails.
+    known.fail_after = 25;
+    let (cold, status) = with(&known);
+    assert_eq!((status, cold.report.files_parsed), (CacheStatus::Cold, 41));
+    assert_eq!(known.asked.lock().unwrap().len(), 25);
+    assert_eq!(cold.graph, p.build().graph, "the same map as from the disk");
+
+    // Nothing is read again: not from the caller, and not from the disk, which now disagrees.
+    known.asked.lock().unwrap().clear();
+    p.write("m03.py", "def other(): return 0\n");
+    let (warm, status) = with(&known);
+    assert_eq!((status, warm.report.files_reused), (CacheStatus::Warm, 41));
+    assert!(known.asked.lock().unwrap().is_empty());
+    assert_eq!(warm.graph, cold.graph);
+
+    // The caller no longer vouches for it, so the change is seen.
+    known.files.remove("m03.py");
+    let (changed, _) = with(&known);
+    assert_eq!(changed.changed, ["m03.py"]);
+    assert_eq!(changed.graph, p.build().graph);
+
+    // Another name for the bytes: the old index is not used, whatever the disk says.
+    known.files.insert("m05.py".into(), "55".into());
+    p.write("m05.py", "def f55(): return 55\n");
+    let (renamed, _) = with(&known);
+    assert_eq!(renamed.changed, ["m05.py"]);
+    assert_eq!(renamed.graph, p.build().graph);
+}
+
+#[test]
+fn a_map_made_from_the_disk_learns_the_names_of_the_contents() {
+    let (home, p) = (Project::new(), Project::new());
+    let mut known = Vouched { files: Default::default(), fail_after: 0, asked: Default::default() };
+    for n in 0..20 {
+        p.write(&format!("m{n:02}.py"), &format!("def f{n}(): return {n}\n"));
+        known.files.insert(format!("m{n:02}.py"), n.to_string());
+    }
+    scan(&p, &home, Scope::Full);
+    let with =
+        || build_cached_with(p.root(), &IndexOptions::default(), home.root(), &NoProgress, Scope::Full, Some(&known));
+    assert_eq!(with().unwrap().0.report.files_reused, 20);
+    // Proof that the names were kept: files that can no longer be parsed as they were are not looked at.
+    for n in 0..20 {
+        p.write(&format!("m{n:02}.py"), "changed = 1\n");
+    }
+    assert_eq!(with().unwrap().0.report.files_reused, 20);
 }

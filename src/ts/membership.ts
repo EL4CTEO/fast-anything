@@ -24,8 +24,11 @@ export function repeated(path: NodePath, within: NodePath) {
           'every',
           'find',
           'findIndex',
+          'findLast',
+          'findLastIndex',
           'flatMap',
           'reduce',
+          'reduceRight',
           'forEach',
           'sort',
           'toSorted',
@@ -99,9 +102,13 @@ function dense(node: t.Node | undefined | null, scope: NodePath): boolean {
   return ['filter', 'map', 'flatMap', 'slice'].includes(property.name) && dense(object, scope);
 }
 export function localName(unit: Unit, prefix: string) {
+  // Babel records decoded names across nested bindings and free references.
+  // An escaped identifier can shadow a generated local without spelling it out.
+  const program = unit.functions[0]?.path.scope.getProgramParent();
   let index = 0,
     local = prefix;
-  while (unit.text.includes(local)) local = prefix + ++index;
+  while (unit.text.includes(local) || program?.hasReference(local) || program?.hasGlobal(local))
+    local = prefix + ++index;
   return local;
 }
 export function indent(unit: Unit, pos: number) {
@@ -169,7 +176,9 @@ function proposed(
   const index = lookup.some((x) => x.op === 'indexOf');
   if (index && (writes.length || lookup.some((x) => x.op === 'includes') || p.scope.getBinding('Number')))
     return;
-  if (returned && !empty) return;
+  // A callback can be retained or suspended until after the caller has
+  // mutated the returned array. A private side index would then be stale.
+  if (returned && (!empty || uses.some(({ call }) => call.getFunctionParent() !== fn.path))) return;
   const changes: Update[] = [];
   const name = returned ? localName(unit, id.name + 'Index') : id.name;
   const nl = unit.text.includes('\r\n') ? '\r\n' : '\n';
@@ -230,6 +239,37 @@ function proposed(
   };
 }
 
+const unsafeMembership = new WeakMap<Unit, boolean>();
+const sensitive = new Set(['prototype', '__proto__', 'getPrototypeOf', 'eval', 'globalThis']);
+const builtins = new Set(['Set', 'Array', 'Object', 'Number', 'Symbol']);
+
+// Direct eval or a with scope can bypass binding analysis. Prototype
+// overrides elsewhere in the module can change either side of the edit.
+function unsafeEnvironment(unit: Unit, fn: NamedFunction) {
+  const cached = unsafeMembership.get(unit);
+  if (cached !== undefined) return cached;
+  const program = fn.path.scope.getProgramParent().path.node;
+  const unsafe = t.traverseFast(program, (n) => {
+    if (t.isWithStatement(n)) return t.traverseFast.stop;
+    if (t.isIdentifier(n) && sensitive.has(n.name)) return t.traverseFast.stop;
+    if (t.isStringLiteral(n) && sensitive.has(n.value)) return t.traverseFast.stop;
+    if (t.isAssignmentExpression(n) && t.isIdentifier(n.left) && builtins.has(n.left.name))
+      return t.traverseFast.stop;
+    if (!t.isMemberExpression(n) && !t.isOptionalMemberExpression(n)) return;
+    if (!t.isIdentifier(n.object)) return;
+    if (n.computed && builtins.has(n.object.name)) return t.traverseFast.stop;
+    if (
+      ['window', 'global', 'self'].includes(n.object.name) &&
+      (n.computed || (t.isIdentifier(n.property) && builtins.has(n.property.name)))
+    )
+      return t.traverseFast.stop;
+    if (n.object.name === 'Number' && t.isIdentifier(n.property, { name: 'isNaN' }))
+      return t.traverseFast.stop;
+  });
+  unsafeMembership.set(unit, unsafe);
+  return unsafe;
+}
+
 export function membership(unit: Unit, fn: NamedFunction) {
   const found: Patch[] = [];
   fn.path.traverse({
@@ -241,5 +281,5 @@ export function membership(unit: Unit, fn: NamedFunction) {
       if (solution) found.push(solution);
     },
   });
-  return found;
+  return found.length && unsafeEnvironment(unit, fn) ? [] : found;
 }

@@ -660,3 +660,40 @@ console.log(JSON.stringify(slowQuery()));
     let probe: f64 = report.functions.iter().filter(|f| f.file == "<fast-anything>").map(|f| f.self_s).sum();
     assert!(probe < query.self_s * 0.2, "the probe's own time is small beside it: {probe} against {}", query.self_s);
 }
+
+// ------------------------------------------------------------------ whose time a built-in is
+
+/// V8 charges a sample taken in frameless engine code (the loop behind `includes` called from optimized code) to the
+/// caller of the function that made the call. The probe gives those samples back, so the function that owns the
+/// cost is the one that shows it, and the module that only called it is not.
+#[test]
+fn time_in_a_built_in_goes_to_the_function_that_called_it_not_to_its_caller() {
+    let script = r#"
+function unique(n) {
+  const seen = [];
+  for (let i = 0; i < n * 2; i++) {
+    const v = (i * 2654435761) % (n * 16);
+    if (!seen.includes(v)) seen.push(v);
+  }
+  return seen.length;
+}
+const found = unique(12000);
+console.log(found);
+"#;
+    let p = Project::new(&[("dedupe.cjs", script)]);
+    let spec = p.spec(ProbeMode::Profile);
+    let out = p.run(&spec, &["dedupe.cjs"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let report = p.report(&spec);
+    let unique = function(&report, "dedupe.cjs", "unique");
+    let module = report.functions.iter().find(|f| f.file == "dedupe.cjs" && f.name == "(module)");
+    let outside = module.map_or(0.0, |f| f.self_s);
+    assert!(
+        unique.self_s > 0.05 && unique.self_s > 4.0 * outside,
+        "unique took {:.3} s of its own and the module {:.3} s",
+        unique.self_s,
+        outside
+    );
+    // The spacing of the samples is the one that was measured, not the one that was asked for.
+    assert!(report.interval_s > 0.0 && report.interval_s < 0.05, "{}", report.interval_s);
+}

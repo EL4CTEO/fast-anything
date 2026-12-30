@@ -90,37 +90,57 @@ fn printing_and_logging_in_a_loop_are_io_in_a_loop() {
 }
 
 #[test]
-fn a_log_right_before_leaving_the_function_is_not_io_in_a_loop() {
-    // Reported once per call of the function, however many items came before.
-    let f = js(
-        "function f(items) {\n  let n = 0;\n  for (const x of items) {\n    if (x < 0) {\n      console.error('negative', x);\n      throw new Error('negative');\n    }\n    n += x;\n  }\n  return n;\n}\n",
-    );
-    assert!(!has_smell(&f, "f", IoInLoop), "console.error then throw");
-    let g = js(
-        "function g(items) {\n  for (const x of items) {\n    if (x < 0) {\n      console.error('negative', x); // give up\n      return -1;\n    }\n  }\n  return 0;\n}\n",
-    );
-    assert!(!has_smell(&g, "g", IoInLoop), "console.error then return");
-    // Near misses: the log still runs once per item.
-    let h = js(
-        "function h(items) {\n  for (const x of items) {\n    if (x < 0) {\n      console.error('negative', x);\n      continue;\n    }\n  }\n}\n",
-    );
-    assert!(has_smell(&h, "h", IoInLoop), "continue keeps the loop going");
-    let k = js(
-        "function k(items) {\n  return items.map((x) => {\n    if (x < 0) {\n      console.error('negative', x);\n      return null;\n    }\n    return x;\n  });\n}\n",
-    );
-    assert!(has_smell(&k, "k", IoInLoop), "a return inside a callback only ends that item");
-    let m = js(
-        "function m(items) {\n  for (const x of items) {\n    try {\n      if (x < 0) {\n        console.error('negative', x);\n        throw new Error('negative');\n      }\n    } catch (e) {\n      continue;\n    }\n  }\n}\n",
-    );
-    assert!(has_smell(&m, "m", IoInLoop), "a handler inside the loop catches the throw");
-}
-
-#[test]
 fn io_in_a_loop() {
     let f = js(
         "const fs = require('fs');\nfunction f(paths) {\n  const out = [];\n  for (const p of paths) { out.push(fs.readFileSync(p, 'utf8')); }\n  return out;\n}\n",
     );
     assert!(has_smell(&f, "f", IoInLoop));
+}
+
+#[test]
+fn logging_on_a_way_out_of_the_loop_is_not_io_on_every_pass() {
+    // marked's blockTokens: the error path logs and stops, so the log runs once at most.
+    let silent = js(
+        "function f(src, opts) {\n  while (src) {\n    if (src.length > 3) {\n      if (opts.silent) {\n        console.error('Infinite loop');\n        break;\n      } else {\n        throw new Error('Infinite loop');\n      }\n    }\n    src = src.slice(1);\n  }\n}\n",
+    );
+    assert!(!has_smell(&silent, "f", IoInLoop), "a log followed by the break that ends the one loop");
+    let bail = js(
+        "const fs = require('fs');\nfunction f(paths) {\n  for (const p of paths) {\n    if (!p) {\n      fs.writeFileSync('log.txt', 'empty path');\n      return null;\n    }\n    use(p);\n  }\n}\n",
+    );
+    assert!(!has_smell(&bail, "f", IoInLoop), "a write followed by a return");
+    let raised = js(
+        "function f(items) {\n  for (const x of items) {\n    if (x < 0) {\n      throw new Error(read(x));\n    }\n    use(x);\n  }\n}\nconst fs = require('fs');\nfunction read(x) { return fs.readFileSync(String(x), 'utf8'); }\n",
+    );
+    assert!(!has_smell(&raised, "f", IoInLoop), "a call inside the thrown error");
+}
+
+#[test]
+fn logging_that_does_not_end_the_loop_is_still_io_in_a_loop() {
+    // the same calls, but the pass goes on afterwards
+    let goes_on = js(
+        "function f(items) {\n  for (const x of items) {\n    if (x < 0) {\n      console.error('negative', x);\n    }\n    use(x);\n  }\n}\n",
+    );
+    assert!(has_smell(&goes_on, "f", IoInLoop), "no exit after the log");
+    let skipped = js(
+        "function f(items) {\n  for (const x of items) {\n    if (x < 0) {\n      console.error('negative', x);\n      continue;\n    }\n    use(x);\n  }\n}\n",
+    );
+    assert!(has_smell(&skipped, "f", IoInLoop), "a continue starts the next pass");
+    let switched = js(
+        "function f(items) {\n  for (const x of items) {\n    switch (x.kind) {\n      case 'a':\n        console.log(x);\n        break;\n      default:\n        use(x);\n    }\n  }\n}\n",
+    );
+    assert!(has_smell(&switched, "f", IoInLoop), "a break inside a switch only ends the case");
+    let inner = js(
+        "function f(rows) {\n  for (const r of rows) {\n    for (const c of r) {\n      if (c < 0) {\n        console.error('bad', c);\n        break;\n      }\n    }\n  }\n}\n",
+    );
+    assert!(has_smell(&inner, "f", IoInLoop), "a break out of an inner loop leaves the outer one running");
+    let caught = js(
+        "function f(items) {\n  for (const x of items) {\n    try {\n      console.error('trying', x);\n      throw new Error('no');\n    } catch (e) {\n      use(e);\n    }\n  }\n}\n",
+    );
+    assert!(has_smell(&caught, "f", IoInLoop), "a throw that the loop itself catches");
+    let callback = js("function f(items) {\n  items.forEach((x) => {\n    console.log(x);\n    return;\n  });\n}\n");
+    assert!(has_smell(&callback, "f", IoInLoop), "a return in a callback ends one pass, not the loop");
+    let after = js("function f(items) {\n  for (const x of items) {\n    console.log(x);\n  }\n  return items;\n}\n");
+    assert!(has_smell(&after, "f", IoInLoop), "what follows the loop says nothing about its passes");
 }
 
 #[test]
@@ -277,4 +297,128 @@ fn a_js_method_with_no_parameters_that_calls_this_is_not_constant() {
         "function table() {\n  let t = 0;\n  for (let i = 0; i < 100; i++) { t += Math.sqrt(i); }\n  return t;\n}\n",
     );
     assert!(has_smell(&g, "table", RepeatedWork));
+}
+
+#[test]
+fn a_reducer_that_builds_a_string_concatenates_on_every_item() {
+    for body in [
+        "return p.reduce((out, x) => out + x + ',', '');",
+        "return p.reduce((out, x) => `${out}<li>${x}</li>`, '<ul>');",
+        "return p.reduce((out, x) => { out += x; return out; }, '');",
+        "return p.reduceRight((out, x) => (x.ok ? out.concat(x.name) : out), '');",
+        "return p.reduce(function (out, x) { return x + out; }, String(p.length));",
+        "const start = ''; return p.reduce((out, x) => out + x, start);",
+        "return _.reduce(p, (out, x) => out + x, '');",
+    ] {
+        let f = js(&format!("function f(p) {{\n  {body}\n}}\n"));
+        assert!(has_smell(&f, "f", StringConcatInLoop), "{body}");
+    }
+}
+
+#[test]
+fn a_reducer_that_adds_numbers_or_builds_a_list_is_not_string_concat() {
+    for body in [
+        "return p.reduce((n, x) => n + x, 0);",
+        "return p.reduce((n, x) => n + x.length, 0);",
+        "return p.reduce((n, x) => n + x);",
+        "return p.reduce((all, x) => all.concat(x), []);",
+        "return p.reduce((out, x) => (x > out.length ? x : out), '');",
+        "return p.reduce((out, x) => `${out}`, '') + p.join('');",
+        "let n = 0; for (const x of p) { n = n + x + 1; } const out = p.reduce((a, x) => a, ''); return n + out;",
+    ] {
+        let f = js(&format!("function f(p) {{\n  {body}\n}}\n"));
+        assert!(!has_smell(&f, "f", StringConcatInLoop), "{body}");
+    }
+}
+
+#[test]
+fn every_way_of_adding_to_a_string_in_a_loop_is_seen() {
+    for (start, step) in [
+        ("''", "s = s + x + ',';"),
+        ("''", "s = x + s;"),
+        ("''", "s = `${s}${x}`;"),
+        ("''", "s = s.concat(x);"),
+        ("''", "s = x ? s + x : s;"),
+        ("p.join(',')", "s += x;"),
+        ("p.title + '\\n'", "s += x;"),
+        ("p.title.trim()", "s += x;"),
+    ] {
+        let f =
+            js(&format!("function f(p) {{\n  let s = {start};\n  for (const x of p) {{ {step} }}\n  return s;\n}}\n"));
+        assert!(has_smell(&f, "f", StringConcatInLoop), "{start} {step}");
+    }
+}
+
+#[test]
+fn a_string_is_followed_through_one_other_name() {
+    for text in [
+        "function f(p) {\n  const empty = '';\n  let s = empty;\n  p.forEach((x) => {\n    s += x;\n  });\n  return s;\n}\n",
+        "const HEAD = '<ul>';\nfunction f(p) {\n  let s = HEAD;\n  for (const x of p) { s += x; }\n  return s;\n}\n",
+        "let buf = '';\nfunction f(p) {\n  for (const x of p) { buf += x; }\n}\n",
+    ] {
+        assert!(has_smell(&js(text), "f", StringConcatInLoop), "{text}");
+    }
+}
+
+#[test]
+fn a_value_made_from_itself_or_a_number_does_not_start_a_string() {
+    for text in [
+        // Changing the string inside the loop does not make it a new one each pass.
+        "function f(p) {\n  const total = 0;\n  let n = total;\n  for (const x of p) { n += x; }\n  return n;\n}\n",
+        "function f(p) {\n  let out = [];\n  for (const x of p) { out = out.concat(x); }\n  return out;\n}\n",
+        "let n = 0;\nfunction f(p) {\n  for (const x of p) { n += x; }\n}\n",
+        "const HEAD = '';\nfunction f(p) {\n  let HEAD = 0;\n  for (const x of p) { HEAD += x; }\n  return HEAD;\n}\n",
+        "function f(p) {\n  for (const x of p) {\n    let s = x.trim();\n    s += '!';\n    x.out = s;\n  }\n}\n",
+    ] {
+        assert!(!has_smell(&js(text), "f", StringConcatInLoop), "{text}");
+    }
+    let f = js(
+        "function f(p) {\n  let s = '';\n  for (const x of p) {\n    s += x;\n    s = s.trim();\n  }\n  return s;\n}\n",
+    );
+    assert!(has_smell(&f, "f", StringConcatInLoop), "trimming the string does not start it over");
+}
+
+#[test]
+fn searching_a_string_or_a_set_under_another_name_is_not_a_list_search() {
+    for text in [
+        "function f(words, line) {\n  const hay = line.toLowerCase();\n  return words.some((w) => hay.includes(w));\n}\n",
+        "function f(words, parts) {\n  const hay = parts.join(' ');\n  return words.filter((w) => hay.includes(w));\n}\n",
+        "function f(words) {\n  const text = 'abc';\n  const hay = text;\n  return words.filter((w) => hay.includes(w));\n}\n",
+        "function f(items, ids) {\n  const known = new Set(ids);\n  const s = known;\n  return items.filter((x) => s.includes(x));\n}\n",
+    ] {
+        assert!(!has_smell(&js(text), "f", LinearSearchInLoop), "{text}");
+    }
+    let f = js(
+        "function f(items, ids) {\n  const list = [...ids];\n  const s = list;\n  return items.filter((x) => s.includes(x));\n}\n",
+    );
+    assert!(has_smell(&f, "f", LinearSearchInLoop), "another name for a list is still a list");
+}
+
+#[test]
+fn a_built_in_passed_to_an_iterator_runs_once_per_item() {
+    for (body, kind) in [
+        ("return p.map(JSON.parse);", SerializeInLoop),
+        ("p.forEach(JSON.stringify);", SerializeInLoop),
+        ("const parse = JSON.parse; return p.map((x) => parse(x));", SerializeInLoop),
+        ("const parse = JSON.parse; return p.map(parse);", SerializeInLoop),
+        ("return p.map(structuredClone);", DeepCopyInLoop),
+        ("const Pattern = RegExp; return p.filter((x) => new Pattern('^a').test(x));", RegexCompileInLoop),
+    ] {
+        let f = js(&format!("function f(p) {{\n  {body}\n}}\n"));
+        assert!(has_smell(&f, "f", kind), "{body}");
+    }
+}
+
+#[test]
+fn a_built_in_outside_a_loop_or_a_method_of_ones_own_is_not_one() {
+    for body in [
+        "return JSON.parse(p);",
+        "const parse = JSON.parse; return parse(p);",
+        "return p.map(this.parse);",
+        "return p.find(JSON.parse);",
+        "let parse = JSON.parse; parse = Number; return p.map((x) => parse(x));",
+    ] {
+        let f = js(&format!("function f(p) {{\n  {body}\n}}\n"));
+        assert!(!has_smell(&f, "f", SerializeInLoop), "{body}");
+    }
 }

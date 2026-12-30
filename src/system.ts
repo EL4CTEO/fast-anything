@@ -1,17 +1,9 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { commandPrompt, customEditorPath, toolPath } from './tool-path.js';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import {
-  chmodSync,
-  existsSync,
-  readFileSync,
-  mkdirSync,
-  renameSync,
-  statSync,
-  lstatSync,
-  writeFileSync,
-} from 'node:fs';
+import { chmodSync, existsSync, readFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, extname, join, isAbsolute } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { stopTree } from './process-tree.js';
@@ -55,87 +47,45 @@ export const read = <T>(path: string): T => JSON.parse(readFileSync(path, 'utf8'
 export const clean = (str: string) =>
   str.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
 export const errorText = (e: unknown) => clean(e instanceof Error ? e.message : String(e));
-const toolName = /^[A-Za-z0-9_][A-Za-z0-9_+.-]*$/;
-const winExts = ['.com', '.exe', '.bat', '.cmd'];
-export const toolVersionArgs = (name: string) =>
-  name === 'go' || name === 'zig'
-    ? ['version']
-    : name === 'lua'
-      ? ['-v']
-      : name === 'kotlinc'
-        ? ['-version']
-        : ['--version'];
-const envVal = (env: NodeJS.ProcessEnv, key: string) =>
-  env[key] ?? Object.entries(env).find(([k, v]) => k.toLowerCase() === key.toLowerCase() && v)?.[1];
-function resolveWindowsTool(name: string, env: NodeJS.ProcessEnv): string | null {
-  const split = (s = '') => s.split(';').flatMap((x) => ((x = x.trim().replace(/^"|"$/g, '')) ? [x] : []));
-  const pe = split(envVal(env, 'PATHEXT')).map((e) => e.toLowerCase());
-  const exts = winExts.some((e) => name.toLowerCase().endsWith(e))
-    ? ['']
-    : [...new Set([...pe.filter((e) => winExts.includes(e)), ...winExts])];
-  // A relative PATH entry such as "." would point into the project being measured.
-  for (const dir of split(envVal(env, 'PATH')).filter((d) => isAbsolute(d)))
-    for (const ext of exts) {
-      const file = join(dir, name + ext);
-      try {
-        if (statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
-      } catch {
-        // Store aliases (python.exe in WindowsApps) cannot be stat'ed, only lstat'ed.
-        try {
-          if (lstatSync(file).isSymbolicLink()) return file;
-        } catch {}
-      }
-    }
-  return null;
+function versionFlag(name: string) {
+  if (name === 'go' || name === 'zig') return 'version';
+  if (name === 'lua') return '-v';
+  return name === 'kotlinc' ? '-version' : '--version';
 }
-const programs = new Map<string, string>();
-// Windows looks in the current folder before PATH, so a git.exe committed to a project would run.
-// Start outside programs by their full path from PATH instead.
-export function programPath(name: string) {
-  if (process.platform !== 'win32' || /[\\/]/.test(name)) return name;
-  const key = name + '\0' + envVal(process.env, 'PATH');
-  let found = programs.get(key);
-  if (!found) {
-    const resolved = resolveWindowsTool(name, process.env);
-    if (!resolved) throw new Error('Cannot find ' + name + ' on PATH.');
-    programs.set(key, (found = resolved));
+
+// An explicit port plan checks the exact compiler found on the filtered search path.
+// As with doctor, run outside the project so its settings cannot select an SDK.
+export function probeCompiler(name: string, file: string, search: string) {
+  if (!isAbsolute(file)) return false;
+  const windows = process.platform === 'win32';
+  const shim = windows && /\.(cmd|bat)$/i.test(file);
+  if (shim && /[%"\r\n\0]/.test(file)) return false;
+  const env = { ...process.env };
+  if (windows) {
+    // A Worker can inherit Path instead of PATH. Do not pass both spellings.
+    for (const key of Object.keys(env)) if (key.toUpperCase() === 'PATH') delete env[key];
+    env.NoDefaultCurrentDirectoryInExePath = '1';
   }
-  return found;
-}
-export function probeTool(
-  name: string,
-  options?: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; spawn?: typeof spawnSync },
-): string | null {
-  if (!toolName.test(name) || name.includes('..') || name.endsWith('.')) return null;
-  const args = toolVersionArgs(name);
-  const env = options?.env ?? process.env;
-  const run = options?.spawn ?? spawnSync;
-  const opts = {
-    encoding: 'utf8' as const,
+  env.PATH = search;
+  const flag = versionFlag(name);
+  const args = shim ? ['/d', '/v:off', '/s', '/c', '""' + file + '" ' + flag + '"'] : [flag];
+  const result = spawnSync(shim ? commandPrompt() : file, args, {
+    cwd: dirname(process.execPath),
+    env,
     timeout: 4500,
     windowsHide: true,
-    ...(options?.env ? { env } : {}),
-  };
-  const resolved =
-    (options?.platform ?? process.platform) === 'win32' ? resolveWindowsTool(name, env) : null;
-  let p;
-  if (resolved && /\.(cmd|bat)$/i.test(extname(resolved))) {
-    if (/[%"\r\n\0]/.test(resolved)) return null;
-    const cs = envVal(env, 'ComSpec');
-    const cmd = cs && /^(?:.*[\\/])?cmd(?:\.exe)?$/i.test(cs) ? cs : 'cmd.exe';
-    p = run(cmd, ['/d', '/v:off', '/s', '/c', `""${resolved}" ${args.join(' ')}"`], {
-      ...opts,
-      windowsVerbatimArguments: true,
-    });
-  } else if (!resolved && (options?.platform ?? process.platform) === 'win32') return null;
-  else p = run(resolved ?? name, args, opts);
-  if (p.error || p.status !== 0) return null;
-  const line = (s?: string | Buffer | null) => clean(String(s ?? '').split('\n')[0] ?? '').trim();
-  return line(p.stdout) || line(p.stderr) || 'available';
+    windowsVerbatimArguments: shim,
+    stdio: 'ignore',
+  });
+  return !result.error && result.status === 0;
 }
-export function tools(full = false) {
-  const found: Record<string, string | null> = { node: process.version };
-  for (const name of [
+
+// Ask every program for its version at once: one after the other they take about a second.
+export async function tools(signal?: AbortSignal) {
+  // Not the project: a tool reads the settings of the folder it starts in, and those can name code to
+  // run. `dotnet --version` runs the SDK that a global.json there points at.
+  const cwd = dirname(process.execPath);
+  const names = [
     'git',
     'python',
     'python3',
@@ -145,28 +95,48 @@ export function tools(full = false) {
     'g++',
     'zig',
     'go',
-    ...(full
-      ? [
-          'ruby',
-          'java',
-          'javac',
-          'php',
-          'pwsh',
-          'swift',
-          'dotnet',
-          'Rscript',
-          'nvcc',
-          'clang',
-          'lua',
-          'julia',
-          'deno',
-          'bun',
-        ]
-      : []),
-  ]) {
-    found[name] = probeTool(name);
-  }
-  return found;
+    'ruby',
+    'java',
+    'javac',
+    'jfr',
+    'dart',
+    'blood',
+    'swiftc',
+    ...(process.platform === 'win32' ? [] : ['bash', 'scala', 'scalac']),
+    'php',
+    'pwsh',
+    'swift',
+    'dotnet',
+    'Rscript',
+    'nvcc',
+    'clang',
+    'lua',
+    'julia',
+    'deno',
+    'bun',
+  ];
+  const rows = await Promise.all(
+    names.map(
+      (name) =>
+        new Promise<[string, string | null]>((resolve) => {
+          const flag = versionFlag(name);
+          const options = { cwd, encoding: 'utf8', timeout: 4500, windowsHide: true, signal } as const;
+          execFile(toolPath(name), [flag], options, (error, stdout, stderr) => {
+            const lines = clean(stdout || stderr || '')
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean);
+            const release =
+              name === 'nvcc'
+                ? lines.find((line) => /Cuda compilation tools, release/i.test(line))
+                : undefined;
+            resolve([name, error ? null : (release ?? lines[0] ?? null)]);
+          });
+        }),
+    ),
+  );
+  signal?.throwIfAborted();
+  return Object.fromEntries([['node', process.version], ...rows]) as Record<string, string | null>;
 }
 export function worker<T>(request: object, onProgress: Progress, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
@@ -259,11 +229,15 @@ export function launchEditor(
         ? ['claude', '-p', '--allowedTools', advice ? 'Read,Glob,Grep' : 'Read,Edit,Write,Glob,Grep']
         : [program];
   const shim = process.platform === 'win32' && ['codex', 'claude'].includes(program);
+  const installed = shim ? toolPath(exe!, ['.com', '.exe', '.bat', '.cmd']) : customEditorPath(exe!);
   return new Promise((resolve, reject) => {
-    const child = spawn(shim ? 'cmd.exe' : exe!, shim ? ['/d', '/c', program, ...args] : args, {
+    // The arguments are the fixed ones above, so one quoted command line holds them.
+    const line = shim ? ['/d', '/s', '/c', '""' + installed + '" ' + args.join(' ') + '"'] : args;
+    const child = spawn(shim ? commandPrompt() : installed, line, {
       cwd,
-      // cmd.exe would otherwise run a codex.cmd or claude.cmd found in the project.
-      ...(shim ? { env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' } } : {}),
+      windowsVerbatimArguments: shim,
+      // A batch shim names node and others: those are not to come from the edited copy either.
+      env: shim ? { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' } : process.env,
       windowsHide: true,
       stdio: 'pipe',
       detached: process.platform !== 'win32',

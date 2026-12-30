@@ -7,7 +7,9 @@ import { join, resolve } from 'node:path';
 import { parseLimit, resourceLimits, trialLimits, enforceLimits, limitText } from '../dist/limits.js';
 import { objective, choose } from '../dist/optimizer.js';
 import { safeContinuations, studyFile } from '../dist/console.js';
-import { action, guide, compact } from '../dist/guidance.js';
+import { action } from '../dist/commands.js';
+import { guide } from '../dist/guidance.js';
+import { compact } from '../dist/compact.js';
 import { rateWarning, countWarning } from '../dist/size/menu.js';
 import { helpData } from '../dist/help.js';
 
@@ -205,7 +207,10 @@ test('a fast but over-budget patch cannot be applied, including after reload and
   assert.equal(trial.result.status, 'rejected');
   assert.equal(v.winner, undefined);
   const args = ['--session', v.session, '--attempt', trial.id];
-  assert.match(run(1, 'apply', ...args).error.message, /winning/);
+  assert.match(
+    run(1, 'apply', ...args).error.message,
+    /No verified change to apply|is not the verified change/,
+  );
   const again = run(3, 'verify', ...args, '--runs', '3');
   assert.equal(again.attempt.result.timing.limits.status, 'exceeded');
   assert.equal(again.outcome, 'rejected');
