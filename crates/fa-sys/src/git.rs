@@ -26,6 +26,12 @@ fn git_program() -> Result<PathBuf> {
     Ok(GIT.get_or_init(|| found).clone())
 }
 
+/// A git call in `cwd` with the settings every call here shares: no hooks, no signing, no prompts,
+/// and nothing of the caller's environment that would point it at another repository.
+pub fn command(cwd: &Path, args: &[&str]) -> Result<Command> {
+    Ok(Runner::new(cwd)?.command(args))
+}
+
 /// Runs git in one folder with the settings every call shares.
 #[derive(Debug, Clone)]
 struct Runner {
