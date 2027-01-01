@@ -79,12 +79,21 @@ pub fn generated<'a>(target: &'a str, seeds: &'a [Case], count: u32, seed: u64) 
     let mut ranges = 0u32;
     let limit = if columns.is_empty() { 0 } else { (count / 2).min(4) };
     let mut produced = 0;
+    // Inputs with a number far above anything recorded wait until the end. As a size it can hang
+    // both versions, and the caller gives up after a few hangs: the other inputs come first.
+    let huge = usable.iter().map(|c| largest_int(c)).max().unwrap_or(0).max(1 << 16).saturating_mul(16);
+    let mut later = std::collections::VecDeque::new();
+    let mut emitted = 0;
+    let mut numbered = move |mut case: Case| {
+        emitted += 1;
+        case.id = format!("f{emitted}");
+        case
+    };
     std::iter::from_fn(move || {
         let mut stale = 0;
         while !usable.is_empty() && produced < count && stale < STALE_LIMIT {
             let base = if ranges < limit { usable[0] } else { usable[fuzzer.rng.usize(..usable.len())] };
             let mut case = Case {
-                id: format!("f{}", produced + 1),
                 target: target.to_string(),
                 args: base.args.clone(),
                 kwargs: base.kwargs.clone(),
@@ -110,9 +119,13 @@ pub fn generated<'a>(target: &'a str, seeds: &'a [Case], count: u32, seed: u64) 
                 continue;
             }
             produced += 1;
-            return Some(case);
+            if largest_int(&case) > huge {
+                later.push_back(case);
+                continue;
+            }
+            return Some(numbered(case));
         }
-        None
+        later.pop_front().map(&mut numbered)
     })
 }
 
@@ -165,6 +178,19 @@ fn has_opaque(case: &Case) -> bool {
     case.args.iter().any(wire::contains_opaque)
         || case.kwargs.values().any(wire::contains_opaque)
         || case.this.as_ref().is_some_and(wire::contains_opaque)
+}
+
+/// The largest magnitude of any integer in a case's input.
+fn largest_int(case: &Case) -> u128 {
+    fn of(v: &Value) -> u128 {
+        let own = int_of(v).map_or(0, i128::unsigned_abs);
+        match v {
+            Value::Array(items) => items.iter().map(of).fold(own, u128::max),
+            Value::Object(map) => map.values().map(of).fold(own, u128::max),
+            _ => own,
+        }
+    }
+    case.args.iter().chain(case.kwargs.values()).chain(&case.this).map(of).max().unwrap_or(0)
 }
 
 fn input_size(case: &Case) -> usize {
