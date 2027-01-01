@@ -111,7 +111,7 @@ fn inputs_with_a_huge_number_are_asked_last() {
     // `work(n)` loops n times: a huge n hangs, and the caller gives up after a few hangs.
     let seeds = [case_with("r1", vec![json!(150_000)])];
     let cases = many(&seeds, 16, 7);
-    let huge = |c: &Case| int_of(&c.args[0]).is_some_and(|n| n.unsigned_abs() > 16 * 150_000);
+    let huge = |c: &Case| int_of(&c.args[0]).is_some_and(|n| n.unsigned_abs() > 4 * 150_000);
     let first = cases.iter().position(huge).expect("the boundaries are still asked");
     assert!(cases[first..].iter().all(huge), "{:?}", cases.iter().map(|c| &c.args[0]).collect::<Vec<_>>());
     assert!(first > 0);

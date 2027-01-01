@@ -81,8 +81,9 @@ pub fn generated<'a>(target: &'a str, seeds: &'a [Case], count: u32, seed: u64) 
     let mut produced = 0;
     // Inputs with a number far above anything recorded wait until the end. As a size it can hang
     // both versions, and the caller gives up after a few hangs: the other inputs come first.
-    let huge = usable.iter().map(|c| largest_int(c)).max().unwrap_or(0).max(1 << 16).saturating_mul(16);
-    let mut later = std::collections::VecDeque::new();
+    let huge = usable.iter().map(|c| largest_int(c)).max().unwrap_or(0).max(256).saturating_mul(4);
+    let mut later: Vec<Case> = Vec::new();
+    let mut sorted = false;
     let mut emitted = 0;
     let mut numbered = move |mut case: Case| {
         emitted += 1;
@@ -120,12 +121,16 @@ pub fn generated<'a>(target: &'a str, seeds: &'a [Case], count: u32, seed: u64) 
             }
             produced += 1;
             if largest_int(&case) > huge {
-                later.push_back(case);
+                later.push(case);
                 continue;
             }
             return Some(numbered(case));
         }
-        later.pop_front().map(&mut numbered)
+        // Largest last, so that the ones least likely to hang are asked first.
+        if !std::mem::replace(&mut sorted, true) {
+            later.sort_by_cached_key(|c| std::cmp::Reverse(largest_int(c)));
+        }
+        later.pop().map(&mut numbered)
     })
 }
 
