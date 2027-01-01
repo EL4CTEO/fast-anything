@@ -15,7 +15,9 @@
 //
 // The function that made the call can also have been compiled into its caller, and is then lost with it. So
 // when the code that gets the sample makes no such call, and one function below it does and was seen at
-// work more often, the sample is that function's.
+// work more often, the sample is that function's. V8 can also name the caller and not know where in it: it then
+// gives the line the caller starts on. That line runs once, so a sample that falls between two of the function
+// below is no sample of that line.
 "use strict";
 
 const SPECIAL = new Set(["(program)", "(idle)", "(garbage collector)"]);
@@ -116,8 +118,6 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
     }
     if (named.size) callers.set(n.id, { left, named });
   }
-  if (!callers.size) return 0;
-
   // The child of `caller` whose subtree holds `id`, if it is one a call line names.
   const childUnder = (caller, id) => {
     let at = id;
@@ -137,9 +137,10 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
     return lineChanges.get(id);
   };
 
-  // Which seen functions of a file make a call without a frame in their own text, not in a function inside it.
+  // For the seen functions of a file: does their own text, without the functions inside it, make a call without a
+  // frame (`engine`), and can a tick on their first line mean that the line is not known (`unsure`)?
   const files = new Map();
-  const callsEngine = (id) => {
+  const factsOf = (id) => {
     const { url } = byId.get(id).callFrame;
     if (!files.has(url)) {
       const known = new Map();
@@ -157,7 +158,11 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
             if (a < part[0] || b > part[1] || (a === part[0] && b === part[1])) continue;
             own = own.slice(0, a - part[0]) + " ".repeat(b - a) + own.slice(b - part[0]);
           }
-          known.set(node, WITHOUT_FRAME.test(own));
+          const [first, ...rest] = own.split("\n");
+          known.set(node, {
+            engine: WITHOUT_FRAME.test(own),
+            unsure: rest.some((line) => line.trim()) && !/\b(?:for|while|do)\b/.test(first),
+          });
         }
       }
       files.set(url, known);
@@ -165,12 +170,22 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
     return files.get(url).get(id);
   };
   const seenUs = new Map(selfUs);
+  const startTicks = (n) => {
+    const at = (n.positionTicks || []).filter((t) => t.line === n.callFrame.lineNumber + 1);
+    return at.reduce((sum, t) => sum + t.ticks, 0);
+  };
+  /** The time a function was seen at a line of its own. */
+  const sureUs = (id) => {
+    const n = byId.get(id);
+    const all = (n.positionTicks || []).reduce((sum, t) => sum + t.ticks, 0);
+    return (seenUs.get(id) || 0) * (all > 0 && factsOf(id)?.unsure ? 1 - startTicks(n) / all : 1);
+  };
   const makers = new Map();
   /** The function that made the call: `id`, or the only one below it that can have. */
   const maker = (id) => {
     if (makers.has(id)) return makers.get(id);
     let found = id;
-    if (callsEngine(id) === false) {
+    if (factsOf(id)?.engine === false) {
       const below = new Map();
       const todo = [...(byId.get(id).children || [])];
       while (todo.length) {
@@ -178,20 +193,40 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
         const n = byId.get(at);
         if (!n) continue;
         todo.push(...(n.children || []));
-        if (!callsEngine(at)) continue;
+        if (!factsOf(at)?.engine) continue;
         const { url, lineNumber, columnNumber } = n.callFrame;
         const key = `${url}|${lineNumber}|${columnNumber}`;
         const best = below.get(key);
         if (best === undefined || (seenUs.get(at) || 0) > (seenUs.get(best) || 0)) below.set(key, at);
       }
       const [only] = below.values();
-      if (below.size === 1 && (seenUs.get(only) || 0) > (seenUs.get(id) || 0)) found = only;
+      if (below.size === 1 && (seenUs.get(only) || 0) > sureUs(id)) found = only;
     }
     makers.set(id, found);
     return found;
   };
 
   let moved = 0;
+  for (const n of nodes) {
+    if (!n.callFrame?.url || !(n.children || []).length || !(selfUs.get(n.id) > 0)) continue;
+    let ticks = startTicks(n);
+    if (!ticks || !factsOf(n.id)?.unsure) continue;
+    const owner = maker(n.id);
+    if (owner === n.id) continue;
+    const left = callers.get(n.id)?.left || new Map(n.positionTicks.map((t) => [t.line, t.ticks]));
+    const line = n.callFrame.lineNumber + 1;
+    const last = samples.lastIndexOf(owner);
+    for (let j = samples.indexOf(owner) + 1; j < last && ticks > 0; j++) {
+      const us = samples[j] === n.id ? Math.min(weightOf(j), selfUs.get(n.id)) : 0;
+      if (!(us > 0)) continue;
+      left.set(line, --ticks);
+      changes(n.id).remaining = left;
+      changes(owner).receivedUs += us;
+      selfUs.set(n.id, selfUs.get(n.id) - us);
+      selfUs.set(owner, (selfUs.get(owner) || 0) + us);
+      moved += us;
+    }
+  }
   for (let i = 0; i < samples.length; ) {
     const caller = samples[i];
     const info = callers.get(caller);
