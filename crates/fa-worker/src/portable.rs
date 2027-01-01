@@ -105,7 +105,7 @@ pub fn go_run(argv: &[String]) -> Option<(Vec<String>, Vec<String>)> {
             "tags" | "ldflags" | "gcflags" | "asmflags" | "mod" | "modfile" | "p" | "pgo" | "trimpath" | "race"
             | "buildvcs" | "v" | "a" => {
                 flags.push(a.clone());
-                let alone = matches!(name, "trimpath" | "race" | "v" | "a");
+                let alone = matches!(name, "trimpath" | "race" | "buildvcs" | "v" | "a");
                 if !alone && !a.contains('=') {
                     flags.push(argv.get(at + 1)?.clone());
                     at += 1;
@@ -1117,6 +1117,10 @@ mod tests {
         let (build, run) = go_run(&s(&["go", "run", "main.go", "shop.go", "in.txt"])).unwrap();
         assert_eq!(build, s(&["go", "build", "-o", exe, "main.go", "shop.go"]));
         assert_eq!(run, s(&[&format!("./{exe}"), "in.txt"]));
+        // `-buildvcs` is a switch: the word after it is the package.
+        let (build, run) = go_run(&s(&["go", "run", "-buildvcs", "./cmd/app", "9"])).unwrap();
+        assert_eq!(build, s(&["go", "build", "-buildvcs", "-o", exe, "./cmd/app"]));
+        assert_eq!(run, s(&[&format!("./{exe}"), "9"]));
         for whole in [
             &["go", "test", "./..."][..],
             &["go", "run"],

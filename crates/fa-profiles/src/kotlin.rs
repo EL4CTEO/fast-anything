@@ -198,7 +198,7 @@ fn matching(code: &[u8], open: usize) -> Option<usize> {
     for (k, &ch) in code.iter().enumerate().skip(open) {
         if ch == o {
             depth += 1;
-        } else if ch == c {
+        } else if ch == c && !(c == b'>' && k > 0 && code[k - 1] == b'-') {
             depth -= 1;
             if depth == 0 {
                 return Some(k);
@@ -417,6 +417,8 @@ fn describe_file(path: &Path) -> Vec<Method> {
                         while k < c.len() {
                             match c[k] {
                                 b'<' | b'(' => depth += 1,
+                                // the arrow of a function type closes nothing
+                                b'>' if c[k - 1] == b'-' => {}
                                 b'>' | b')' => depth -= 1,
                                 b'{' | b'=' | b'\n' if depth == 0 => break,
                                 _ => {}
@@ -592,6 +594,21 @@ mod tests {
         );
         let named = describe_text("tools.kt", "@file:JvmName(\"Tools\")\npackage demo\nfun one(): Int { return 1 }\n");
         assert_eq!(named[0].class, "demo.Tools");
+    }
+
+    #[test]
+    fn the_arrow_of_a_function_type_closes_no_bracket() {
+        let ms = describe_text(
+            "arrows.kt",
+            "package demo\n\n\
+             fun adder(n: Int): (Int) -> Int {\n    return { it + n }\n}\n\n\
+             fun <F : (Int) -> Int> apply(f: F): Int {\n    return f(1)\n}\n\n\
+             fun after(x: Int): Int {\n    return x\n}\n",
+        );
+        let names: Vec<&str> = ms.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["adder", "apply", "after"]);
+        assert_eq!((ms[0].line, ms[0].end_line), (3, 5));
+        assert_eq!((ms[1].line, ms[1].end_line), (7, 9));
     }
 
     #[test]
