@@ -105,7 +105,7 @@ pub fn go_run(argv: &[String]) -> Option<(Vec<String>, Vec<String>)> {
             "tags" | "ldflags" | "gcflags" | "asmflags" | "mod" | "modfile" | "p" | "pgo" | "trimpath" | "race"
             | "buildvcs" | "v" | "a" => {
                 flags.push(a.clone());
-                let alone = matches!(name, "trimpath" | "race" | "v" | "a");
+                let alone = matches!(name, "trimpath" | "race" | "buildvcs" | "v" | "a");
                 if !alone && !a.contains('=') {
                     flags.push(argv.get(at + 1)?.clone());
                     at += 1;
@@ -1106,6 +1106,15 @@ mod tests {
         assert_eq!(run, s(&[&format!("./{exe}"), "--size", "9"]));
         let (build, run) = go_run(&s(&["go", "run", "main.go", "shop.go", "in.txt"])).unwrap();
         assert_eq!(build, s(&["go", "build", "-o", exe, "main.go", "shop.go"]));
+        assert_eq!(run, s(&[&format!("./{exe}"), "in.txt"]));
+        let (build, run) = go_run(&s(&["go", "run", "-buildvcs", "main.go"])).unwrap();
+        assert_eq!(build, s(&["go", "build", "-buildvcs", "-o", exe, "main.go"]));
+        assert_eq!(run, s(&[&format!("./{exe}")]));
+        let (build, run) = go_run(&s(&["go", "run", "-buildvcs", "./cmd/app", "--port", "8080"])).unwrap();
+        assert_eq!(build, s(&["go", "build", "-buildvcs", "-o", exe, "./cmd/app"]));
+        assert_eq!(run, s(&[&format!("./{exe}"), "--port", "8080"]));
+        let (build, run) = go_run(&s(&["go", "run", "-buildvcs=false", "./cmd/app", "in.txt"])).unwrap();
+        assert_eq!(build, s(&["go", "build", "-buildvcs=false", "-o", exe, "./cmd/app"]));
         assert_eq!(run, s(&[&format!("./{exe}"), "in.txt"]));
         for whole in [
             &["go", "test", "./..."][..],
