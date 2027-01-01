@@ -5,6 +5,7 @@
 use crate::backend::{Lang, Profile};
 use crate::java::{self, Method, Runner};
 use crate::measurement::Ctx;
+use crate::util;
 use anyhow::{Result, ensure};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,24 +23,9 @@ fn everywhere(program: &str) -> bool {
 }
 
 fn kotlin_files(root: &Path, everywhere: bool) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
-                if !name.starts_with('.') && !["build", "target", "out", "node_modules"].contains(&name.as_str()) {
-                    stack.push(p);
-                }
-            } else if name.ends_with(".kt") && (everywhere || in_kotlin_sources(&p)) {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
+    util::files_under(root, &["build", "target", "out", "node_modules"], |name, p| {
+        name.ends_with(".kt") && (everywhere || in_kotlin_sources(p))
+    })
 }
 
 /// .../src/main/kotlin/...

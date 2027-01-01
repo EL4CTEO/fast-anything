@@ -55,23 +55,7 @@ fn entry(args: &[String]) -> Result<&str> {
 const SKIP_DIRS: &[&str] = &["vendor", "node_modules", "cache", "var", "storage", "tests"];
 
 fn php_files_under(start: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![start.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
-                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push(p);
-                }
-            } else if name.ends_with(".php") {
-                out.push(p);
-            }
-        }
-    }
-    out
+    util::files_under(start, SKIP_DIRS, |name, _| name.ends_with(".php"))
 }
 
 /// The project's PHP files. An app started from bin/ or public/ requires code from src/ and lib/,
@@ -112,12 +96,8 @@ fn describe(ctx: &Ctx, php: &str, files: &[PathBuf]) -> Result<Vec<Func>> {
     serde_json::from_str(&fs::read_to_string(&out)?).context("reading the function list")
 }
 
-fn rel(ctx: &Ctx, p: &Path) -> String {
-    util::forward_slashes(p.strip_prefix(&ctx.root).unwrap_or(p))
-}
-
 fn hotspot(ctx: &Ctx, f: &Func, calls: u64, own: f64, cum: f64) -> Hotspot {
-    let file = rel(ctx, &f.path);
+    let file = util::relative(&ctx.root, &f.path);
     Hotspot {
         file,
         line: f.line,

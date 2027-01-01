@@ -7,7 +7,7 @@
 use crate::facts::Facts;
 use crate::model::{Arg, CallFact, ConcatFact, Container, FnSpan, IoKind, LoopFact, LoopKind, Scan, SearchFact};
 use crate::smells::{SymCtx, evaluate};
-use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt};
+use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, squeeze, txt};
 use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -60,10 +60,6 @@ const MUTATING: &[&str] = &[
 
 /// Views that walk the same data as the value they are taken from.
 const VIEWS: &[&str] = &["indices", "enumerated", "reversed", "keys", "values", "lazy"];
-
-fn squeeze(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
 
 /// Through the brackets and wrappers that only group.
 fn core(mut n: Node<'_>) -> Node<'_> {

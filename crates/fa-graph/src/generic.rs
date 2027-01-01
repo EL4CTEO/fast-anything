@@ -11,7 +11,7 @@ use crate::model::{
     Arg, AwaitFact, CallFact, ConcatFact, Container, FnSpan, IoKind, LoopFact, LoopKind, Scan, SearchFact,
 };
 use crate::smells::{SymCtx, evaluate};
-use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt};
+use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, squeeze, txt};
 use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -246,10 +246,6 @@ fn type_name(text: &str) -> String {
     let text = text.trim().trim_start_matches('&').trim_start_matches("mut ").trim_start_matches("dyn ").trim();
     let end = text.find(['<', ' ', '\n']).unwrap_or(text.len());
     text[..end].rsplit("::").next().unwrap_or_default().to_string()
-}
-
-fn squeeze(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// A block that holds members, with the name it adds to theirs and whether they are methods.

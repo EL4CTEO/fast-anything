@@ -7,7 +7,7 @@
 use crate::facts::Facts;
 use crate::model::{Arg, CallFact, ConcatFact, Container, FnSpan, IoKind, LoopFact, LoopKind, Scan, SearchFact};
 use crate::smells::{SymCtx, evaluate};
-use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt};
+use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, squeeze, txt};
 use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Smell, SmellKind, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -44,10 +44,6 @@ fn core(mut n: Node<'_>) -> Node<'_> {
         }
     }
     n
-}
-
-fn squeeze(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// `$Orders`, `$this.Orders`, `$script:Total` as a path of names: `Orders`, `this.Orders`, `Total`.
