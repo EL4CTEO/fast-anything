@@ -377,8 +377,15 @@ function start() {
       if (!funcs[f].project || !Array.isArray(n.positionTicks)) return;
       // The worker counts calls separately. A recovered sample is no longer the caller's own
       // work, and identifies the callee but no particular line inside it, unless it was seen at one only.
+      // The line a function starts on is also what V8 gives when it knows none.
       const change = lineChanges.get(n.id);
-      if (new Set(n.positionTicks.map((t) => t.line)).size !== 1) us -= change?.receivedUs || 0;
+      const received = change?.receivedUs || 0;
+      const seenAt = new Set(n.positionTicks.map((t) => t.line));
+      if (received > 0 && (seenAt.size !== 1 || seenAt.has(n.callFrame.lineNumber + 1))) {
+        us -= received;
+        // A few samples with a line say nothing about many without one.
+        if (us < received) return;
+      }
       if (!(us > 0)) return;
       const positions = change?.remaining
         ? Array.from(change.remaining, ([line, ticks]) => ({ line, ticks }))

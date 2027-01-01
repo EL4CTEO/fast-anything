@@ -12,6 +12,10 @@
 //
 // The code of a file outside its functions has no name and no line that calls it: Node's loader runs it.
 // There the samples next to them in time decide alone, because the loader itself only waits for the file.
+//
+// The function that made the call can also have been compiled into its caller, and is then lost with it. So
+// when the code that gets the sample makes no such call, and one function below it does and was seen at
+// work more often, the sample is that function's.
 "use strict";
 
 const SPECIAL = new Set(["(program)", "(idle)", "(garbage collector)"]);
@@ -29,6 +33,31 @@ function calledAs(functionName) {
 function calls(text, name) {
   const escaped = name.replace(/[$]/g, "\\$&");
   return new RegExp(`(?<![\\w$#])${escaped}\\s*(?:\\?\\.\\s*)?(?:\\(|\`|\\.(?:call|apply)\\s*\\()`).test(text);
+}
+
+/** Calls that optimized code makes into the engine without a frame. */
+const WITHOUT_FRAME =
+  /\bMath\s*\.\s*(?:a?(?:sin|cos|tan)h?|atan2|exp(?:m1)?|log(?:2|10|1p)?|pow|cbrt|hypot)\s*\(|\*\*|\.\s*(?:includes|indexOf|lastIndexOf)\s*\(/;
+
+/** Where the text of a function starts and ends, or null when it cannot be told. */
+function extent(text, starts, frame) {
+  if (isFile(frame)) return [0, text.length];
+  const from = starts[frame.lineNumber] + frame.columnNumber;
+  const closing = (at, open, close) => {
+    for (let depth = 0; at < text.length; at++) {
+      if (text[at] === open) depth++;
+      else if (text[at] === close && --depth === 0) return at + 1;
+    }
+    return -1;
+  };
+  let at = from;
+  if (text[at] === "(") at = closing(at, "(", ")");
+  else at += /^[\w$]*/.exec(text.slice(at, at + 200))[0].length;
+  if (!(at > from)) return null;
+  const [gap, arrow] = /^\s*(=>)?\s*/.exec(text.slice(at, at + 1000));
+  at += gap.length;
+  const end = text[at] === "{" ? closing(at, "{", "}") : arrow ? text.slice(at).search(/[;\n]|$/) + at : -1;
+  return end > from ? [from, end] : null;
 }
 
 /** The frame of Node's loader that runs files: the native call for a module, or the one for CommonJS. */
@@ -108,6 +137,60 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
     return lineChanges.get(id);
   };
 
+  // Which seen functions of a file make a call without a frame in their own text, not in a function inside it.
+  const files = new Map();
+  const callsEngine = (id) => {
+    const { url } = byId.get(id).callFrame;
+    if (!files.has(url)) {
+      const known = new Map();
+      const lines = url && linesOf(url);
+      if (lines) {
+        const text = lines.join("\n");
+        const starts = [0];
+        for (const line of lines) starts.push(starts[starts.length - 1] + line.length + 1);
+        const seen = nodes.filter((n) => n.callFrame?.url === url).map((n) => [n.id, extent(text, starts, n.callFrame)]);
+        const parts = [...new Map(seen.filter(([, part]) => part).map(([, part]) => [part.join(), part])).values()];
+        for (const [node, part] of seen) {
+          if (!part) continue;
+          let own = text.slice(...part);
+          for (const [a, b] of parts) {
+            if (a < part[0] || b > part[1] || (a === part[0] && b === part[1])) continue;
+            own = own.slice(0, a - part[0]) + " ".repeat(b - a) + own.slice(b - part[0]);
+          }
+          known.set(node, WITHOUT_FRAME.test(own));
+        }
+      }
+      files.set(url, known);
+    }
+    return files.get(url).get(id);
+  };
+  const seenUs = new Map(selfUs);
+  const makers = new Map();
+  /** The function that made the call: `id`, or the only one below it that can have. */
+  const maker = (id) => {
+    if (makers.has(id)) return makers.get(id);
+    let found = id;
+    if (callsEngine(id) === false) {
+      const below = new Map();
+      const todo = [...(byId.get(id).children || [])];
+      while (todo.length) {
+        const at = todo.pop();
+        const n = byId.get(at);
+        if (!n) continue;
+        todo.push(...(n.children || []));
+        if (!callsEngine(at)) continue;
+        const { url, lineNumber, columnNumber } = n.callFrame;
+        const key = `${url}|${lineNumber}|${columnNumber}`;
+        const best = below.get(key);
+        if (best === undefined || (seenUs.get(at) || 0) > (seenUs.get(best) || 0)) below.set(key, at);
+      }
+      const [only] = below.values();
+      if (below.size === 1 && (seenUs.get(only) || 0) > (seenUs.get(id) || 0)) found = only;
+    }
+    makers.set(id, found);
+    return found;
+  };
+
   let moved = 0;
   for (let i = 0; i < samples.length; ) {
     const caller = samples[i];
@@ -131,6 +214,7 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
     const callee = earlier !== undefined && later !== undefined ? (earlier === later ? earlier : undefined) : (earlier ?? later);
     if (callee !== undefined) {
       const lines = info.named.get(callee);
+      const owner = maker(callee);
       for (let j = i; j <= end; j++) {
         if (samples[j] !== caller) continue;
         const line = info.left && lines.find((l) => info.left.get(l) > 0);
@@ -141,9 +225,9 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
           info.left.set(line, info.left.get(line) - 1);
           changes(caller).remaining = info.left;
         }
-        changes(callee).receivedUs += us;
+        changes(owner).receivedUs += us;
         selfUs.set(caller, selfUs.get(caller) - us);
-        selfUs.set(callee, (selfUs.get(callee) || 0) + us);
+        selfUs.set(owner, (selfUs.get(owner) || 0) + us);
         moved += us;
       }
     }
