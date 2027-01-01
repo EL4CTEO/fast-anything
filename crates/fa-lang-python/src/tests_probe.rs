@@ -1014,7 +1014,9 @@ main()
     let (reports, _) = crate::testkit::read_outputs(&project.out_dir());
     assert_eq!(reports.len(), 21);
     assert!(reports.iter().all(|report| report.functions.iter().any(|f| f.name == "work")));
-    assert!(wall < 10.0, "overhead {wall:.2}%");
+    // As for Node: a shared CI machine can only tell a gross cost.
+    let limit = if std::env::var_os("CI").is_some() { 25.0 } else { 10.0 };
+    assert!(wall < limit, "overhead {wall:.2}%");
 }
 
 // -------------------------------------------------------------------------------------------- pytest

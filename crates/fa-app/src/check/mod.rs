@@ -505,7 +505,7 @@ pub fn verdict(result: &Value) -> Verdict {
         (Some(_), Some((_, high, noise))) if high < 1.0 / (1.0 + noise.max(0.01)) => Speed::Slower,
         // The whole range is under the smallest gain that counts: enough was measured to say no.
         (Some(t), Some((_, high, noise)))
-            if high < 1.0 / (1.0 - t.min_gain) || high < (1.0 + noise).min(1.0 / (1.0 - 2.0 * t.min_gain)) =>
+            if high < 1.0 / (1.0 - t.min_gain) || high < (1.0 + noise).min(1.0 / (1.0 - 4.0 * t.min_gain)) =>
         {
             Speed::NotFaster
         }
@@ -540,7 +540,7 @@ pub fn verdict(result: &Value) -> Verdict {
         (Same::Changed, _) => Some("Correct the edit, then run check again."),
         (_, Speed::Slower | Speed::NotFaster) => Some("Undo the edit or try another cause from find."),
         _ if timing.is_some() => Some("Close other programs, give the command more work or use more --runs."),
-        _ => Some("See the reason, then run check again."),
+        _ => None,
     };
     let reason = if reason.contains("output, state or exit status differs") {
         "It prints, writes or returns something else than before.".into()
@@ -680,7 +680,8 @@ mod tests {
         for (result, ok, speed, same, headline) in rows {
             let v = verdict(&result);
             assert_eq!((v.ok, v.speed, v.result, v.headline.as_str()), (ok, speed, same, headline), "{result}");
-            assert_eq!(v.next.is_none(), ok);
+            // Without a comparison the reason says what to do.
+            assert_eq!(v.next.is_none(), ok || same == Same::Unknown);
         }
     }
 

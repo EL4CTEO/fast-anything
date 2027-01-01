@@ -28,7 +28,7 @@
 
 Give it a command you already run. Fast Anything runs it in a private copy of your project and names what costs the time. You or your agent edit the code. Then it tells you whether the command is faster and still gives the same result. It never edits your code.
 
-**New in 4.5.2:** Java, Kotlin, C, C++, Lua and Blood now get the line, the cause and the waits too. That makes fourteen languages. 4.5.1 brought four functions in place of the old tools, and no more automatic edits. See [what changed](CHANGELOG.md#452).
+**New in 4.5.2:** Java, Kotlin, C, C++, Lua and Blood now get the line, the cause and the waits too. That makes fourteen languages. `find`, `check` and `compare` also answer more exactly and more clearly. 4.5.1 brought four functions in place of the old tools, and no more automatic edits. See [what changed](CHANGELOG.md#452).
 
 <p align="center">
   <picture>

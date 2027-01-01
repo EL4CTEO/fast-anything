@@ -360,7 +360,7 @@ fn check(p: &mut Page, attempt: &Attempt, details: bool) {
             Some("filtered") => "the printed text, without the ignored parts",
             Some("empty") => "nothing printed",
             Some("ignored") => "printed text not compared",
-            _ => "everything printed",
+            _ => "everything on standard output",
         };
         let mut parts = vec![printed.to_string()];
         let files = usize::try_from(number(&seen["files"])).unwrap_or(0);

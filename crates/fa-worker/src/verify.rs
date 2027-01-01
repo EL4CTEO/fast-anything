@@ -698,7 +698,7 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
     let (status, reason) = if r.op == "guard" {
         ("measured", "whole-workload timing complete")
     } else if !measured {
-        ("inconclusive", "missing peak memory samples")
+        ("inconclusive", "The peak memory could not be read in every run.")
     } else if !ok
         && fa_stats::memory_unsettled(
             &[memory[0].as_slice(), &memory[2]].concat(),
@@ -707,21 +707,21 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
             seed,
         )
     {
-        ("inconclusive", "peak memory varies too much between runs to tell whether it stays in the budget")
+        ("inconclusive", "Peak memory varies too much between runs to tell whether it grew.")
     } else if !ok {
-        ("rejected", "memory budget exceeded")
+        ("rejected", "It needs more memory than before, beyond what is allowed.")
     } else if unchanged {
         ("inconclusive", edit::NO_CHANGE)
     } else if r.goal.resource() {
         costs.verdict(r.goal, &d, slowdown, gain, seed)
     } else if d.judged && d.standing == Standing::Faster {
-        ("keep", "gain clears noise and minimum gain")
+        ("keep", "The gain is larger than the noise and the smallest gain that counts.")
     } else if by_rounds {
-        ("keep", "candidate won enough paired rounds beyond the minimum gain")
+        ("keep", "The new version won enough rounds against the original, by more than the smallest gain that counts.")
     } else if d.standing == Standing::Slower {
-        ("rejected", "slower than baseline")
+        ("rejected", "The new version took longer in these runs.")
     } else {
-        ("inconclusive", "gain did not clear noise and minimum gain")
+        ("inconclusive", "The difference is within the noise of this computer, or under the smallest gain that counts.")
     };
     // A win still has to leave the same things beside its result: standard error, files for the
     // next run, work that goes on after the command has ended.

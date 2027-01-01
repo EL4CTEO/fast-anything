@@ -7,6 +7,28 @@
 - C and C++ work on Linux and macOS too, from the compile command or from a program built with `-g`.
 - In Kotlin, a search written `!list.contains(x)` is recognised.
 
+### Find and explain
+
+- On Node 24, the time of a function that the compiler puts into its caller, such as one that calls `Math.sin`, goes to that function. It was given to the file.
+- In Python, threads that run the same function side by side and an idle event loop are counted once. They could show more time than the run took.
+- A file read again and again at the top level of a script is named, and so are sleeps inside a pool of threads.
+- `.filter(…)[0]` and a Python list built with an `if` are recognised as searches.
+- Kotlin functions that take or return a function keep their name, and `go run -buildvcs` finds the package. Reported by 0xKattyEye in #268 and #269.
+- The leak check shows the line that allocates, and its JSON holds the trend of the whole run. The trend was reported by 0xKattyEye in #270.
+
+### Check and compare
+
+- When the new version fails, prints something else on standard error or the program changes its output by itself, the answer says so. Some of these were "I cannot tell".
+- The output of a failed test keeps its lines and names your files, not those of the private copy.
+- Calls with huge made-up numbers are asked last and given up sooner, so more of the other calls are compared.
+- `compare --base` says "Better" with the number when the new version is clearly better.
+- Deleting the private copies of a large project is about three times faster on Windows.
+
+### Command line and agents
+
+- A wrong command or option gets "Did you mean …?". Agents are told which arguments a tool takes.
+- `languages` shows its notes whole, `doctor` lists what is missing in one line, and limits, services and `compare` say more plainly what happened.
+
 ## 4.5.1
 
 A big update. Fast Anything now finds and explains slow code and checks your edit. It no longer edits code. See the [upgrade guide](docs/upgrading.md) and the [contributors](CONTRIBUTORS.md).

@@ -2,6 +2,10 @@
 
 Everyone who sent a pull request or reported an issue. Thank you.
 
+## 4.5.2
+
+- [0xKattyEye](https://github.com/0xKattyEye) found three errors: Kotlin functions that return a function in [#268](https://github.com/EL4CTEO/fast-anything/pull/268), `go run -buildvcs` in [#269](https://github.com/EL4CTEO/fast-anything/pull/269) and the trend of the leak check in [#270](https://github.com/EL4CTEO/fast-anything/pull/270).
+
 ## 4.5.1
 
 - [maralski](https://github.com/maralski) investigated Git timestamps and repeated checks of private copies, in [#263](https://github.com/EL4CTEO/fast-anything/issues/263) and [#264](https://github.com/EL4CTEO/fast-anything/pull/264).
