@@ -1,6 +1,6 @@
 {
   "name": "@el4cteo/fast-anything",
-  "version": "4.5.1",
+  "version": "4.5.2",
   "description": "Find slow code, understand why it is slow and check that your edit made it faster. For developers and AI agents.",
   "keywords": [
     "performance",

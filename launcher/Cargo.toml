@@ -1,7 +1,7 @@
 # The crates.io package. It only starts the npm release of the same version.
 [package]
 name = "fast-anything"
-version = "4.5.1"
+version = "4.5.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Find slow code, understand why it is slow and check that your edit made it faster. Starts the npm release; needs Node 24.14 or newer."
