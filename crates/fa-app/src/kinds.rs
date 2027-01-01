@@ -90,6 +90,7 @@ pub fn name(kind: &str) -> String {
         "array-append-in-loop" => "Growing an array",
         "await-in-loop" => "Await inside a loop",
         "io-in-loop" => "I/O inside a loop",
+        "outside" => "Start and end",
         "workload" => "Whole command",
         _ => return crate::words::sentence(&crate::words::plain(kind)),
     }

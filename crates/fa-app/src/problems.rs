@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::options;
-use crate::words::sentence;
+use crate::words::{closest, sentence};
 
 const BUILD_HINT: &str =
     "Set build under [checks] in fast.toml, start the program that build writes, and run fast find again.";
@@ -67,7 +67,11 @@ pub fn unknown_command(name: &str) -> anyhow::Error {
         );
         return Problem::error("command_moved", message, "");
     }
-    Problem::error("invalid_input", format!("Unknown command {name}."), "Run fast --help to list the commands.")
+    let hint = match closest(name, crate::commands::COMMANDS.iter().map(|command| command.name)) {
+        Some(meant) => format!("Did you mean fast {meant}?"),
+        None => "Run fast --help to list the commands.".into(),
+    };
+    Problem::error("invalid_input", format!("Unknown command {name}."), hint)
 }
 
 /// Failures known by their words, most of them from the worker or from the program that was measured: the

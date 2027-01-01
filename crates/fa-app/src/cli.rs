@@ -88,10 +88,16 @@ fn parse(args: &[String]) -> Result<Typed> {
             }
             _ => {
                 // With its -- gone, the options of the measured command look like unknown options of fast.
+                let flags = options::FIELDS.iter().map(|field| field.flag).filter(|flag| !flag.is_empty());
+                let meant = crate::words::closest(name, flags.chain(["json", "details", "help", "version", "cwd"]));
                 let hint = if cfg!(windows) && split.is_none() && typed.words.len() > 1 {
-                    "If it belongs to your command, write \"--\" first: PowerShell drops a bare --."
+                    "If it belongs to your command, write \"--\" first: PowerShell drops a bare --.".into()
+                } else if let Some(meant) = meant {
+                    format!("Did you mean --{meant}?")
                 } else {
-                    "Run fast --help to list the options."
+                    let command = typed.words.first().filter(|word| commands::find(word).is_some());
+                    let command = command.map(|word| format!("{word} ")).unwrap_or_default();
+                    format!("Run fast {command}--help to list the options.")
                 };
                 return Err(Problem::error("invalid_input", format!("Unknown option {arg}."), hint));
             }

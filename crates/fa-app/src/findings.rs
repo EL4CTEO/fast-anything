@@ -463,7 +463,7 @@ pub struct Explanation {
 }
 
 /// A profiled run is slower than a clean one. Its seconds are told as the clean run has them, like the costs.
-fn clean(scan: &Scan, h: &Hot) -> f64 {
+pub fn clean(scan: &Scan, h: &Hot) -> f64 {
     let usual = h.share * scan.seconds;
     if h.total > usual && usual > 0.0 { usual / h.total } else { 1.0 }
 }
@@ -495,6 +495,7 @@ pub fn explain(scan: &Scan, found: &Findings, focus: Option<&str>) -> anyhow::Re
         };
         let known = match found.findings.len() {
             0 => "The list is empty.".into(),
+            1 => "It has only problem 1, and functions as path::name.".into(),
             n => format!("It has 1 to {n}, and functions as path::name."),
         };
         anyhow::bail!("No problem {focus} in this session. {known}");

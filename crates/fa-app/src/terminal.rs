@@ -306,6 +306,16 @@ fn block_lines(out: &mut Vec<String>, block: &Block, look: Look, w: usize) {
         }
         // The terminal wraps it. A line break of ours would end up in what people copy.
         Block::Command(text) => out.push(format!("  {}", look.tone(Tone::Strong, &flat(text)))),
+        Block::Output(text) => {
+            out.push(String::new());
+            for line in text.lines() {
+                let text = line.trim_start();
+                let indent = 4 + (line.len() - text.len()).min(w / 4);
+                let parts = wrap(text, w.saturating_sub(indent + 2));
+                out.extend(parts.iter().map(|part| " ".repeat(indent) + &look.tone(Tone::Quiet, part)));
+            }
+            out.push(String::new());
+        }
         Block::Fact(name, tone, text) => {
             let text = spoken(text);
             if w < 56 {
@@ -373,6 +383,8 @@ fn table_lines(out: &mut Vec<String>, table: &Table, look: Look, w: usize) {
         let cells = cells.iter().zip(&widths).map(|(cell, width)| pad(&spoken(cell), *width));
         cells.collect::<Vec<_>>().join("   ").trim_end().to_string()
     };
+    // The last column has room below it: a long text there goes on in the next line instead of being cut.
+    let before = widths.split_last().map_or(0, |(_, before)| before.iter().map(|width| width + 3).sum::<usize>());
     if !table.head.is_empty() {
         let head: Vec<String> = table.head.iter().map(|head| (*head).to_string()).collect();
         out.push(format!("  {}{}", if shares { "         " } else { "" }, look.tone(Tone::Quiet, &line(&head))));
@@ -383,7 +395,15 @@ fn table_lines(out: &mut Vec<String>, table: &Table, look: Look, w: usize) {
             None if shares => " ".repeat(9),
             None => String::new(),
         };
-        out.push(format!("  {share}{}", look.tone(*tone, &line(cells))));
+        let last = cells.get(count.saturating_sub(1)).filter(|_| count > 1);
+        let parts = last.map(|cell| wrap(&spoken(cell), widths[count - 1])).unwrap_or_default();
+        let mut cells = cells.clone();
+        if let (Some(first), Some(cell)) = (parts.first(), cells.last_mut()) {
+            cell.clone_from(first);
+        }
+        out.push(format!("  {share}{}", look.tone(*tone, &line(&cells))));
+        let left = " ".repeat(2 + before + if shares { 9 } else { 0 });
+        out.extend(parts.iter().skip(1).map(|part| format!("{left}{}", look.tone(*tone, part))));
     }
 }
 
@@ -402,6 +422,24 @@ mod tests {
         assert_eq!(wrap("src/very/long/path.py", 12), ["src/very/", "long/path.py"]);
         assert_eq!(BARE.bar(0.5, 4, Ink::Brand), "██░░");
         assert_eq!(columns(&BARE.bar(0.001, 4, Ink::Brand)), 4);
+    }
+
+    #[test]
+    fn a_long_last_column_goes_on_below() {
+        let mut page = Page::new("");
+        page.rows([Row::new(["Go", "go", "one two three four five six seven"])]);
+        let drawn = draw(&page, BARE, 32);
+        assert!(drawn.contains("Go   go   one two three four\n            five six"), "{drawn}");
+        assert!(!drawn.contains('…'));
+    }
+
+    #[test]
+    fn what_a_program_printed_keeps_its_lines() {
+        let mut page = Page::new("");
+        page.output("Traceback:\n  File \"a.py\", line 4\nTypeError: no\n", false);
+        assert!(draw(&page, BARE, 80).contains("    Traceback:\n      File \"a.py\", line 4\n    TypeError: no\n"));
+        page.output(&"x\n".repeat(40), false);
+        assert!(draw(&page, BARE, 80).contains("25 lines before this"));
     }
 
     #[test]

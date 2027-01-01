@@ -67,8 +67,13 @@ pub fn safe(dir: &Path, file: &str) -> Result<PathBuf> {
 /// The commands a user measures are not looked up here.
 pub fn tool(name: &str, extensions: &[&str]) -> Option<PathBuf> {
     let search = std::env::var_os("PATH")?;
+    // The bash that Windows brings starts a Linux that may not be there.
+    let brought = |folder: &Path| {
+        let folder = folder.to_string_lossy().to_ascii_lowercase();
+        cfg!(windows) && name == "bash" && ["system32", "sysnative", "windowsapps"].iter().any(|at| folder.contains(at))
+    };
     // A relative entry names a folder of whatever project is open.
-    std::env::split_paths(&search).filter(|folder| folder.is_absolute()).find_map(|folder| {
+    std::env::split_paths(&search).filter(|folder| folder.is_absolute() && !brought(folder)).find_map(|folder| {
         if cfg!(windows) {
             extensions
                 .iter()

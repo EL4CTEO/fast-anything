@@ -184,7 +184,7 @@ pub fn blocks(blocks: &[Block]) -> String {
             Block::Head(title, about) => format!("<h2>{} <small>{}</small></h2>", escape(title), escape(about)),
             Block::Text(tone, text) => format!("<p class=\"{}\">{}</p>", class(*tone), inline(text)),
             Block::Verdict(tone, text) => format!("<h1 class=\"{}\">{}</h1>", class(*tone), inline(text)),
-            Block::Command(text) => format!("<pre><code>{}</code></pre>", escape(text)),
+            Block::Command(text) | Block::Output(text) => format!("<pre><code>{}</code></pre>", escape(text)),
             Block::Fact(name, tone, text) => {
                 format!("<dt>{}</dt><dd class=\"{}\">{}</dd>", escape(name), class(*tone), inline(text))
             }

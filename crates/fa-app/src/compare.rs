@@ -199,7 +199,14 @@ pub fn proven(compared: &Compared) -> String {
 fn told(found: &Compared, base: &str, next: Vec<Action>) -> Answer {
     let first = found.rows.iter().find(|row| row.state == State::Worse);
     let (tone, outcome, summary) = match found.state {
-        State::Pass => (Tone::Good, Outcome::Passed, "Not slower than the limit allows.".to_string()),
+        State::Pass => {
+            // Better only when the whole range says so, by more than the earlier version differs from itself.
+            let better = found.rows.iter().find(|row| row.limit.is_some() && row.high < 0.0 && row.change < -row.noise);
+            let summary = better.map_or("Not slower than the limit allows.".into(), |row| {
+                format!("Better: {} {}.", crate::limits::label(&row.metric), signed(row.change))
+            });
+            (Tone::Good, Outcome::Passed, summary)
+        }
         State::Worse => {
             let row = first.or(found.rows.first());
             let what = row.map(|row| (crate::limits::label(&row.metric), signed(row.change)));

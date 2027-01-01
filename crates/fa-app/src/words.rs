@@ -109,8 +109,36 @@ pub fn clean(text: &str) -> String {
     text.chars().filter(|c| !harmful(*c)).collect()
 }
 
-/// `text` with an upper case first letter.
+/// The name that `word` was most likely meant to be: one or two letters away, two switched ones counted once.
+pub fn closest<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let word: Vec<char> = word.to_lowercase().chars().collect();
+    let away = |name: &str| {
+        let name: Vec<char> = name.chars().collect();
+        let mut rows = vec![(0..=name.len()).collect::<Vec<usize>>()];
+        for i in 1..=word.len() {
+            let mut row = vec![i];
+            for j in 1..=name.len() {
+                let same = word[i - 1] == name[j - 1];
+                let mut best = (rows[i - 1][j] + 1).min(row[j - 1] + 1).min(rows[i - 1][j - 1] + usize::from(!same));
+                if i > 1 && j > 1 && word[i - 1] == name[j - 2] && word[i - 2] == name[j - 1] {
+                    best = best.min(rows[i - 2][j - 2] + 1);
+                }
+                row.push(best);
+            }
+            rows.push(row);
+        }
+        rows[word.len()][name.len()]
+    };
+    // Two letters of four are another word.
+    let most = if word.len() < 5 { 1 } else { 2 };
+    names.into_iter().map(|name| (away(name), name)).filter(|(far, _)| *far <= most).min().map(|(_, name)| name)
+}
+
+/// `text` with an upper case first letter. A file that comes first keeps its name.
 pub fn sentence(text: &str) -> String {
+    if text.split(' ').next().is_some_and(|word| word.trim_end_matches(['.', ':', ',']).contains(['.', '/', '\\'])) {
+        return text.into();
+    }
     let mut letters = text.chars();
     letters.next().map_or(String::new(), |first| first.to_uppercase().collect::<String>() + letters.as_str())
 }
@@ -123,6 +151,20 @@ mod tests {
         assert_eq!(super::count(999), "999");
         assert_eq!(super::list(&["a", "b", "c"]), "a, b and c");
         assert_eq!(super::percent(0.946), "95%");
+    }
+
+    #[test]
+    fn a_file_keeps_its_name_at_the_start_of_a_sentence() {
+        assert_eq!(super::sentence("fast.toml is already there."), "fast.toml is already there.");
+        assert_eq!(super::sentence("stopped."), "Stopped.");
+    }
+
+    #[test]
+    fn a_slip_of_the_keyboard_is_understood() {
+        let names = ["find", "explain", "compare", "check", "report"];
+        let meant = |word: &str| super::closest(word, names);
+        assert_eq!((meant("chek"), meant("fnid"), meant("expalin")), (Some("check"), Some("find"), Some("explain")));
+        assert_eq!((meant("run"), meant("deploy"), meant("")), (None, None, None));
         assert_eq!(super::seconds(0.0123), "12.3 ms");
         assert_eq!(super::times(12.3), "12×");
     }

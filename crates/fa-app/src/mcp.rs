@@ -113,7 +113,13 @@ pub fn serve(root: &Path) -> Result<()> {
 fn receive(root: &Path, message: &Value, calls: &Calls) -> Option<std::thread::JoinHandle<()>> {
     let id = &message["id"];
     let params = &message["params"];
-    let method = message["method"].as_str()?;
+    let Some(method) = message["method"].as_str() else {
+        // An answer to a question this server never asks needs no reply. Anything else that waits for one gets it.
+        if !id.is_null() && message.get("result").or(message.get("error")).is_none() {
+            refuse(id, -32600, "This request names no method.");
+        }
+        return None;
+    };
     if id.is_null() {
         if method == "notifications/cancelled"
             && let Some(stop) =
@@ -137,7 +143,7 @@ fn receive(root: &Path, message: &Value, calls: &Calls) -> Option<std::thread::J
         "tools/call" => {
             let command = params["name"].as_str().and_then(|name| name.strip_prefix("fast_"));
             let Some(command) = command.filter(|name| commands::TOOLS.contains(name)) else {
-                refuse(id, -32602, "Unknown tool.");
+                refuse(id, -32602, "Unknown tool. There are fast_find, fast_explain, fast_compare and fast_check.");
                 return None;
             };
             let request = json!({"root": root, "command": command, "options": params["arguments"]});
@@ -192,6 +198,18 @@ fn failure(error: &anyhow::Error) -> Value {
     out
 }
 
+/// Refuses an argument the tool does not have, and names those it has: an agent then corrects its call at once.
+fn known(command: &str, given: &Map<String, Value>) -> Result<()> {
+    let takes = commands::find(command).map(|command| command.options).unwrap_or_default();
+    let Some(wrong) = given.keys().find(|key| !takes.contains(&key.as_str())) else { return Ok(()) };
+    let usual: Vec<&str> = takes.iter().copied().filter(|key| !RARE.contains(key)).collect();
+    let hint = match crate::words::closest(wrong, takes.iter().copied()) {
+        Some(meant) => format!("Did you mean {meant}?"),
+        None => format!("It takes {}.", crate::words::list(&usual)),
+    };
+    Err(Problem::error("invalid_input", format!("fast_{command} does not take {wrong}."), hint))
+}
+
 /// The other side of `call`: reads one request, writes one answer, and stops when its input is closed.
 pub fn answer() -> i32 {
     let mut line = String::new();
@@ -208,9 +226,10 @@ pub fn answer() -> i32 {
             Value::Object(options) => options,
             _ => return Err(Problem::input("The arguments must be an object.")),
         };
+        let command = request["command"].as_str().unwrap_or_default();
+        known(command, &options)?;
         let options = Options::read(options).map_err(|error| Problem::input(error.to_string()))?;
         let root = request["root"].as_str().map(PathBuf::from).context("No project was given.")?;
-        let command = request["command"].as_str().unwrap_or_default();
         let answer = engine::run(&root, command, &options, &|step| eprintln!("{}", json!({"step": step})))?;
         Ok(answer.json(true))
     });
@@ -246,5 +265,17 @@ mod tests {
         // An agent reads this in every session.
         let size = tools.to_string().len();
         assert!(size < 6_500, "{size}");
+    }
+
+    #[test]
+    fn a_wrong_argument_is_answered_with_the_right_ones() {
+        let hint = |command: &str, key: &str| {
+            let given = json!({key: 1}).as_object().cloned().unwrap_or_default();
+            known(command, &given).err().map(|error| problems::read(&error, true).hint)
+        };
+        assert_eq!(hint("explain", "problem").as_deref(), Some("It takes focus and session."));
+        assert_eq!(hint("find", "argvv").as_deref(), Some("Did you mean argv?"));
+        assert_eq!(hint("find", "argv"), None);
+        assert_eq!(hint("find", "noInfer"), None);
     }
 }

@@ -26,6 +26,8 @@ pub enum Block {
     Verdict(Tone, String),
     /// A command as it was typed, which people copy.
     Command(String),
+    /// What a program printed, line by line.
+    Output(String),
     /// A name and what is known about it.
     Fact(String, Tone, String),
     Problem(Problem),
@@ -96,6 +98,18 @@ impl Page {
 
     pub fn command(&mut self, text: impl Into<String>) {
         self.blocks.push(Block::Command(text.into()));
+    }
+
+    /// The end of what a program printed, where errors are. `all` keeps every line.
+    pub fn output(&mut self, text: &str, all: bool) {
+        let text = crate::words::clean(text.trim_end());
+        let lines: Vec<&str> = text.lines().collect();
+        let skipped = if all { 0 } else { lines.len().saturating_sub(15) };
+        if !text.trim().is_empty() {
+            let note =
+                if skipped > 0 { format!("… {skipped} lines before this. Add --details.\n") } else { String::new() };
+            self.blocks.push(Block::Output(note + &lines[skipped..].join("\n")));
+        }
     }
 
     pub fn fact(&mut self, name: &str, text: impl Into<String>) {
@@ -211,6 +225,7 @@ impl Page {
                 Block::Text(_, text) => out.push_str(&format!("{}\n", sentence(text))),
                 Block::Verdict(_, text) => out.push_str(&format!("**{}**\n", sentence(text))),
                 Block::Command(text) => out.push_str(&format!("{}\n", inline_code(text))),
+                Block::Output(text) => out.push_str(&format!("```text\n{}\n```\n", text.replace("```", "'''"))),
                 Block::Fact(name, _, text) if name.is_empty() => out.push_str(&format!("  - {}\n", sentence(text))),
                 Block::Fact(name, _, text) => out.push_str(&format!("- **{}**: {}\n", escape(name), sentence(text))),
                 Block::Problem(p) => {

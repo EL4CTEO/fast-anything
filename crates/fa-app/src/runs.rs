@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::answer::{Action, Answer, Outcome};
 use crate::engine::read;
+use crate::findings::clean;
 use crate::options::Options;
 use crate::page::{Page, Row, Tone};
 use crate::problems::Problem;
@@ -216,7 +217,8 @@ fn counts(sides: [&[Scan]; 2]) -> Counts<'_> {
                 let (time, samples) = out.entry(h.symbol.id()).or_default();
                 #[allow(clippy::cast_precision_loss, reason = "a number of runs")]
                 let runs = side.len() as f64;
-                time[at] += h.own / runs;
+                // As explain tells them: a profiled run is slower than the clean one.
+                time[at] += h.own * clean(scan, h) / runs;
                 samples[at] += h.own / one;
             }
         }
@@ -425,7 +427,7 @@ pub fn answer(vault: &Vault, options: &Options) -> Result<Answer> {
     ] {
         let row = |f: &Moved| {
             let one = |amount: f64| if amount > 0.0 { seconds(amount) } else { "–".into() };
-            let sign = if f.after > f.before { "+" } else { "−" };
+            let sign = if f.after > f.before { "+" } else { "-" };
             let step = format!("{sign}{}", seconds((f.after - f.before).abs()));
             Row::new([f.id.clone(), one(f.before), one(f.after), step]).tone(tone)
         };
@@ -519,6 +521,22 @@ mod tests {
         let back = compare(&[run(&[("a", 205.0), ("b", 600.0)])], &[run(&[("a", 200.0)])]);
         assert_eq!(named(&back), [("a.py::b", Change::Gone)]);
         assert_eq!(back.total, -1);
+    }
+
+    #[test]
+    fn a_function_never_takes_longer_than_its_run() {
+        let slowed = |samples: f64, seconds: f64| {
+            let mut scan = run(&[("a", samples)]);
+            scan.seconds = seconds;
+            scan.hot[0].share = 1.0;
+            scan.hot[0].total = scan.hot[0].own;
+            scan
+        };
+        // The profiler made both runs twice as long.
+        let found = compare(&[slowed(600.0, 0.6)], &[slowed(100.0, 0.1)]);
+        let f = &found.functions[0];
+        assert!((f.before - 0.6).abs() < 1e-9 && (f.after - 0.1).abs() < 1e-9, "{f:?}");
+        assert_eq!((f.change, found.total), (Change::Faster, -1));
     }
 
     #[test]

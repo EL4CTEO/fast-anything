@@ -151,7 +151,7 @@ impl Engine<'_> {
         if let Some(top) = found.findings.first() {
             let place = match &top.place {
                 Some(place) => place.file.clone() + &place.line.map(|line| format!(":{line}")).unwrap_or_default(),
-                None => top.label.to_lowercase(),
+                None => format!("{} of the run", words::percent_1(top.share)),
             };
             next.push(Action::new("explain", format!("Explain the first one, {place}"), here().with("focus", "1")));
         }
@@ -353,7 +353,7 @@ impl Engine<'_> {
             let session = self.vault.load(Some(&id)).ok()?;
             let last = session.attempts.last();
             let verdict = match last {
-                None => "Not checked yet.".into(),
+                None => crate::views::NOT_CHECKED.into(),
                 Some(last) => match last["verdict"]["headline"].as_str() {
                     Some(headline) => headline.into(),
                     None if last["result"]["status"] == "keep" => "Faster, checked by an earlier version.".into(),
@@ -475,8 +475,7 @@ fn doctor() -> Answer {
     // code to run.
     let here = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_path_buf())).unwrap_or_default();
     let version = |name: &&'static str| {
-        // This name is Windows' own way into a Linux that may not be there.
-        let program = if cfg!(windows) && *name == "bash" { None } else { paths::tool(name, paths::PROGRAMS) };
+        let program = paths::tool(name, paths::PROGRAMS);
         let ask = |program: std::path::PathBuf| {
             let flag = match *name {
                 "go" | "zig" => "version",

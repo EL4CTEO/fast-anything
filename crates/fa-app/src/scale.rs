@@ -507,7 +507,7 @@ fn report(sizes: Vec<u64>, command: Vec<String>, runs: &[Vec<Scan>]) -> Report {
 fn summary(r: &Report) -> String {
     let rough = if r.sizes.len() == 3 { " With only 3 sizes this is rough." } else { "" };
     if !r.program.rises {
-        return "The run time did not rise with n, so no growth is given. Check that {n} reaches the work, or raise the sizes.".into();
+        return "The run time did not clearly rise with n, so no growth is given. Use larger sizes, or check that {n} reaches the work.".into();
     }
     let whole = r.program.growth;
     let about = match whole.label {
@@ -609,7 +609,7 @@ mod tests {
     fn a_time_that_does_not_rise_gives_no_growth() {
         let found = grown([1000, 2000, 4000, 8000], |_| scan(0.5, &[("main", 0.4)]));
         assert!(!found.program.rises && found.functions.is_empty());
-        assert!(summary(&found).contains("did not rise"));
+        assert!(summary(&found).contains("did not clearly rise"));
     }
 
     #[test]

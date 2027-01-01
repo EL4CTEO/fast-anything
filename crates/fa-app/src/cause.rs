@@ -545,9 +545,11 @@ pub fn cause(scan: &Scan, h: &Hot) -> Cause {
         _ => {}
     }
     if let Some(calls) = h.calls.filter(|calls| *calls > 1) {
-        let different = h.distinct.filter(|n| (1..calls).contains(n));
-        let different = different.map_or(String::new(), |n| format!(", about {} with different inputs", count(n)));
-        evidence.push(format!("{} calls{different}", count(calls)));
+        evidence.push(match h.distinct.filter(|n| (1..calls).contains(n)) {
+            Some(1) => format!("{} calls, all with the same input", count(calls)),
+            Some(n) => format!("{} calls with about {} different inputs", count(calls), count(n)),
+            None => format!("{} calls", count(calls)),
+        });
     }
     if let Some(p) = first_inputs(scan, h) {
         evidence.push(format!("~{} distinct inputs in first {} calls", count(p.distinct), count(p.calls)));

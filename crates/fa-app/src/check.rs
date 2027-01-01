@@ -249,6 +249,15 @@ pub fn check(vault: &Vault, session: &mut Session, options: &Options, progress: 
     std::fs::write(dir.join("change.patch"), &changes.patch)?;
     let copies = Copies { old: dir.join("old"), new: dir.join("new") };
     let compared = compare(vault, session, &scan, options, &mut attempt, &changes.patch, &copies, progress);
+    let told = |reason: &str| in_project(reason, &copies);
+    let compared = compared
+        .map(|mut result| {
+            if let Some(reason) = result["reason"].as_str().map(told) {
+                result["reason"] = json!(reason);
+            }
+            result
+        })
+        .map_err(|error| if error.is::<Problem>() { error } else { anyhow::anyhow!(told(&format!("{error:#}"))) });
     drop(copies);
     attempt.result = match compared {
         Ok(result) => result,
@@ -282,6 +291,23 @@ impl Drop for Copies {
             let _ = fa_sys::fs::remove_dir_all(copy);
         }
     }
+}
+
+/// A program names its files where they ran. People and agents have them in the project.
+fn in_project(text: &str, copies: &Copies) -> String {
+    let mut text = text.to_string();
+    for copy in [&copies.new, &copies.old] {
+        let real = copy.canonicalize().unwrap_or_else(|_| copy.clone());
+        for folder in [real.to_string_lossy(), copy.to_string_lossy()] {
+            let folder = folder.trim_start_matches(r"\\?\");
+            for written in [folder.to_string(), folder.replace('\\', "/"), folder.replace('\\', r"\\")] {
+                for end in ["/", r"\\", r"\"] {
+                    text = text.replace(&format!("{written}{end}"), "");
+                }
+            }
+        }
+    }
+    text
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,6 +697,16 @@ mod tests {
         git::run(dir.path(), &["add", "."]).unwrap();
         assert!(decides_the_work(dir.path(), "bench.py"));
         assert!(!decides_the_work(dir.path(), "perf.py") && !decides_the_work(dir.path(), "store.py"));
+    }
+
+    #[test]
+    fn files_of_a_copy_are_told_as_files_of_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let copies = Copies { old: dir.path().join("old"), new: dir.path().join("new") };
+        std::fs::create_dir_all(copies.new.join("src")).unwrap();
+        let file = copies.new.join("src").join("a.py");
+        let said = in_project(&format!("File \"{}\", line 4", file.display()), &copies);
+        assert_eq!(said.replace('\\', "/"), "File \"src/a.py\", line 4");
     }
 
     #[test]

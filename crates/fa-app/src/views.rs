@@ -13,6 +13,9 @@ use crate::words::{self, count, percent_1, plural, seconds};
 
 /// `details` shows everything that was measured. `next` ends with what to do now, for a person who has no
 /// menu in front.
+/// The verdict of a run without a check.
+pub const NOT_CHECKED: &str = "Not checked yet.";
+
 pub fn page(answer: &Answer, project: &str, details: bool, next: bool) -> Page {
     let title =
         if project.is_empty() { answer.command.to_string() } else { format!("{}  /  {project}", answer.command) };
@@ -36,10 +39,13 @@ pub fn page(answer: &Answer, project: &str, details: bool, next: bool) -> Page {
     }
     if let Some(tools) = &answer.tools {
         p.head("Programs on this computer");
-        p.rows(tools.iter().map(|tool| match &tool.version {
-            Some(version) => Row::new(["✓", tool.name, version]),
-            None => Row::new(["·", tool.name, "not found"]).tone(Tone::Quiet),
-        }));
+        let version = |tool: &crate::answer::Tool| Some(Row::new(["✓", tool.name, tool.version.as_deref()?]));
+        p.rows(tools.iter().filter_map(version));
+        let missing: Vec<&str> = tools.iter().filter(|tool| tool.version.is_none()).map(|tool| tool.name).collect();
+        if !missing.is_empty() {
+            p.fact_in(Tone::Quiet, "Not found", missing.join(", "));
+            p.say(Tone::Quiet, "You need only those that your own project uses.");
+        }
     }
     if let Some(languages) = &answer.languages {
         languages_page(p, languages);
@@ -49,8 +55,11 @@ pub fn page(answer: &Answer, project: &str, details: bool, next: bool) -> Page {
         for past in history {
             p.say(Tone::Plain, shown(&past.command));
             p.say(Tone::Quiet, format!("{} · {} · {}", past.id, seconds(past.seconds), words::age(&past.created)));
-            let good = past.verdict.starts_with("Faster") || past.verdict.starts_with("Better");
-            p.say(if good { Tone::Good } else { Tone::Quiet }, &past.verdict);
+            // Most runs are never checked: only those that were say how it went.
+            if past.verdict != NOT_CHECKED {
+                let good = past.verdict.starts_with("Faster") || past.verdict.starts_with("Better");
+                p.say(if good { Tone::Good } else { Tone::Quiet }, &past.verdict);
+            }
         }
     }
     for (what, path) in &answer.files {
@@ -185,7 +194,11 @@ fn explain(p: &mut Page, answer: &Answer, e: &Explanation, details: bool) {
         p.fact("Cause", &f.label);
         let tone = if f.certainty == Certainty::Unknown { Tone::Warn } else { Tone::Plain };
         p.fact_in(tone, "How sure", sure(f.certainty));
-        for (at, row) in f.evidence.iter().enumerate() {
+        // With the function below, its calls are told there.
+        let called =
+            e.function.as_ref().and_then(|function| function.calls).map(|calls| format!("{} calls", count(calls)));
+        let seen = f.evidence.iter().filter(|row| called.as_ref().is_none_or(|calls| !row.starts_with(calls)));
+        for (at, row) in seen.enumerate() {
             p.fact_in(Tone::Quiet, if at == 0 { "Seen" } else { "" }, row);
         }
         if !f.lines.is_empty() {
@@ -204,8 +217,11 @@ fn explain(p: &mut Page, answer: &Answer, e: &Explanation, details: bool) {
         p.fact("Time", format!("{} on its own, {} with what it calls", seconds(function.own), seconds(function.total)));
         if let Some(calls) = function.calls.filter(|calls| *calls > 0) {
             let distinct = function.distinct.filter(|distinct| *distinct > 0 && *distinct < calls);
-            let distinct =
-                distinct.map(|n| format!(", only {} with different arguments", count(n))).unwrap_or_default();
+            let distinct = match distinct {
+                Some(1) => ", all with the same input".into(),
+                Some(n) => format!(", with about {} different inputs", count(n)),
+                None => String::new(),
+            };
             p.fact("Calls", format!("{}{distinct}", count(calls)));
         }
         if let Some(runtime) = &function.runtime {
@@ -302,8 +318,11 @@ fn check(p: &mut Page, attempt: &Attempt, details: bool) {
             p.fact_in(Tone::Quiet, "Range", range);
         }
     }
-    if !v.ok {
-        p.say(Tone::Plain, &v.reason);
+    match v.reason.split_once('\n') {
+        _ if v.ok => {}
+        // The headline names the step. What it printed says why.
+        Some(_) => p.output(v.reason.split_once(" failed. ").map_or(&*v.reason, |(_, said)| said), details),
+        None => p.say(Tone::Plain, &v.reason),
     }
     if let Some(next) = &v.next {
         p.say(Tone::Quiet, next);
