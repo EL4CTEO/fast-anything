@@ -1,5 +1,5 @@
-//! Blood: its own profiler samples the program on Linux and macOS. It does not run on Windows, so
-//! there the program is built with symbols and sampled from outside.
+//! Blood: the program is built with its symbols and sampled, on Windows from outside and elsewhere by the watcher
+//! that C and C++ run with.
 
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -32,17 +32,8 @@ pub fn profile(
     Ok(answer)
 }
 
-#[cfg(windows)]
-fn sample(
-    build: &[String],
-    args: &[String],
-    root: &Path,
-    envs: Vec<(String, String)>,
-    limit: Duration,
-    dir: &Path,
-) -> Result<(Seen, f64)> {
-    use fa_sys::proc::Command;
-    let program = dir.join("fa-profile.exe");
+/// The `blood build` of the program, with its symbols and written to `program`.
+fn with_symbols(build: &[String], program: &Path) -> Vec<String> {
     let mut command: Vec<String> = Vec::new();
     let mut it = build.iter();
     while let Some(a) = it.next() {
@@ -55,6 +46,21 @@ fn sample(
         }
     }
     command.extend(["--symbols".into(), "-o".into(), program.to_string_lossy().into_owned()]);
+    command
+}
+
+#[cfg(windows)]
+fn sample(
+    build: &[String],
+    args: &[String],
+    root: &Path,
+    envs: Vec<(String, String)>,
+    limit: Duration,
+    dir: &Path,
+) -> Result<(Seen, f64)> {
+    use fa_sys::proc::Command;
+    let program = dir.join("fa-profile.exe");
+    let command = with_symbols(build, &program);
     let (compiler, rest) = command.split_first().context("the build is empty")?;
     // The linker reads more options from LINK. Its map also names the functions no other file calls.
     let map = dir.join("fa-profile.map");
@@ -85,7 +91,11 @@ fn sample(
     Ok((seen, run.sample.wall_s))
 }
 
-/// Copies the sources to `to`, with every function that loops marked to stay a function: once it is
+/// What a function calls that waits.
+#[cfg(any(windows, test))]
+const WAITS: [&str; 6] = ["tasks.sleep(", ".with {", "with_mutex(", "Fs.", "Process.run", ".recv("];
+
+/// Copies the sources to `to`, with every function that loops or waits marked to stay a function: once it is
 /// merged into its caller, a Windows symbol file no longer says which of the two took the time.
 #[cfg(any(windows, test))]
 fn keep_functions_apart(root: &Path, to: &Path) -> Result<()> {
@@ -93,7 +103,8 @@ fn keep_functions_apart(root: &Path, to: &Path) -> Result<()> {
         let text = std::fs::read_to_string(root.join(&file))?;
         let mut marked: HashSet<u32> = HashSet::new();
         for symbol in fa_graph::index_file(&file, &text, fa_core::Language::Blood).symbols {
-            if !symbol.loops.is_empty() {
+            let lines = text.lines().skip(symbol.line as usize - 1).take(symbol.lines() as usize);
+            if !symbol.loops.is_empty() || lines.into_iter().any(|line| WAITS.iter().any(|call| line.contains(call))) {
                 marked.insert(symbol.line);
             }
         }
@@ -116,6 +127,30 @@ fn keep_functions_apart(root: &Path, to: &Path) -> Result<()> {
 
 #[cfg(not(windows))]
 fn sample(
+    build: &[String],
+    args: &[String],
+    root: &Path,
+    envs: Vec<(String, String)>,
+    limit: Duration,
+    dir: &Path,
+) -> Result<(Seen, f64)> {
+    use fa_sys::proc::Command;
+    let program = dir.join("fa-profile");
+    let watched = || {
+        let command = with_symbols(build, &program);
+        let (compiler, rest) = command.split_first().context("the build is empty")?;
+        let built = Command::new(compiler, root).args(rest).envs(envs.clone()).timeout(limit).run()?;
+        ensure!(built.success(), "the profiling build failed. {}", built.failure_summary(6));
+        let start = Command::new(&program, root).args(args).envs(envs.clone()).timeout(limit).keep_tail(64 * 1024);
+        let (seen, _, seconds) = super::watched::watch(start, &program, "clang", root, || Ok(()))?;
+        anyhow::Ok((seen, seconds))
+    };
+    // Blood's own sampler tells functions, without lines and waits.
+    watched().or_else(|_| own_sampler(build, args, root, envs.clone(), limit, dir))
+}
+
+#[cfg(not(windows))]
+fn own_sampler(
     build: &[String],
     args: &[String],
     root: &Path,

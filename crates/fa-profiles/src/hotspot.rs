@@ -1,7 +1,6 @@
 //! What a scan finds: functions, how much of the run they cost, and what they do besides computing.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -146,51 +145,9 @@ pub fn rank(mut list: Vec<Hotspot>, wall: f64) -> Vec<Hotspot> {
     list
 }
 
-/// Credits one stack sample to the app's methods on it. `frames` runs from where the sample stopped
-/// outward; `None` is a frame outside the app (the runtime, a library).
-///
-/// A method's own time takes the samples that stopped in it or in library code it called: the nearest app
-/// method up the stack pays for `List.Contains` or `ArrayList.contains`. Its total takes every sample it is
-/// on, once however often it recurs.
-pub(crate) fn credit(
-    frames: impl IntoIterator<Item = Option<usize>>,
-    count: u64,
-    own: &mut HashMap<usize, u64>,
-    total: &mut HashMap<usize, u64>,
-) {
-    let mut seen = HashSet::new();
-    for i in frames.into_iter().flatten() {
-        if seen.is_empty() {
-            *own.entry(i).or_default() += count;
-        }
-        if seen.insert(i) {
-            *total.entry(i).or_default() += count;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn library_time_is_the_cost_of_the_app_method_that_called_it() {
-        let (mut own, mut total) = (HashMap::new(), HashMap::new());
-        // stopped in a library called by method 1, which method 0 called
-        credit([None, None, Some(1), Some(0)], 90, &mut own, &mut total);
-        // stopped in method 0 itself
-        credit([Some(0), None], 6, &mut own, &mut total);
-        // a library calls back into the app: the callback (2) pays, not the method that started it (1)
-        credit([None, Some(2), None, Some(1), Some(0)], 3, &mut own, &mut total);
-        // recursion: own time once, total once
-        credit([Some(1), Some(1), Some(0)], 1, &mut own, &mut total);
-        // no app method on the stack: nobody is charged
-        credit([None, None], 50, &mut own, &mut total);
-        assert_eq!((own.get(&0), own.get(&1), own.get(&2)), (Some(&6), Some(&91), Some(&3)));
-        assert_eq!((total.get(&0), total.get(&1), total.get(&2)), (Some(&100), Some(&94), Some(&3)));
-        // every sample with an app method on it is charged to exactly one method
-        assert_eq!(own.values().sum::<u64>(), 100);
-    }
 
     fn hs(name: &str, cumtime: f64, blocked: bool) -> Hotspot {
         Hotspot {

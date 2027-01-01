@@ -83,6 +83,13 @@ fn words(file: &str) -> Option<Words> {
         "swift" => w(&["Thread.sleep(", "Task.sleep(", "sleep("], &[".lock()"], &["(contentsOf"], &["Process()"], "//"),
         "r" => w(&["Sys.sleep("], &[], &["readLines(", "read.csv(", "readRDS("], &["system(", "system2("], "#"),
         "lua" => w(&["sleep("], &[], &["io.open("], &["os.execute(", "io.popen("], "--"),
+        "blood" => w(
+            &["tasks.sleep("],
+            &[".with {", "with_mutex("],
+            &["Fs.read(", "Fs.read_text("],
+            &["Process.run(", "Process.run_status("],
+            "//",
+        ),
         "dart" => w(&["sleep(", "Future.delayed("], &[], &["readAsString"], &["Process.run"], "//"),
         _ => None,
     }
@@ -322,6 +329,24 @@ fn of_programs(waits: &[Wait], bodies: &[Body]) -> Vec<Wait> {
     waits
 }
 
+/// The line a wait is at. Where the symbols of a program have no lines the wait is told at the start of its
+/// function, and the source knows better if only one line asks for such a thing.
+fn asking(body: &Body, wait: &Wait) -> u32 {
+    let Some(words) = words(&body.file).filter(|_| wait.line == body.line) else { return wait.line };
+    let names = match wait.kind {
+        WaitKind::Sleep => words.sleeps,
+        WaitKind::Lock => words.locks,
+        WaitKind::Read => words.reads,
+        WaitKind::Process => words.programs,
+        _ => return wait.line,
+    };
+    let mut at = body.lines.iter().filter(|(_, code)| calls(&format!("{code} "), names)).map(|(line, _)| *line);
+    match (at.next(), at.next()) {
+        (Some(line), None) => line,
+        _ => wait.line,
+    }
+}
+
 /// The waits the profiler measured, one problem for each function: the heaviest, but a lock before what is
 /// done while others wait for it.
 fn measured<'a>(bodies: &'a [Body], graph: &Graph, rows: &[Value], waits: &[Wait], profiled: f64) -> Vec<Told<'a>> {
@@ -343,14 +368,15 @@ fn measured<'a>(bodies: &'a [Body], graph: &Graph, rows: &[Value], waits: &[Wait
         };
         let holds = |body: &&Body| body.file == file && last(&body.name) == name && body.holds(top.line);
         let Some(body) = bodies.iter().find(holds) else { continue };
+        let line = asking(body, top);
         // What the line does with what it got is part of asking for it.
-        let share = share.max(on_line(rows, body, top.line)).min(1.0);
-        let again = top.count.map_or_else(|| repeats(graph, body, top.line), |count| count >= MANY);
+        let share = share.max(on_line(rows, body, line)).min(1.0);
+        let again = top.count.map_or_else(|| repeats(graph, body, line), |count| count >= MANY);
         let same = match (top.count, top.distinct) {
             (Some(count), Some(distinct)) => distinct * 2 <= count,
-            _ => body.fixed(top.line),
+            _ => body.fixed(line),
         };
-        let Some(kind) = problem(kind, again, same, polls(body, top.line)) else { continue };
+        let Some(kind) = problem(kind, again, same, polls(body, line)) else { continue };
         let mut evidence = Vec::new();
         if let Some(count) = top.count.filter(|count| *count > 1) {
             evidence.push(("times", count.to_string()));
@@ -362,7 +388,7 @@ fn measured<'a>(bodies: &'a [Body], graph: &Graph, rows: &[Value], waits: &[Wait
             evidence.extend(top.distinct.map(|distinct| (of, distinct.to_string())));
         }
         evidence.extend(top.what.as_ref().map(|what| ("program", what.clone())));
-        out.push(Told { kind, body, line: top.line, share, seconds, measured: true, evidence });
+        out.push(Told { kind, body, line, share, seconds, measured: true, evidence });
     }
     out
 }
@@ -585,6 +611,28 @@ mod tests {
         let source = "fn pause() {\n    for _ in 0..10 {\n        sleep(Duration::from_millis(50));\n    }\n}\n";
         let rows = json!([{"file": "a.rs", "name": "pause", "line": 1, "share": 0.35, "lines": [[3, 0.35]]}]);
         assert_eq!(scan("a.rs", Language::Rust, source, rows, 0.5), found("idle-wait", "pause", "measured"));
+    }
+
+    #[test]
+    fn a_wait_without_a_line_is_told_where_the_source_asks_for_it() {
+        let source = ["fn fetch(i: u64) -> u64 {", "    let _ = try std.tasks.sleep(d)", "    i", "}"];
+        let lines = (1..).zip(source.map(str::to_owned)).collect();
+        let mut body = Body { file: "a.blood".into(), name: "fetch".into(), line: 1, lines };
+        let wait = |kind, line| Wait {
+            kind,
+            file: "a.blood".into(),
+            name: "fetch".into(),
+            line,
+            seconds: 1.0,
+            count: None,
+            distinct: None,
+            what: None,
+        };
+        assert_eq!(asking(&body, &wait(WaitKind::Sleep, 1)), 2);
+        assert_eq!(asking(&body, &wait(WaitKind::Sleep, 3)), 3);
+        assert_eq!(asking(&body, &wait(WaitKind::Lock, 1)), 1);
+        body.lines.push((5, "std.tasks.sleep(d)".into()));
+        assert_eq!(asking(&body, &wait(WaitKind::Sleep, 1)), 1);
     }
 
     #[test]

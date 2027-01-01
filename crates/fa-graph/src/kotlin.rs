@@ -311,7 +311,11 @@ fn member<'t, 's>(n: Node<'t>, src: &'s str) -> Option<(Node<'t>, &'s str)> {
         return None;
     }
     let parts = named(n);
-    let (target, name) = (*parts.first()?, *parts.last()?);
+    let (mut target, name) = (*parts.first()?, *parts.last()?);
+    // The grammar reads `!seen.contains(x)` as `(!seen).contains(x)`.
+    if target.kind() == "unary_expression" && txt(target, src).starts_with(['!', '-']) {
+        target = named(target).first().copied().unwrap_or(target);
+    }
     (parts.len() >= 2 && name.kind() == "identifier").then(|| (target, txt(name, src)))
 }
 
@@ -1282,6 +1286,23 @@ object Stats {
         let all = symbols();
         let s = all.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} in {all:#?}"));
         s.smells.iter().map(|s| (s.kind, s.line)).collect()
+    }
+
+    #[test]
+    fn a_search_in_a_list_made_by_its_class() {
+        for (make, test) in [
+            ("ArrayList<String>()", "!seen.contains(k)"),
+            ("mutableListOf<String>()", "!seen.contains(k)"),
+            ("ArrayList<String>()", "k !in seen"),
+            ("ArrayList()", "seen.contains(k)"),
+        ] {
+            let text = format!(
+                "fun unique(n: Int): Int {{\n    val seen = {make}\n    for (i in 0 until n) {{\n        val k = \"k$i\"\n        if ({test}) seen.add(k)\n    }}\n    return seen.size\n}}\n"
+            );
+            let found = crate::index_file("a.kt", &text, Language::Kotlin);
+            let kinds: Vec<SmellKind> = found.symbols[0].smells.iter().map(|s| s.kind).collect();
+            assert!(kinds.contains(&SmellKind::LinearSearchInLoop), "{make} {test}: {kinds:?} {}", found.parse_errors);
+        }
     }
 
     #[test]

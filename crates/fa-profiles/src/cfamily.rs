@@ -1166,11 +1166,14 @@ pub fn build_with_symbols(
     let mut build = Build::parse(args, lang)?;
     if msvc(program) {
         build.compile.extend(["/Zi".into(), format!("/Fd{}", ctx.fast.join("types.pdb").display())]);
-    } else {
+    } else if cfg!(windows) {
         build.compile.extend(["-g".into(), "-gcodeview".into()]);
+    } else {
+        // The tables let a stack be read without frame pointers.
+        build.compile.extend(["-g".into(), "-funwind-tables".into()]);
     }
     let Ok(bin) = compile_in(&ctx, &cc, &build, &[], None, envs) else { return Ok(None) };
-    Ok(bin.with_extension("pdb").is_file().then_some((bin, build.args)))
+    Ok((cfg!(unix) || bin.with_extension("pdb").is_file()).then_some((bin, build.args)))
 }
 
 // ------------------------------------------------------------------ the typed entry point

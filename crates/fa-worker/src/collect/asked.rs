@@ -15,30 +15,104 @@ const SAYS: &[(WaitKind, &[&str])] = &[
             "std::process::",
             "CreateProcess",
             "std::sys::process",
+            "sys.Process",
+            "SystemProcess",
+            "win_run_child",
             "_popen",
             "_pclose",
             "_wspawn",
             "common_spawnv",
             "ShellExecute",
+            "popen",
+            "pclose",
+            "waitpid",
+            "posix_spawn",
+            "system",
         ],
     ),
     (WaitKind::Query, &["sqlite3_step", "sqlite3_exec", "PQexec", "mysql_real_query", "mysql_query", "SQLExec"]),
-    (WaitKind::Net, &["std::net::", "WSA", "WinHttp", "HttpSendRequest", "getaddrinfo", "GetAddrInfo", "curl_easy"]),
-    (WaitKind::Sleep, &["thread::sleep", "sleep_for", "sleep_until", "SleepEx", "DelayExecution", "_sleep"]),
+    (
+        WaitKind::Net,
+        &[
+            "std::net::",
+            "WSA",
+            "WinHttp",
+            "HttpSendRequest",
+            "getaddrinfo",
+            "GetAddrInfo",
+            "curl_easy",
+            "recv",
+            "connect",
+            "poll",
+        ],
+    ),
+    (
+        WaitKind::Sleep,
+        &[
+            "thread::sleep",
+            "tasks.sleep",
+            "sleep_for",
+            "sleep_until",
+            "SleepEx",
+            "DelayExecution",
+            "_sleep",
+            "nanosleep",
+            "usleep",
+        ],
+    ),
     // Below these Windows tells the wrong names, such as `RtlSleepConditionVariableCS`.
     (WaitKind::Lock, &["RtlEnterCriticalSection", "RtlAcquireSRWLock", "_Mtx_lock"]),
     (
         WaitKind::Join,
-        &["thread::join", "JoinHandle", "JoinInner", "mpsc", "mpmc", "Condvar", "_Cnd_", "SleepCondition"],
+        &[
+            "thread::join",
+            "JoinHandle",
+            "JoinInner",
+            "mpsc",
+            "mpmc",
+            "Condvar",
+            "_Cnd_",
+            "SleepCondition",
+            "pthread_join",
+            "pthread_cond_",
+            "task_native_join",
+            "pool_wait",
+        ],
     ),
     (
         WaitKind::Lock,
-        &["Mutex", "RwLock", "lock_contended", "AcquireSRWLock", "EnterCriticalSection", "_Mtx_lock", "WaitOnCritical"],
+        &[
+            "Mutex",
+            "RwLock",
+            "lock_contended",
+            "AcquireSRWLock",
+            "EnterCriticalSection",
+            "_Mtx_lock",
+            "WaitOnCritical",
+            "pthread_mutex_lock",
+            "mutex_lock",
+        ],
     ),
+    // A pause in Blood, when its `sleep` became part of the function that calls it.
+    (WaitKind::Sleep, &["park_u32_timeout_since"]),
+    (WaitKind::Join, &["futex", "os_sync_wait"]),
     (WaitKind::Write, &["NtWriteFile", "ZwWriteFile", "FlushBuffersFile"]),
     (
         WaitKind::Read,
-        &["ReadFile", "CreateFile", "OpenFile", "InformationFile", "QueryDirectoryFile", "AttributesFile"],
+        &[
+            "ReadFile",
+            "CreateFile",
+            "OpenFile",
+            "InformationFile",
+            "QueryDirectoryFile",
+            "AttributesFile",
+            "fopen",
+            "fread",
+            "fgets",
+            "basic_ifstream",
+            "sys.Fs.",
+            "SystemFs",
+        ],
     ),
 ];
 
@@ -46,6 +120,11 @@ const SAYS: &[(WaitKind, &[&str])] = &[
 const SCREEN: [&str; 4] = ["stdio::", "Console", "_write_nolock", "printf"];
 
 fn kind(below: &[&str]) -> Option<WaitKind> {
+    // The file streams of C++ name themselves the same way for both.
+    if let Some(stream) = below.iter().find(|frame| frame.contains("basic_filebuf")) {
+        let writes = ["xsputn", "overflow", "sync", "convert_to_external"].iter().any(|name| stream.contains(name));
+        return Some(if writes { WaitKind::Write } else { WaitKind::Read });
+    }
     let has = |names: &[&str]| below.iter().any(|frame| names.iter().any(|name| frame.contains(name)));
     let Some((kind, _)) = SAYS.iter().find(|(_, names)| has(names)) else {
         // The program itself waits for a thread, a process or an event.
@@ -112,6 +191,14 @@ mod tests {
             (&["WaitForMultipleObjects", "ZwWaitForMultipleObjects"], Some(WaitKind::Join)),
             (&["system", "common_spawnv<char>", "WaitForSingleObjectEx"], Some(WaitKind::Process)),
             (&["NtAllocateVirtualMemory"], None),
+            (&["std.tasks.sleep", "std.rt.park_point", "futex"], Some(WaitKind::Sleep)),
+            (&["std.sync.mutex_lock_slow", "std.rt.park_u32", "futex"], Some(WaitKind::Lock)),
+            (&["std.rt.task_native_join", "futex"], Some(WaitKind::Join)),
+            (&["blood$std.rt.park_u32_timeout_since$44", "RtlWaitOnAddress"], Some(WaitKind::Sleep)),
+            (&["blood$std.win_run_child$c0", "GetQueuedCompletionStatusEx"], Some(WaitKind::Process)),
+            (&["std.sys.Process.run", "std.run_child", "poll"], Some(WaitKind::Process)),
+            (&["_ZNSt13basic_filebufIcSt11char_traitsIcEE9underflowEv", "read"], Some(WaitKind::Read)),
+            (&["_ZNSt13basic_filebufIcSt11char_traitsIcEE6xsputnEPKcl", "writev"], Some(WaitKind::Write)),
             (&[], None),
         ] {
             assert_eq!(kind(below), want, "{below:?}");

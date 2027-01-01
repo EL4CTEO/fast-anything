@@ -1,6 +1,7 @@
 //! A Windows program that is already built, with its symbol file (`.pdb`) beside it: it runs as it
 //! is and is sampled from outside.
 
+#[cfg(windows)]
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -122,7 +123,7 @@ impl Visibility {
 }
 
 /// What to say when the profile saw a much shorter run than the timed one.
-fn shorter(took: f64, measured: f64) -> Option<String> {
+pub(super) fn shorter(took: f64, measured: f64) -> Option<String> {
     (took * 3.0 < measured).then(|| {
         format!(
             "The timed run took {:.0} ms and the profiled ones {:.0} ms. The first start of a program can be slow, or it found its earlier work saved. In the second case list the files it leaves in `outputs`, or a `reset` command, in fast.toml.",
@@ -134,7 +135,7 @@ fn shorter(took: f64, measured: f64) -> Option<String> {
 
 /// The functions whose source is in the project. When there are none, the notes name where the time
 /// went all the same.
-fn answer(seen: &Seen, places: &HashMap<String, (String, u32)>, root: &Path, seconds: f64) -> Value {
+pub(super) fn answer(seen: &Seen, places: &HashMap<String, (String, u32)>, root: &Path, seconds: f64) -> Value {
     let declared = blood::declared(root, seen);
     let mut rows = blood::rows(seen, &declared, root, seconds);
     let all = seen.total() as f64;

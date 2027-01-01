@@ -4,9 +4,13 @@
 mod asked;
 pub mod blood;
 mod jvm;
-#[cfg(any(windows, test))]
+mod lua;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod native;
 mod shell;
+#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
+pub mod watched;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -326,12 +330,12 @@ fn spent<'a>(seen: &Seen, resolve: impl Fn(&str) -> Option<&'a str>) -> BTreeMap
 /// Whether this module profiles `tool`, the program name of a workload without path or extension.
 pub fn covers(tool: &str, root: &Path) -> bool {
     matches!(tool, "dart" | "bash" | "sh" | "scala" | "scala-cli" | "sbt")
-        || lua(tool)
+        || is_lua(tool)
         // A compiled Scala program runs on `java`.
         || (tool == "java" && !jvm::sources(root).is_empty())
 }
 
-fn lua(tool: &str) -> bool {
+fn is_lua(tool: &str) -> bool {
     tool.strip_prefix("lua").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
@@ -354,11 +358,12 @@ pub fn profile(
         let script = dir.path().join("fa_profile.dart");
         std::fs::write(&script, DART)?;
         [script.to_string_lossy().into_owned(), out_arg].into_iter().chain(rest.iter().cloned()).collect()
-    } else if lua(tool) {
+    } else if is_lua(tool) {
         ensure!(rest.first().is_some_and(|a| !a.starts_with('-')), "profile Lua with: lua script.lua [args]");
         let script = dir.path().join("fa_profile.lua");
         std::fs::write(&script, LUA)?;
-        [script.to_string_lossy().into_owned(), out_arg].into_iter().chain(rest.iter().cloned()).collect()
+        let marks = dir.path().join("marks").to_string_lossy().into_owned();
+        [script.to_string_lossy().into_owned(), out_arg, marks].into_iter().chain(rest.iter().cloned()).collect()
     } else {
         let start = dir.path().join("fa_trace.sh");
         std::fs::write(&start, SHELL)?;
@@ -366,8 +371,19 @@ pub fn profile(
         envs.push(("FA_TRACE".into(), slashes(&dir.path().join("trace"))));
         rest.to_vec()
     };
-    let run =
-        fa_sys::proc::Command::new(program, root).args(args).envs(envs).timeout(limit).keep_tail(64 * 1024).run()?;
+    let start = fa_sys::proc::Command::new(program, root).args(args).envs(envs).timeout(limit).keep_tail(64 * 1024);
+    let (run, took) = if is_lua(tool) {
+        let (marks, ended) = (dir.path().join("marks"), std::sync::atomic::AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let clock = scope.spawn(|| lua::timed(&marks, &ended));
+            let run = start.run();
+            ended.store(true, std::sync::atomic::Ordering::Release);
+            (run, clock.join().unwrap_or_default())
+        })
+    } else {
+        (start.run(), Vec::new())
+    };
+    let run = run?;
     ensure!(run.success(), "the {tool} profiling run failed. {}", run.failure_summary(6));
     if matches!(tool, "bash" | "sh") {
         let trace = std::fs::read(dir.path().join("trace"))
@@ -375,6 +391,9 @@ pub fn profile(
         return Ok(shell::rows(&String::from_utf8_lossy(&trace), root));
     }
     let text = std::fs::read_to_string(&out).context("the profiler wrote no result")?;
+    if is_lua(tool) {
+        return lua::rows(&text, &took);
+    }
     serde_json::from_str(&text).context("the profiler wrote an incomplete result")
 }
 

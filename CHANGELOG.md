@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Java, Kotlin, C, C++, Lua and Blood now get the line, the cause and the waits. Fourteen languages are complete.
+- Java and Kotlin need JDK 17 or later, no longer 22. Kotlin programs started with `java -jar` work, not only Gradle.
+- C and C++ work on Linux and macOS too, from the compile command or from a program built with `-g`.
+- In Kotlin, a search written `!list.contains(x)` is recognised.
+- `--duration` no longer loses the Java 17 recording.
+
 ## 4.5.1
 
 A big update. Fast Anything now finds and explains slow code and checks your edit. It no longer edits code. See the [upgrade guide](docs/upgrading.md) and the [contributors](CONTRIBUTORS.md).

@@ -9,13 +9,19 @@ use anyhow::{Result, ensure};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A Gradle build with Kotlin sources is a Kotlin app.
-pub fn refine(lang: Lang, program: &str, root: &Path) -> Lang {
-    let build = java::runner(program) == Some(Runner::Gradle);
-    if lang == Lang::Java && build && !kotlin_files(root).is_empty() { Lang::Kotlin } else { lang }
+/// A build with Kotlin sources is a Kotlin app, and so is what `java` runs compiled beside them.
+pub fn refine(lang: Lang, command: &[String], root: &Path) -> Lang {
+    let kotlin =
+        lang == Lang::Java && java::compiled(command) && !kotlin_files(root, everywhere(&command[0])).is_empty();
+    if kotlin { Lang::Kotlin } else { lang }
 }
 
-fn kotlin_files(root: &Path) -> Vec<PathBuf> {
+/// Without a build tool the sources can be in any folder.
+fn everywhere(program: &str) -> bool {
+    java::runner(program) == Some(Runner::Source)
+}
+
+fn kotlin_files(root: &Path, everywhere: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -27,7 +33,7 @@ fn kotlin_files(root: &Path) -> Vec<PathBuf> {
                 if !name.starts_with('.') && !["build", "target", "out", "node_modules"].contains(&name.as_str()) {
                     stack.push(p);
                 }
-            } else if name.ends_with(".kt") && in_kotlin_sources(&p) {
+            } else if name.ends_with(".kt") && (everywhere || in_kotlin_sources(&p)) {
                 out.push(p);
             }
         }
@@ -516,14 +522,19 @@ fn describe_file(path: &Path) -> Vec<Method> {
         .collect()
 }
 
-fn describe(ctx: &Ctx) -> Result<Vec<Method>> {
-    let files = kotlin_files(&ctx.root);
-    ensure!(!files.is_empty(), "no Kotlin sources (src/main/kotlin) in this project");
-    Ok(files.iter().flat_map(|f| describe_file(f)).collect())
-}
-
 pub fn profile(ctx: &Ctx, program: &str, args: &[String], duration: Option<f64>) -> Result<Profile> {
-    java::profile_with(ctx, program, args, duration, |_| describe(ctx))
+    java::profile_with(ctx, program, args, duration, |java| {
+        let files = kotlin_files(&ctx.root, everywhere(program));
+        ensure!(!files.is_empty(), "no Kotlin sources in this project, so its functions can't be named");
+        let mut methods: Vec<Method> = files.iter().flat_map(|f| describe_file(f)).collect();
+        // Java beside it is part of the same program.
+        if let Ok(files) = java::sources(&ctx.root, program, args)
+            && !files.is_empty()
+        {
+            methods.extend(java::describe(ctx, java, &files)?);
+        }
+        Ok(methods)
+    })
 }
 
 // ------------------------------------------------------------------ editing the source

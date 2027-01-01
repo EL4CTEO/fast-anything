@@ -11,6 +11,7 @@ use crate::hotspot::Param;
 use crate::hotspot::{Hotspot, hottest};
 use crate::measurement::Ctx;
 use crate::python::DISABLE_ENV;
+use crate::ticks::{self, Seen, Tally};
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -20,7 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use waits::{Seen, Tally, Trace};
+use waits::Trace;
 
 const TOOLS_PROJECT: &str = include_str!("csharp/Tools.csproj");
 const TOOLS_PROGRAM: &str = include_str!("csharp/Program.cs");
@@ -605,8 +606,8 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
     }
     let resolve = |f: &str| frames.get(f).copied().flatten();
     let seen = read_stacks(&trace, &methods, resolve);
-    let wall = waits::without_stalls(&mut trace.ticks, &seen, wall);
-    let Tally { own, total: incl, lines, waits: waited, ran } = waits::tally(&trace.ticks, &seen, wall);
+    let wall = ticks::without_stalls(&mut trace.ticks, &seen, wall);
+    let Tally { own, total: incl, lines, waits: waited, ran } = ticks::tally(&trace.ticks, &seen, wall);
     if incl.is_empty() {
         // say where the time went instead
         let mut seen = HashMap::<String, f64>::new();

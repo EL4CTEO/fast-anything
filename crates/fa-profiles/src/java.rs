@@ -2,21 +2,26 @@
 //! their build. Profiled with Java Flight Recorder and read with javac's own parser: nothing to
 //! install beyond a JDK 22+.
 
-use crate::backend::Profile;
-use crate::hotspot::{Hotspot, credit, hottest};
+mod waits;
+
+use crate::backend::{Profile, Wait, WaitKind};
+use crate::called::{COLLECTOR, Called, IDLE};
+use crate::hotspot::{Hotspot, hottest};
 use crate::measurement::Ctx;
 use crate::python::DISABLE_ENV;
+use crate::ticks::{Seen, Tally};
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use waits::{Asked, NATIVE, Recorded, Run, START, classify};
 
 const DESCRIBE: &str = include_str!("java/Describe.java");
+const RECORDING: &str = include_str!("java/Recording.java");
 /// java options that take the next argument as their value.
 const VALUE_OPTS: &[&str] =
     &["-cp", "-classpath", "--class-path", "-p", "--module-path", "--add-modules", "--source", "--limit-modules"];
@@ -120,36 +125,32 @@ fn resolve_java(program: &str, root: &Path) -> Result<String> {
     let home = prop("java.home").context("couldn't read java.home from java -XshowSettings")?;
     let version: u32 = prop("java.specification.version").and_then(|v| v.parse().ok()).unwrap_or(0);
     ensure!(
-        version >= 22,
-        "Java 22 or newer is needed (found {version}): it runs multi-file source programs and has the FFM API"
+        version >= 17,
+        "Java 17 or newer is needed (found {version}): older ones record too little of what a program waits for"
     );
     let exe = Path::new(&home).join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
     Ok(exe.to_string_lossy().into_owned())
 }
 
-fn tool(java: &str, name: &str) -> PathBuf {
-    Path::new(java).with_file_name(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() })
-}
-
-/// The source file in  java [options] App.java [args].
-fn entry(args: &[String]) -> Result<&str> {
+/// The source file in  java [options] App.java [args]. None for a jar or a class that is already compiled.
+fn entry(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
         i += if VALUE_OPTS.contains(&args[i].as_str()) { 2 } else { 1 };
     }
-    match args.get(i) {
-        Some(f) if f.ends_with(".java") => Ok(f),
-        _ => bail!(
-            "run the app as a source file:  fast scan -- java App.java  (jar and classpath apps aren't supported yet)"
-        ),
-    }
+    args.get(i).filter(|f| f.ends_with(".java")).map(String::as_str)
 }
 
-/// The app's sources: the folder of the source file, or every src/main/java of a build.
-fn sources(root: &Path, program: &str, args: &[String]) -> Result<Vec<PathBuf>> {
+/// Whether the command runs classes that were compiled, and no source file.
+pub(crate) fn compiled(command: &[String]) -> bool {
+    runner(&command[0]) != Some(Runner::Source) || entry(&command[1..]).is_none()
+}
+
+/// The app's sources: the folder of the source file, every src/main/java of a build, or all of the project.
+pub(crate) fn sources(root: &Path, program: &str, args: &[String]) -> Result<Vec<PathBuf>> {
     if runner(program) == Some(Runner::Source) {
-        let entry = entry(args)?;
-        return Ok(source_files(root.join(entry).parent().unwrap_or(root)));
+        let folder = entry(args).and_then(|file| Some(root.join(file).parent()?.to_path_buf()));
+        return Ok(source_files(&folder.unwrap_or_else(|| root.to_path_buf())));
     }
     let mut dirs = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -206,7 +207,7 @@ pub(crate) struct Method {
     pub calls: Vec<String>,
 }
 
-fn describe(ctx: &Ctx, java: &str, files: &[PathBuf]) -> Result<Vec<Method>> {
+pub(crate) fn describe(ctx: &Ctx, java: &str, files: &[PathBuf]) -> Result<Vec<Method>> {
     let script = ctx.fast.join("Describe.java");
     fs::write(&script, DESCRIBE)?;
     let list = ctx.fast.join("java-files.txt");
@@ -224,23 +225,6 @@ fn rel(ctx: &Ctx, p: &Path) -> String {
     util::forward_slashes(p.strip_prefix(&ctx.root).unwrap_or(p))
 }
 
-fn hotspot(ctx: &Ctx, m: &Method, total: f64, wall: f64, own: u64, incl: u64) -> Hotspot {
-    Hotspot {
-        file: rel(ctx, &m.path),
-        line: m.line,
-        end_line: m.end_line,
-        name: m.name.clone(),
-        qualname: m.name.clone(),
-        kind: "function".into(),
-        tottime: own as f64 / total * wall,
-        cumtime: incl as f64 / total * wall,
-        blockers: m.blockers.clone(),
-        calls: m.calls.clone(),
-        owner: Some(m.owner.clone()),
-        ..Hotspot::default()
-    }
-}
-
 /// The app's command, ready to run: for Gradle without a lingering daemon.
 pub(crate) fn app_command(program: &str, args: &[String]) -> Command {
     let mut cmd = Command::new(program);
@@ -252,7 +236,11 @@ pub(crate) fn app_command(program: &str, args: &[String]) -> Command {
 }
 
 pub fn profile(ctx: &Ctx, program: &str, args: &[String], duration: Option<f64>) -> Result<Profile> {
-    profile_with(ctx, program, args, duration, |java| describe(ctx, java, &sources(&ctx.root, program, args)?))
+    profile_with(ctx, program, args, duration, |java| {
+        let files = sources(&ctx.root, program, args)?;
+        ensure!(!files.is_empty(), "no Java sources in this project, so its methods can't be named");
+        describe(ctx, java, &files)
+    })
 }
 
 /// Every flight recording in `dir` is written out: there is one, none is empty, and none is still open for
@@ -279,15 +267,18 @@ fn closed(_: &Path) -> bool {
 }
 
 /// Silences Flight Recorder's startup messages, except when it fails to start.
-const QUIET_STARTUP: &str = "-Xlog:jfr+startup=error";
+const QUIET_STARTUP: &str = "-Xlog:jfr+startup=error,jfr+start=error";
 
-/// How many frames of each stack `jfr print` keeps. Its default is 5, which loses every caller that
-/// sits further up than that (streams, comparators, recursion); Flight Recorder records up to 64.
-const STACK_DEPTH: &str = "64";
+/// What is recorded besides the defaults of `profile`: every read and write, and waits from a millisecond on. Its
+/// own limits leave out what takes under 10 ms, and from Java 25 on most reads of a file.
+const EVENTS: &str = "jdk.ExecutionSample#period=5ms,jdk.NativeMethodSample#period=5ms,jdk.ThreadSleep#threshold=1ms,\
+    jdk.JavaMonitorEnter#threshold=1ms,jdk.JavaMonitorWait#threshold=1ms,jdk.ThreadPark#threshold=1ms,\
+    jdk.FileRead#threshold=0ms,jdk.FileWrite#threshold=0ms,jdk.SocketRead#threshold=1ms,\
+    jdk.SocketWrite#threshold=1ms,jdk.FileRead#throttle=off,jdk.FileWrite#throttle=off";
 
-/// The option that starts Flight Recorder, writing one recording per JVM into `dir`.
-fn recording_option(dir: &Path, window: &str) -> String {
-    format!("-XX:StartFlightRecording:filename={}/%p.jfr,settings=profile{window}", util::forward_slashes(dir))
+/// The option that starts Flight Recorder. In a folder every JVM names a file of its own.
+fn recording_option(to: &Path, window: &str) -> String {
+    format!("-XX:StartFlightRecording:filename={},settings=profile{window},{EVENTS}", util::forward_slashes(to))
 }
 
 /// `JAVA_TOOL_OPTIONS` for a build: what was there, then the recording. The JVM splits the variable
@@ -310,10 +301,11 @@ pub(crate) fn profile_with(
     let jfr_dir = ctx.fast.join("jfr");
     let _ = fs::remove_dir_all(&jfr_dir);
     fs::create_dir_all(&jfr_dir)?;
-    // with --duration, the recording also ends (and is written) on its own after that long: where
-    // the app can't be asked to close (a console app on Windows), it's then stopped without losing it
-    let window = duration.map(|d| format!(",duration={}s", d.ceil() as u64)).unwrap_or_default();
-    let record = recording_option(&jfr_dir, &window);
+    // a console app on Windows can't be asked to close: with --duration its recording ends, and is written, on
+    // its own. Java 17 then writes it only to a file that is named
+    let window = duration.filter(|_| cfg!(windows)).map(|d| format!(",duration={}s", d.ceil() as u64));
+    let to = if window.is_some() && !build { jfr_dir.join("app.jfr") } else { jfr_dir.clone() };
+    let record = recording_option(&to, &window.unwrap_or_default());
     let mut cmd = if build { app_command(program, args) } else { Command::new(program) };
     if build {
         // every JVM the build starts (Maven's own, Gradle's forked app) records itself
@@ -335,95 +327,180 @@ pub(crate) fn profile_with(
     )?;
     let wall = started.elapsed().as_secs_f64();
     ensure!(stopped || run.status.success(), "the app failed ({}):\n{}", run.status, tail(&combined(&run), 30));
-    let mut events = Vec::new();
-    let mut unreadable = None;
-    for f in fs::read_dir(&jfr_dir)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jfr")) {
-        let printed = output(
-            Command::new(tool(&java, "jfr"))
-                .args(["print", "--events", "jdk.ExecutionSample", "--stack-depth", STACK_DEPTH, "--json"])
-                .arg(&f),
-            "jfr",
-        )?;
-        if !printed.status.success() {
-            // a helper JVM the build stopped before it wrote its recording (Kotlin's compiler daemon)
-            unreadable.get_or_insert_with(|| tail(&combined(&printed), 10));
-            continue;
-        }
-        let mut recording: Value = serde_json::from_slice(&printed.stdout).context("parsing the flight recording")?;
-        // the events are moved out, not cloned: a long recording is a lot of JSON
-        let list = recording.get_mut("recording").and_then(|r| r.get_mut("events")).map(Value::take);
-        if let Some(Value::Array(list)) = list {
-            events.extend(list);
-        }
-    }
-    if let (true, Some(log)) = (events.is_empty(), unreadable) {
-        bail!("reading the flight recording failed:\n{log}");
-    }
-    ensure!(!events.is_empty(), "no flight recording was written: did a JVM run the app?");
-
+    let recorded = read_recordings(ctx, &java, &jfr_dir)?;
     let methods = describe(&java)?;
-    let mut by_name: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    rows(ctx, &recorded, &methods, wall)
+}
+
+fn read_recordings(ctx: &Ctx, java: &str, dir: &Path) -> Result<Recorded> {
+    let (script, out) = (ctx.fast.join("Recording.java"), ctx.fast.join("java-recording.json"));
+    fs::write(&script, RECORDING)?;
+    let run =
+        output(Command::new(java).arg(&script).arg(dir).arg(&out).current_dir(&ctx.root).stdin(Stdio::null()), "java")?;
+    ensure!(run.status.success(), "reading the flight recording failed:\n{}", tail(&combined(&run), 20));
+    let recorded: Recorded = serde_json::from_slice(&fs::read(&out)?).context("parsing the flight recording")?;
+    if let (true, Some(said)) = (recorded.runs.is_empty(), recorded.unreadable.first()) {
+        bail!("reading the flight recording failed:\n{said}");
+    }
+    ensure!(!recorded.runs.is_empty(), "no flight recording was written: did a JVM run the app?");
+    Ok(recorded)
+}
+
+/// Finds the method of the app a frame stands for. A lambda, an anonymous class or a coroutine is compiled under a
+/// name of its own: its line says which method it is written in.
+fn resolver(methods: &[Method]) -> impl Fn(&str) -> Option<(usize, u32)> {
+    let outer = |class: &str| class.split('$').next().unwrap_or(class).to_owned();
+    let mut by_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut by_file: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, m) in methods.iter().enumerate() {
-        by_name.entry((m.class.clone(), m.name.clone())).or_default().push(i);
+        by_name.entry((&m.class, &m.name)).or_default().push(i);
+        by_file.entry(outer(&m.class)).or_default().push(i);
     }
-    let (mut total, mut own, mut incl) = (0u64, HashMap::<usize, u64>::new(), HashMap::<usize, u64>::new());
-    let mut lines = HashMap::<(usize, u32), u64>::new();
-    for ev in &events {
-        let Some(frames) = ev["values"]["stackTrace"]["frames"].as_array() else { continue };
-        if frames.is_empty() {
-            continue;
+    move |frame| {
+        let (class, method, line) = waits::parts(frame);
+        let within = |i: &usize| methods[*i].line <= line && line <= methods[*i].end_line;
+        let named = by_name.get(&(class, method)).map(Vec::as_slice).unwrap_or_default();
+        if let Some(i) = named.iter().copied().find(within) {
+            return Some((i, line));
         }
-        total += 1;
-        // A sample that stopped inside the JDK (ArrayList.contains, a stream stage) is the cost of the app's
-        // method that called it.
-        let mut at = Vec::new();
-        let app: Vec<Option<usize>> = frames
-            .iter()
-            .map(|f| {
-                let class = f["method"]["type"]["name"].as_str().unwrap_or_default().replace('/', ".");
-                let name = f["method"]["name"].as_str().unwrap_or_default().to_string();
-                let cands = by_name.get(&(class, name))?;
-                let line = f["lineNumber"].as_i64().unwrap_or(0) as u32;
-                let within = |i: usize| methods[i].line <= line && line <= methods[i].end_line;
-                let method = *cands.iter().find(|&&i| within(i)).unwrap_or(&cands[0]);
-                if within(method) && !at.iter().any(|(seen, _)| *seen == method) {
-                    at.push((method, line));
-                }
-                Some(method)
-            })
-            .collect();
-        for place in at {
-            *lines.entry(place).or_default() += 1;
-        }
-        credit(app, 1, &mut own, &mut incl);
+        let length = |i: &usize| methods[*i].end_line - methods[*i].line;
+        let inside = by_file.get(&outer(class))?.iter().copied().filter(within).min_by_key(length);
+        inside.map(|i| (i, line)).or_else(|| named.first().map(|i| (*i, 0)))
     }
-    ensure!(total > 0, "the flight recording has no samples: does the app run long enough (a second or more)?");
-    let mut keep: Vec<usize> = incl.keys().copied().collect();
-    let helpers: Vec<usize> = keep
+}
+
+/// The library a frame is of. What everything is made of, texts and lists of the language, says nothing by its name.
+fn library(frame: &str) -> Option<String> {
+    let (class, ..) = waits::parts(frame);
+    let package = class.rsplit_once('.')?.0;
+    let own = ["java.lang", "java.util", "java.io", "jdk.", "sun.", "kotlin", "kotlin.collections", "kotlin.jvm"];
+    let plain = own.iter().any(|p| package == *p || p.ends_with('.') && package.starts_with(p))
+        || ["java.lang.", "kotlin.jvm."].iter().any(|p| package.starts_with(p));
+    (!plain).then(|| package.split('.').take(3).collect::<Vec<_>>().join("."))
+}
+
+fn rows(ctx: &Ctx, recorded: &Recorded, methods: &[Method], wall: f64) -> Result<Profile> {
+    let resolve = resolver(methods);
+    let own: Vec<Option<(usize, u32)>> = recorded.frames.iter().map(|f| resolve(f)).collect();
+    let of_app = |run: &&Run| run.spans.iter().any(|s| recorded.stacks[s.4].iter().any(|f| own[*f].is_some()));
+    // A build starts JVMs of its own. The app is the one most of its methods were seen in.
+    let run = recorded.runs.iter().filter(of_app).max_by(|a, b| a.seconds.total_cmp(&b.seconds)).context(
+        "no sample landed in the app's own methods: does it run long enough (a second or more), and are its sources in this project?",
+    )?;
+    let mut asked: BTreeMap<(WaitKind, usize, u32), Asked> = BTreeMap::new();
+    let mut sources: HashMap<&Path, String> = HashMap::new();
+    let seen: Vec<Seen> = run
+        .spans
         .iter()
-        .flat_map(|&i| {
-            let m = &methods[i];
-            methods
-                .iter()
-                .enumerate()
-                .filter(move |(_, h)| h.class == m.class && m.calls.contains(&h.name))
-                .map(|(j, _)| j)
+        .map(|span| {
+            let stack = &recorded.stacks[span.4];
+            let mut app: Vec<(usize, u32)> = Vec::new();
+            for &(method, mut line) in stack.iter().filter_map(|f| own[*f].as_ref()) {
+                if span.0 == waits::ENTER && app.is_empty() {
+                    let path = methods[method].path.as_path();
+                    let text = sources.entry(path).or_insert_with(|| fs::read_to_string(path).unwrap_or_default());
+                    line = waits::entered(text, line, methods[method].line);
+                }
+                if !app.iter().any(|(known, _)| *known == method) {
+                    app.push((method, line));
+                }
+            }
+            let Some(below) = stack.iter().position(|f| own[*f].is_some()) else {
+                return Seen { app, ..Seen::default() };
+            };
+            let calls: Vec<&str> = stack[..below].iter().map(|f| recorded.frames[*f].as_str()).collect();
+            let at = app.first().map(|&(method, line)| (method, if line > 0 { line } else { methods[method].line }));
+            let wait = if span.0 == START { Some(WaitKind::Process) } else { classify(span.0, &calls, span.5 >= 0) };
+            if let (Some(kind), Some((method, line))) = (wait, at)
+                && (span.0 == START || span.0 == waits::READ && span.5 >= 0 && span.6 == 1)
+            {
+                let site = asked.entry((kind, method, line)).or_default();
+                site.count += 1;
+                *site.things.entry(span.5).or_default() += 1;
+            }
+            // a wait that says nothing must not count as computing
+            let idle = span.0 > NATIVE && wait.is_none();
+            Seen { app, at, wait, idle }
         })
         .collect();
-    keep.extend(helpers);
+    let mut ticks = waits::ticks(run);
+    // Until its own code runs, a JVM starts, and with `java App.java` also compiles.
+    let started = ticks.iter().position(|t| t.samples.iter().any(|(_, s)| !seen[*s].app.is_empty())).unwrap_or(0);
+    let starting: f64 = ticks.drain(..started).map(|t| t.weight).sum();
+    let Tally { own: mine, total, lines, waits: waited, ran } = crate::ticks::tally(&ticks, &seen, wall);
+    ensure!(
+        !total.is_empty(),
+        "no sample landed in the app's own methods: does it run long enough (a second or more)?"
+    );
+    let mut keep: Vec<usize> = total.keys().copied().collect();
+    for i in keep.clone() {
+        let m = &methods[i];
+        let helper = |(_, h): &(usize, &Method)| h.class == m.class && m.calls.contains(&h.name);
+        keep.extend(methods.iter().enumerate().filter(helper).map(|(j, _)| j));
+    }
     keep.sort_unstable();
     keep.dedup();
-    let functions = keep
-        .into_iter()
-        .map(|i| {
-            let whole = incl.get(&i).copied().unwrap_or(0);
-            let mut row = hotspot(ctx, &methods[i], total as f64, wall, own.get(&i).copied().unwrap_or(0), whole);
-            let own_lines = lines.iter().filter(|((method, _), _)| *method == i);
-            row.lines = hottest(own_lines.map(|((_, line), n)| (*line, *n as f64)), whole as f64, total as f64);
-            row
+    let functions: Vec<Hotspot> = keep
+        .iter()
+        .map(|&i| {
+            let m = &methods[i];
+            let spent = |of: &BTreeMap<usize, f64>| of.get(&i).copied().unwrap_or(0.0).min(wall);
+            let cumtime = spent(&total);
+            let at = lines.range((i, 1)..=(i, u32::MAX)).map(|(&(_, line), &s)| (line, s));
+            Hotspot {
+                file: rel(ctx, &m.path),
+                line: m.line,
+                end_line: m.end_line,
+                name: m.name.clone(),
+                qualname: m.name.clone(),
+                kind: "function".into(),
+                tottime: spent(&mine),
+                cumtime,
+                lines: hottest(at, cumtime, wall),
+                blockers: m.blockers.clone(),
+                calls: m.calls.clone(),
+                owner: Some(m.owner.clone()),
+                ..Hotspot::default()
+            }
         })
         .collect();
-    Ok(Profile { wall, functions, notes: Vec::new(), called: None, waits: Vec::new() })
+    let bare = |f: &str| f.rsplit_once(':').map_or(0, |(name, _)| name.len());
+    let stack = |s: usize| recorded.stacks[run.spans[s].4].iter().map(|f| recorded.frames[*f].as_str());
+    // A frame is told once, whatever its line: its first line says which method it is.
+    let place: HashMap<&str, usize> = (recorded.frames.iter().zip(&own).rev())
+        .filter_map(|(f, own)| Some((&f[..bare(f)], keep.binary_search(&own.as_ref()?.0).ok()?)))
+        .collect();
+    let mut called = Called::new(
+        ran.iter().map(|(&s, &seconds)| (seconds, stack(s).map(|f| &f[..bare(f)]).collect())),
+        &functions,
+        |frame| place.get(frame).copied(),
+        library,
+    );
+    let busy = ran.values().sum::<f64>();
+    let up: f64 = ticks.iter().map(|t| t.weight).sum();
+    let collecting = run.collecting.min((up - busy).max(0.0));
+    called.add(COLLECTOR, collecting);
+    called.add(IDLE, up - busy - collecting);
+    called.add("(start of the runtime)", (wall - up).max(starting));
+    let waits = waited
+        .into_iter()
+        .map(|((kind, i, line), seconds)| {
+            let site = asked.get(&(kind, i, line));
+            let program = site.filter(|s| kind == WaitKind::Process && s.things.len() == 1);
+            let command = program.and_then(|s| recorded.paths.get(usize::try_from(*s.things.keys().next()?).ok()?));
+            Wait {
+                kind,
+                file: rel(ctx, &methods[i].path),
+                name: methods[i].name.clone(),
+                line,
+                seconds: seconds.min(wall),
+                count: site.map(|s| s.count),
+                distinct: site.map(|s| s.things.len() as u64),
+                what: command.and_then(|c| util::program_stem(c.split_whitespace().next()?).into()),
+            }
+        })
+        .collect();
+    Ok(Profile { wall, functions, notes: Vec::new(), called: Some(called), waits })
 }
 
 // ------------------------------------------------------------------ editing the source
@@ -478,10 +555,15 @@ mod tests {
         let record = recording_option(Path::new("C:\\Users\\First Last\\app\\.fast\\jfr"), ",duration=5s");
         assert_eq!(
             record,
-            "-XX:StartFlightRecording:filename=C:/Users/First Last/app/.fast/jfr/%p.jfr,settings=profile,duration=5s"
+            format!(
+                "-XX:StartFlightRecording:filename=C:/Users/First Last/app/.fast/jfr,settings=profile,duration=5s,{EVENTS}"
+            )
         );
-        assert_eq!(tool_options("", &record), format!("\"{record}\" -Xlog:jfr+startup=error"));
-        assert_eq!(tool_options("-Xmx1g", &record), format!("-Xmx1g \"{record}\" -Xlog:jfr+startup=error"));
+        assert_eq!(tool_options("", &record), format!("\"{record}\" -Xlog:jfr+startup=error,jfr+start=error"));
+        assert_eq!(
+            tool_options("-Xmx1g", &record),
+            format!("-Xmx1g \"{record}\" -Xlog:jfr+startup=error,jfr+start=error")
+        );
 
         if !Command::new("java").arg("-version").output().is_ok_and(|o| o.status.success()) {
             eprintln!("no java on PATH, skipping");

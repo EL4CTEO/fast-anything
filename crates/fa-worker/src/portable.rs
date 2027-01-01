@@ -648,12 +648,16 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String], measured: 
     // Sampling the program as it is takes one more run. The timers for Rust need several builds, so
     // they only follow when the samples say nothing.
     #[cfg(windows)]
+    use crate::collect::native::program as with_symbols;
+    #[cfg(unix)]
+    use crate::collect::watched::program as with_symbols;
     if !supported
+        && (cfg!(windows) || !rust)
         && w.drive.is_none()
         && let started = argv(w)
         && (r.profile_command.is_empty() && w.profile.is_none() || started == args)
         && let (folder, _) = run::workload_cwd(&r.base, w)?
-        && let Some(built) = started.first().and_then(|program| crate::collect::native::program(program, &folder))
+        && let Some(built) = started.first().and_then(|program| with_symbols(program, &folder))
     {
         Events.step("Sampling the program with its own symbols");
         // The same start as the measured run: declared outputs gone and the reset commands run.
@@ -666,9 +670,12 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String], measured: 
             .envs(envs)
             .timeout(limit)
             .keep_tail(64 * 1024);
+        #[cfg(windows)]
         let found = crate::collect::native::profile(&start, &built, &r.base, measured, clean);
+        #[cfg(unix)]
+        let found = crate::collect::watched::profile(start, &built, "cc", &r.base, measured, clean);
         let named = |found: &Value| found["functions"].as_array().is_some_and(|rows| !rows.is_empty());
-        if !rust || found.as_ref().is_ok_and(named) {
+        if cfg!(windows) && !rust || found.as_ref().is_ok_and(named) {
             let mut found = found?;
             if p.config.checks.build.is_none() {
                 found["prebuilt"] = json!(true);
@@ -680,7 +687,6 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String], measured: 
         }
     }
     // A compile command: the same program is built with its symbols. The timers follow when that says nothing.
-    #[cfg(windows)]
     if compiler(program) && w.cwd.is_none() && w.env.is_empty() && w.drive.is_none() {
         let dir = tempfile::tempdir().context("a folder for the build")?;
         let envs = p.tree_env(&r.base);
@@ -689,7 +695,11 @@ fn collector(p: &Project, w: &Workload, r: &Request, args: &[String], measured: 
             let clean = || run::tidy(p, &r.base, w, Hygiene::copy(), &Events).map(|_| ());
             let limit = w.timeout.map(|t| t.duration()).unwrap_or(Duration::from_secs(300));
             let start = fa_sys::proc::Command::new(&built, &r.base).args(&rest).envs(envs).timeout(limit);
-            let found = crate::collect::native::profile(&start.keep_tail(64 * 1024), &built, &r.base, measured, clean);
+            let start = start.keep_tail(64 * 1024);
+            #[cfg(windows)]
+            let found = crate::collect::native::profile(&start, &built, &r.base, measured, clean);
+            #[cfg(unix)]
+            let found = crate::collect::watched::profile(start, &built, program, &r.base, measured, clean);
             if let Ok(found) = found
                 && found["functions"].as_array().is_some_and(|rows| !rows.is_empty())
             {

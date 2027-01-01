@@ -27,3 +27,6 @@ fa-proof.workspace = true
 fa-sys.workspace = true
 fa-detect.workspace = true
 fa-profiles.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+addr2line.workspace = true

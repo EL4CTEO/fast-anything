@@ -57,14 +57,15 @@ public class Describe {
                     if (m instanceof MethodTree mt && mt.getModifiers().getFlags().contains(Modifier.STATIC)) statics.add(mt.getName().toString());
                 }
                 for (Tree m : ct.getMembers()) {
-                    if (m instanceof MethodTree mt && mt.getBody() != null && mt.getReturnType() != null) method(mt, bin, own, ct.getSimpleName().toString(), fields, statics);
+                    if (m instanceof MethodTree mt && mt.getBody() != null) method(mt, bin, own, ct.getSimpleName().toString(), fields, statics);
                     else if (m instanceof ClassTree) classes(List.of(m), bin + "$", own + ".");
                 }
             }
         }
 
         void method(MethodTree mt, String bin, String owner, String simple, Set<String> fields, Set<String> statics) {
-            String name = mt.getName().toString();
+            // A constructor goes by the name of its class.
+            String name = mt.getReturnType() == null ? simple : mt.getName().toString();
             List<String> blockers = new ArrayList<>(), warnings = new ArrayList<>();
             var flags = mt.getModifiers().getFlags();
             if (!flags.contains(Modifier.STATIC)) blockers.add("instance method");
@@ -72,7 +73,7 @@ public class Describe {
             if (!mt.getTypeParameters().isEmpty()) blockers.add("generic method");
             if (!mt.getThrows().isEmpty()) blockers.add("declares checked exceptions");
             if (flags.contains(Modifier.SYNCHRONIZED)) blockers.add("synchronized");
-            String returns = text(mt.getReturnType());
+            String returns = mt.getReturnType() == null ? "void" : text(mt.getReturnType());
             if (returns.equals("void")) blockers.add("returns nothing (void)");
             else if (!supported(returns)) blockers.add("returns a " + returns);
             StringBuilder params = new StringBuilder("[");

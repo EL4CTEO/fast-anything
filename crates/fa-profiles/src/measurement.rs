@@ -67,7 +67,7 @@ pub(super) fn collect(
         None => command,
     };
     let lang = crate::cfamily::refine(Lang::detect(&command[0])?, &command[1..]);
-    let lang = crate::kotlin::refine(lang, &command[0], &ctx.root);
+    let lang = crate::kotlin::refine(lang, &command, &ctx.root);
     ensure!(!keep_failed || lang.supports_keep_failed(), "--keep-failed only works with Python apps for now");
     if let Some(d) = duration {
         ensure!(lang.stops_after_duration(), "--duration is unavailable for {} on this platform", lang.label());
