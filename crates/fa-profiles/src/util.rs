@@ -37,6 +37,34 @@ pub fn forward_slashes(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
+/// `p` as a report names it: from the project's folder, with forward slashes.
+pub fn relative(root: &Path, p: &Path) -> String {
+    forward_slashes(p.strip_prefix(root).unwrap_or(p))
+}
+
+/// The files under `start` that `keep` wants, in name order. A folder that starts with a dot, or that
+/// `skip` names, is not entered.
+pub fn files_under(start: &Path, skip: &[&str], keep: impl Fn(&str, &Path) -> bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![start.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if p.is_dir() {
+                if !name.starts_with('.') && !skip.contains(&name.as_str()) {
+                    stack.push(p);
+                }
+            } else if keep(&name, &p) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub fn output(cmd: &mut Command, what: &str) -> Result<Output> {
     cmd.output().with_context(|| format!("couldn't start {what} ({})", cmd.get_program().to_string_lossy()))
 }

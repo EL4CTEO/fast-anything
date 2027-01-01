@@ -5,6 +5,7 @@
 use crate::backend::{Lang, Profile};
 use crate::java::{self, Method, Runner};
 use crate::measurement::Ctx;
+use crate::util;
 use anyhow::{Result, ensure};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,24 +23,9 @@ fn everywhere(program: &str) -> bool {
 }
 
 fn kotlin_files(root: &Path, everywhere: bool) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
-                if !name.starts_with('.') && !["build", "target", "out", "node_modules"].contains(&name.as_str()) {
-                    stack.push(p);
-                }
-            } else if name.ends_with(".kt") && (everywhere || in_kotlin_sources(&p)) {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
+    util::files_under(root, &["build", "target", "out", "node_modules"], |name, p| {
+        name.ends_with(".kt") && (everywhere || in_kotlin_sources(p))
+    })
 }
 
 /// .../src/main/kotlin/...
@@ -198,7 +184,7 @@ fn matching(code: &[u8], open: usize) -> Option<usize> {
     for (k, &ch) in code.iter().enumerate().skip(open) {
         if ch == o {
             depth += 1;
-        } else if ch == c {
+        } else if ch == c && !(c == b'>' && k > 0 && code[k - 1] == b'-') {
             depth -= 1;
             if depth == 0 {
                 return Some(k);
@@ -267,6 +253,46 @@ const NONDET: &[&str] = &[
 ];
 const COROUTINES: &[&str] = &["launch", "async", "runBlocking", "withContext", "delay("];
 
+/// The scope a `{` opens, told by the header before it.
+fn opened(header: &str, parent: &Scope, qualify: &dyn Fn(&str) -> String) -> Scope {
+    let w = words(header);
+    if matches!(parent, Scope::Other) || w.contains(&"fun") {
+        Scope::Other
+    } else if let Some(k) = w.iter().position(|x| *x == "object") {
+        let anonymous =
+            header.contains('=') || header[header.find("object").unwrap_or(0) + 6..].trim_start().starts_with(':');
+        let companion = k > 0 && w[k - 1] == "companion";
+        let named = w.get(k + 1).filter(|n| n.chars().next().is_some_and(char::is_alphabetic)).map(|n| n.to_string());
+        match (parent, anonymous, companion) {
+            (_, true, _) => Scope::Other,
+            (Scope::Type { jvm, name, .. }, _, true) => {
+                let own = named.unwrap_or_else(|| "Companion".into());
+                Scope::Type { jvm: format!("{jvm}${own}"), name: name.clone(), object: true }
+            }
+            (Scope::Top, _, false) => {
+                let own = named.unwrap_or_default();
+                Scope::Type { jvm: qualify(&own), name: own, object: true }
+            }
+            (Scope::Type { jvm, name, .. }, _, false) => {
+                let own = named.unwrap_or_default();
+                Scope::Type { jvm: format!("{jvm}${own}"), name: format!("{name}.{own}"), object: true }
+            }
+            _ => Scope::Other,
+        }
+    } else if let Some(k) = w.iter().position(|x| *x == "class" || *x == "interface") {
+        let own = w.get(k + 1).map(|s| s.to_string()).unwrap_or_default();
+        match parent {
+            Scope::Top => Scope::Type { jvm: qualify(&own), name: own, object: false },
+            Scope::Type { jvm, name, .. } => {
+                Scope::Type { jvm: format!("{jvm}${own}"), name: format!("{name}.{own}"), object: false }
+            }
+            Scope::Other => Scope::Other,
+        }
+    } else {
+        Scope::Other
+    }
+}
+
 /// Every function fast-anything can name in one Kotlin file.
 fn describe_file(path: &Path) -> Vec<Method> {
     let Ok(src) = fs::read_to_string(path) else { return vec![] };
@@ -308,47 +334,8 @@ fn describe_file(path: &Path) -> Vec<Method> {
     while i < c.len() {
         match c[i] {
             b'{' => {
-                let header = code[boundary..i].trim();
-                let w = words(header);
                 let parent = stack.last().cloned().unwrap_or(Scope::Other);
-                let scope = if matches!(parent, Scope::Other) || w.contains(&"fun") {
-                    Scope::Other
-                } else if let Some(k) = w.iter().position(|x| *x == "object") {
-                    let anonymous = header.contains('=')
-                        || header[header.find("object").unwrap_or(0) + 6..].trim_start().starts_with(':');
-                    let companion = k > 0 && w[k - 1] == "companion";
-                    let named = w
-                        .get(k + 1)
-                        .filter(|n| n.chars().next().is_some_and(char::is_alphabetic))
-                        .map(|n| n.to_string());
-                    match (&parent, anonymous, companion) {
-                        (_, true, _) => Scope::Other,
-                        (Scope::Type { jvm, name, .. }, _, true) => {
-                            let own = named.unwrap_or_else(|| "Companion".into());
-                            Scope::Type { jvm: format!("{jvm}${own}"), name: name.clone(), object: true }
-                        }
-                        (Scope::Top, _, false) => {
-                            let own = named.unwrap_or_default();
-                            Scope::Type { jvm: qualify(&own), name: own, object: true }
-                        }
-                        (Scope::Type { jvm, name, .. }, _, false) => {
-                            let own = named.unwrap_or_default();
-                            Scope::Type { jvm: format!("{jvm}${own}"), name: format!("{name}.{own}"), object: true }
-                        }
-                        _ => Scope::Other,
-                    }
-                } else if let Some(k) = w.iter().position(|x| *x == "class" || *x == "interface") {
-                    let own = w.get(k + 1).map(|s| s.to_string()).unwrap_or_default();
-                    match &parent {
-                        Scope::Top => Scope::Type { jvm: qualify(&own), name: own, object: false },
-                        Scope::Type { jvm, name, .. } => {
-                            Scope::Type { jvm: format!("{jvm}${own}"), name: format!("{name}.{own}"), object: false }
-                        }
-                        Scope::Other => Scope::Other,
-                    }
-                } else {
-                    Scope::Other
-                };
+                let scope = opened(code[boundary..i].trim(), &parent, &qualify);
                 stack.push(scope);
                 boundary = i + 1;
             }
@@ -417,6 +404,8 @@ fn describe_file(path: &Path) -> Vec<Method> {
                         while k < c.len() {
                             match c[k] {
                                 b'<' | b'(' => depth += 1,
+                                // the arrow of a function type closes nothing
+                                b'>' if c[k - 1] == b'-' => {}
                                 b'>' | b')' => depth -= 1,
                                 b'{' | b'=' | b'\n' if depth == 0 => break,
                                 _ => {}
@@ -592,6 +581,21 @@ mod tests {
         );
         let named = describe_text("tools.kt", "@file:JvmName(\"Tools\")\npackage demo\nfun one(): Int { return 1 }\n");
         assert_eq!(named[0].class, "demo.Tools");
+    }
+
+    #[test]
+    fn the_arrow_of_a_function_type_closes_no_bracket() {
+        let ms = describe_text(
+            "arrows.kt",
+            "package demo\n\n\
+             fun adder(n: Int): (Int) -> Int {\n    return { it + n }\n}\n\n\
+             fun <F : (Int) -> Int> apply(f: F): Int {\n    return f(1)\n}\n\n\
+             fun after(x: Int): Int {\n    return x\n}\n",
+        );
+        let names: Vec<&str> = ms.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["adder", "apply", "after"]);
+        assert_eq!((ms[0].line, ms[0].end_line), (3, 5));
+        assert_eq!((ms[1].line, ms[1].end_line), (7, 9));
     }
 
     #[test]

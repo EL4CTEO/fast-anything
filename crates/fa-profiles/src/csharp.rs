@@ -230,24 +230,9 @@ fn helper(ctx: &Ctx, dotnet: &str, mode: &str, input: &Path, out: &Path) -> Resu
 // ------------------------------------------------------------------ scan
 
 fn source_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
-                if !name.starts_with('.') && !["bin", "obj", "node_modules", "target"].contains(&name.as_str()) {
-                    stack.push(p);
-                }
-            } else if name.ends_with(".cs") && !name.starts_with("FastAnything") {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
+    util::files_under(dir, &["bin", "obj", "node_modules", "target"], |name, _| {
+        name.ends_with(".cs") && !name.starts_with("FastAnything")
+    })
 }
 
 #[derive(Deserialize, Clone)]
@@ -527,10 +512,6 @@ fn library(frame: &str) -> String {
     parts[..parts.len().saturating_sub(2).clamp(1, 2)].join(".")
 }
 
-fn rel(ctx: &Ctx, p: &Path) -> String {
-    util::forward_slashes(p.strip_prefix(&ctx.root).unwrap_or(p))
-}
-
 /// `duration`: stop the app after that many seconds, for GUIs and servers that run until closed.
 pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) -> Result<Profile> {
     let run = DotnetRun::parse(args)?;
@@ -682,7 +663,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             let cumtime = spent(&incl);
             let at = lines.range((i, 0)..=(i, u32::MAX)).map(|(&(_, line), &s)| (line, s));
             Hotspot {
-                file: rel(ctx, &m.path),
+                file: util::relative(&ctx.root, &m.path),
                 line: m.line,
                 end_line: m.end_line,
                 name: m.name.clone(),
@@ -714,7 +695,7 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         .into_iter()
         .map(|((kind, i, line), seconds)| Wait {
             kind,
-            file: rel(ctx, &methods[i].path),
+            file: util::relative(&ctx.root, &methods[i].path),
             name: methods[i].name.clone(),
             line,
             seconds: seconds.min(wall),

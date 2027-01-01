@@ -1844,6 +1844,15 @@ class Probe:
             entry = self.idle_cache[id(code)] = (code, r)
         return entry[1]
 
+    def _entry(self, chain):
+        """The function a thread was started to run: its outermost one that is not the library's."""
+        refs = self.funcs.refs
+        for i in reversed(chain):
+            name = refs[i].co_filename if i else "<"
+            if name[:1] != "<" and not _normcase(name).startswith(_STDLIB_DIR):
+                return i
+        return chain[-1]
+
     def _sample(self, dt):
         funcs = self.funcs
         by_code = funcs.by_code
@@ -1853,6 +1862,7 @@ class Probe:
         # This very frame owns the snapshot. Keeping it in the dict makes
         # a cycle that pins every sampled thread's locals until a cyclic GC.
         frames.pop(threading.get_ident(), None)
+        seen = []  # (entry function, chain, places) of each thread that is doing something
         for tid, frame in frames.items():
             if tid in skip:
                 continue
@@ -1893,6 +1903,13 @@ class Probe:
                 places.clear()
             elif not chain:
                 continue
+            seen.append((None if tid == main_id else self._entry(chain), chain, places))
+        # Threads that run the same function side by side (a pool) share the tick, so that their times add
+        # up to the time that passed and not to one run each.
+        entries = [entry for entry, _, _ in seen]
+        each = dt
+        for entry, chain, places in seen:
+            dt = each if entry is None else each / entries.count(entry)
             # Hot loops often have the same callers for thousands of samples.
             # Keep bounded plans of integer slots, never frames or instruction
             # positions. Recursion charges each inclusive slot and edge once.
@@ -1925,7 +1942,7 @@ class Probe:
                 keep = sorted(stacks.items(), key=lambda kv: -kv[1])[: _MAX_STACKS_KEPT // 2]
                 self.stacks = dict(keep)
         self.samples += 1
-        self.sampled_s += dt
+        self.sampled_s += each
 
     # -- tests ---------------------------------------------------------------------------------
 

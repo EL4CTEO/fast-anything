@@ -175,23 +175,9 @@ pub(crate) fn sources(root: &Path, program: &str, args: &[String]) -> Result<Vec
 }
 
 fn source_files(start: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![start.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if p.is_dir() {
-                if !name.starts_with('.') && !["target", "build", "out", "node_modules"].contains(&name.as_str()) {
-                    stack.push(p);
-                }
-            } else if name.ends_with(".java") && !name.starts_with("FastAnything") {
-                out.push(p);
-            }
-        }
-    }
-    out
+    util::files_under(start, &["target", "build", "out", "node_modules"], |name, _| {
+        name.ends_with(".java") && !name.starts_with("FastAnything")
+    })
 }
 
 /// A method the profile can name: its JVM class (as the flight recording has it) and its source.
@@ -219,10 +205,6 @@ pub(crate) fn describe(ctx: &Ctx, java: &str, files: &[PathBuf]) -> Result<Vec<M
     )?;
     ensure!(run.status.success(), "reading the Java sources failed:\n{}", tail(&combined(&run), 20));
     serde_json::from_str(&fs::read_to_string(&out)?).context("reading the method list")
-}
-
-fn rel(ctx: &Ctx, p: &Path) -> String {
-    util::forward_slashes(p.strip_prefix(&ctx.root).unwrap_or(p))
 }
 
 /// The app's command, ready to run: for Gradle without a lingering daemon.
@@ -448,7 +430,7 @@ fn rows(ctx: &Ctx, recorded: &Recorded, methods: &[Method], wall: f64) -> Result
             let cumtime = spent(&total);
             let at = lines.range((i, 1)..=(i, u32::MAX)).map(|(&(_, line), &s)| (line, s));
             Hotspot {
-                file: rel(ctx, &m.path),
+                file: util::relative(&ctx.root, &m.path),
                 line: m.line,
                 end_line: m.end_line,
                 name: m.name.clone(),
@@ -490,7 +472,7 @@ fn rows(ctx: &Ctx, recorded: &Recorded, methods: &[Method], wall: f64) -> Result
             let command = program.and_then(|s| recorded.paths.get(usize::try_from(*s.things.keys().next()?).ok()?));
             Wait {
                 kind,
-                file: rel(ctx, &methods[i].path),
+                file: util::relative(&ctx.root, &methods[i].path),
                 name: methods[i].name.clone(),
                 line,
                 seconds: seconds.min(wall),

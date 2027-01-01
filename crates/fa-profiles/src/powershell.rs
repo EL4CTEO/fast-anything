@@ -96,24 +96,10 @@ fn entry(args: &[String]) -> Result<(&[String], &str, &[String])> {
 
 fn source_files(root: &Path, entry: &str) -> Vec<PathBuf> {
     let start = root.join(entry).parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
-    let mut out = Vec::new();
-    let mut stack = vec![start];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            if p.is_dir() {
-                if !name.starts_with('.') && !["node_modules", "bin", "obj", "target"].contains(&name.as_str()) {
-                    stack.push(p);
-                }
-            } else if (name.ends_with(".ps1") || name.ends_with(".psm1")) && !name.ends_with(".tests.ps1") {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
+    util::files_under(&start, &["node_modules", "bin", "obj", "target"], |name, _| {
+        let name = name.to_ascii_lowercase();
+        (name.ends_with(".ps1") || name.ends_with(".psm1")) && !name.ends_with(".tests.ps1")
+    })
 }
 
 #[derive(Deserialize, Clone)]
@@ -287,12 +273,8 @@ fn describe(ctx: &Ctx, exe: &str, files: &[PathBuf], script_run: &str) -> Result
     Ok((funcs, marks))
 }
 
-fn rel(ctx: &Ctx, p: &Path) -> String {
-    util::forward_slashes(p.strip_prefix(&ctx.root).unwrap_or(p))
-}
-
 fn hotspot(ctx: &Ctx, f: &Func, calls: u64, own: f64, cum: f64) -> Hotspot {
-    let file = rel(ctx, &f.path);
+    let file = util::relative(&ctx.root, &f.path);
     Hotspot {
         file,
         line: f.line,
@@ -413,7 +395,7 @@ fn waits(ctx: &Ctx, marks: &[(usize, &Mark)], measured: &Value) -> Vec<Wait> {
         let name = if m.function.is_empty() { TOP } else { &m.function };
         let wait = Wait {
             kind,
-            file: rel(ctx, &m.path),
+            file: util::relative(&ctx.root, &m.path),
             name: name.to_string(),
             line: m.line,
             seconds: took[0].as_f64().unwrap_or(0.0),
@@ -473,7 +455,10 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
         .collect();
     for (path, text) in texts {
         if utf16(&text) {
-            notes.push(format!("{} is UTF-16: save it as UTF-8 to have its functions ranked", rel(ctx, path)));
+            notes.push(format!(
+                "{} is UTF-16: save it as UTF-8 to have its functions ranked",
+                util::relative(&ctx.root, path)
+            ));
             continue;
         }
         let here: Vec<(usize, &Mark)> = marks.iter().copied().filter(|(_, m)| m.path == path).collect();
@@ -509,8 +494,13 @@ pub fn profile(ctx: &Ctx, exe: &str, args: &[String], duration: Option<f64>) -> 
     }
     // The script's code outside functions, as a row of its own.
     let path = ctx.root.join(script);
-    let top: Vec<(usize, &Mark)> =
-        marks.iter().copied().filter(|(_, m)| m.function.is_empty() && rel(ctx, &m.path) == rel(ctx, &path)).collect();
+    let top: Vec<(usize, &Mark)> = marks
+        .iter()
+        .copied()
+        .filter(|(_, m)| {
+            m.function.is_empty() && util::relative(&ctx.root, &m.path) == util::relative(&ctx.root, &path)
+        })
+        .collect();
     if let Some((_, first)) = top.first() {
         let code = Func {
             path: first.path.clone(),

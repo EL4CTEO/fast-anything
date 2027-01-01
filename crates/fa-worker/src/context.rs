@@ -170,7 +170,7 @@ fn charged(p: &Profile, started: &Children) -> HashMap<String, f64> {
             },
         );
         let Some((i, f)) = owner else { continue };
-        if wait == Some(Waits::Thread) {
+        if matches!(wait, Some(Waits::Thread | Waits::Loop)) {
             continue;
         }
         *seconds.entry(f.symbol.id()).or_default() += stack.self_s;

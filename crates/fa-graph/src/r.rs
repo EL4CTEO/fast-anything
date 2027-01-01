@@ -8,7 +8,7 @@
 use crate::facts::Facts;
 use crate::model::{Arg, CallFact, ConcatFact, Container, FnSpan, IoKind, LoopFact, LoopKind, Scan, SearchFact};
 use crate::smells::{SymCtx, evaluate};
-use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt};
+use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, squeeze, txt};
 use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -21,10 +21,6 @@ const PER_ITEM: &[&str] = &[
 
 /// Calls that give the numbers to count through: `seq_len(n)`, `seq_along(x)`.
 const COUNTS: &[&str] = &["seq_len", "seq_along", "seq", "seq.int", "rev"];
-
-fn squeeze(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
 
 /// Through the brackets that only group: `(x)`.
 fn core(mut n: Node<'_>) -> Node<'_> {

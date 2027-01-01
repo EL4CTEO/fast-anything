@@ -6,7 +6,7 @@
 use crate::facts::Facts;
 use crate::model::{Arg, CallFact, Container, FnSpan, IoKind, LoopFact, LoopKind, Scan, SearchFact};
 use crate::smells::{SymCtx, evaluate};
-use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt};
+use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, squeeze, txt};
 use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolKind};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -55,10 +55,6 @@ const MUTATING: &[&str] = &[
     "ksort",
     "krsort",
 ];
-
-fn squeeze(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
-}
 
 /// `$orders`, `$this->orders`, `self::$all` as a path of names: `orders`, `this.orders`, `self.all`.
 fn path_of(n: Node<'_>, src: &str) -> String {

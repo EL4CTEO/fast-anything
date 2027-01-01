@@ -1,4 +1,4 @@
-//! Small text helpers shared by the Python and JavaScript walkers.
+//! Small text helpers shared by the walkers.
 
 use tree_sitter::Node;
 
@@ -10,6 +10,11 @@ pub(crate) fn u32_of(n: usize) -> u32 {
 /// The source text of a node (empty if the range is somehow outside the text).
 pub(crate) fn txt<'a>(n: Node<'_>, src: &'a str) -> &'a str {
     src.get(n.byte_range()).unwrap_or("")
+}
+
+/// The text without any whitespace.
+pub(crate) fn squeeze(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// 1-based line where the node starts.
