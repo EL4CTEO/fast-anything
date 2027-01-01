@@ -125,7 +125,7 @@ Use `--config toml` for TOML settings. See [agents](docs/agents.md) and the [ski
 
 ## Documentation
 
-[CLI](docs/cli.md) · [Find](docs/find.md) · [Check](docs/check.md) · [Compare](docs/compare.md) · [Pull requests](docs/pull-requests.md) · [Configuration](docs/configuration.md) · [Languages](docs/languages.md) · [Agents](docs/agents.md) · [Safety](docs/safety.md) · [Upgrading](docs/upgrading.md) · [Architecture](docs/architecture.md) · [Release notes](CHANGELOG.md#451)
+[CLI](docs/cli.md) · [Find](docs/find.md) · [Check](docs/check.md) · [Compare](docs/compare.md) · [Pull requests](docs/pull-requests.md) · [Configuration](docs/configuration.md) · [Languages](docs/languages.md) · [Agents](docs/agents.md) · [Safety](docs/safety.md) · [Upgrading](docs/upgrading.md) · [Architecture](docs/architecture.md) · [Release notes](CHANGELOG.md#452)
 
 ## Credits and license
 
