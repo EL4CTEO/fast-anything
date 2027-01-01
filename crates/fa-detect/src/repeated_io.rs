@@ -58,13 +58,20 @@ fn reread(input: &DetectInput<'_>) -> Vec<Finding> {
     for g in p.io.iter().filter(|g| g.kind == IoKind::FileRead && g.count >= MIN_COUNT) {
         let Some(site) = &g.site else { continue };
         let id = site.id();
-        let Some((file, symbol)) = input.graph.find(&id) else { continue };
+        // The top level of a file is in no function of the code map, and its reads repeat all the same.
+        let symbol = input.graph.find(&id);
+        let top = matches!(site.name.as_str(), "(module)" | "<module>");
+        let Some(file) = symbol.map(|(file, _)| file).or_else(|| input.graph.file(&site.file).filter(|_| top)) else {
+            continue;
+        };
+        let symbol = symbol.map(|(_, symbol)| symbol);
         // A file written between the reads has to be read again.
         let written: u64 = p.io.iter().filter(|w| w.kind == IoKind::FileWrite && w.key == g.key).map(|w| w.count).sum();
         if written * REPEAT_FACTOR >= g.count {
             continue;
         }
-        let parses = symbol.calls.iter().any(|c| PARSERS.contains(&c.callee.as_str()));
+        // The time of a whole top level is the time of the run, so only its reads are counted there.
+        let parses = symbol.is_some_and(|s| s.calls.iter().any(|c| PARSERS.contains(&c.callee.as_str())));
         let at = p.functions.iter().position(|f| f.symbol.id() == id);
         let whole = at.map_or(0.0, |i| p.functions[i].total_s);
         let seconds = if parses { whole.max(g.total_s) } else { g.total_s };
@@ -74,33 +81,38 @@ fn reread(input: &DetectInput<'_>) -> Vec<Finding> {
         }
         let parser_s: f64 =
             at.map_or(0.0, |i| parsing.iter().filter(|((o, ()), _)| *o as usize == i).map(|(_, s)| *s).sum());
-        let name = &symbol.name;
+        let name = symbol.map_or_else(|| format!("the top level of {}", file.path), |s| format!("`{}`", s.name));
         let what = one_line(&g.key, 80);
         let mut evidence = vec![ev(REREAD, num(g.count)), ev("time opening and reading", secs(g.total_s))];
         if parses {
             if parser_s > 0.0 {
                 evidence.push(ev("time sampled inside the parser", secs(parser_s)));
             }
-            evidence.push(ev(&format!("time in `{name}` altogether"), secs(whole)));
+            evidence.push(ev(&format!("time in {name} altogether"), secs(whole)));
         }
         evidence.push(ev("share of the run", pct(sh)));
         let done = if parses { "read and parsed" } else { "read" };
         out.push(finish(Finding {
             id: make_id("repeated-io", &id),
             detector: "repeated-io".into(),
-            title: format!("`{what}` is {done} {} times in `{name}`, {} of the run", num(g.count), pct(sh)),
+            title: format!("`{what}` is {done} {} times in {name}, {} of the run", num(g.count), pct(sh)),
             summary: format!(
-                "`{name}` opens the same file, `{what}`, {} times{}. Reading it took {}; the function took {} ({} of the \
+                "The same file, `{what}`, is opened {} times in {name}{}. Reading it took {}; {} took {} ({} of the \
                  run). Reading it once and keeping the result does that work a single time.",
                 num(g.count),
                 if parses { " and parses it again after each" } else { "" },
                 secs(g.total_s),
+                if parses { "the function" } else { "that reading" },
                 secs(seconds),
                 pct(sh)
             ),
             workload: p.workload.clone(),
             targets: vec![with_line(input.graph, site)],
-            locations: g.site_line.map(|l| place(&file.path, l, l, "reads the same file on every call")).into_iter().collect(),
+            locations: g
+                .site_line
+                .map(|l| place(&file.path, l, l, "reads the same file on every call"))
+                .into_iter()
+                .collect(),
             evidence,
             share: sh,
             estimate: Estimate {
@@ -335,6 +347,18 @@ mod tests {
         assert!(found[0].title.contains("read and parsed 220 times"), "{}", found[0].title);
         close(found[0].share, 3.6 / 3.65);
         assert_readable(&found);
+    }
+
+    #[test]
+    fn a_file_read_again_at_the_top_level_is_named_with_its_line() {
+        let mut w = World::new(2.0);
+        w.code(FILE, vec![]);
+        w.io(IoKind::FileRead, 3000, 1.4, (FILE, "(module)", 19), None);
+        let found = crate::detect(&w.input());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].title.contains("read 3,000 times in the top level of"), "{}", found[0].title);
+        assert_eq!(found[0].locations[0].line, 19);
+        close(found[0].share, 0.7);
     }
 
     #[test]
