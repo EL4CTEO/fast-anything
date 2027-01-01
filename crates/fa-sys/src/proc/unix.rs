@@ -239,8 +239,6 @@ fn exit_snapshot(pid: u32) -> Option<(Instant, bool)> {
 fn reap(pid: u32) -> io::Result<Reaped> {
     #[cfg(target_os = "linux")]
     let snapshot = exit_snapshot(pid);
-    #[cfg(not(target_os = "linux"))]
-    let snapshot: Option<(Instant, bool)> = None;
     let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
     let mut status: libc::c_int = 0;
     // SAFETY: an all-zero `rusage` is a valid value (plain integers).
@@ -257,7 +255,10 @@ fn reap(pid: u32) -> io::Result<Reaped> {
         }
         return Err(error);
     }
+    #[cfg(target_os = "linux")]
     let (at, children) = snapshot.unwrap_or_else(|| (Instant::now(), false));
+    #[cfg(not(target_os = "linux"))]
+    let (at, children) = (Instant::now(), false);
     let (code, signal) = if libc::WIFEXITED(status) {
         (Some(libc::WEXITSTATUS(status)), None)
     } else if libc::WIFSIGNALED(status) {
