@@ -188,6 +188,15 @@ fn timed(input: &DetectInput<'_>, groups: &[&IoGroup], least: f64) -> Option<(f6
     (sh >= least).then(|| (total, sh, groups.iter().map(|g| g.count).sum()))
 }
 
+/// Sleeps that ran side by side, as in a pool of threads: they add up to more than the run, so only
+/// the time in which `id` was seen on the stack is counted.
+fn side_by_side(input: &DetectInput<'_>, id: &str, groups: &[&IoGroup], least: f64) -> Option<(f64, f64, u64)> {
+    let slept: f64 = groups.iter().map(|g| g.total_s).sum();
+    let seen = input.profile.function(id)?.total_s.min(slept);
+    let sh = share(input, seen);
+    (slept > OVERLAPPED * input.profile.wall() && sh >= least).then(|| (seen, sh, groups.iter().map(|g| g.count).sum()))
+}
+
 fn sleep_places(graph: &Graph, groups: &[&IoGroup], note: &str) -> Vec<Location> {
     let mut out: Vec<Location> = Vec::new();
     for g in groups {
@@ -330,7 +339,11 @@ impl Detector for IdleWait {
         });
         let mut out = Vec::new();
         for (id, groups) in grouped {
-            let Some((total, sh, count)) = timed(input, &groups, MIN_IDLE_SHARE) else { continue };
+            let (waited, beside) = match timed(input, &groups, MIN_IDLE_SHARE) {
+                Some(waited) => (Some(waited), ""),
+                None => (side_by_side(input, &id, &groups, MIN_IDLE_SHARE), ", side by side,"),
+            };
+            let Some((total, sh, count)) = waited else { continue };
             let name = id.split_once("::").map_or(id.as_str(), |(_, n)| n).to_string();
             out.extend(finding(
                 input,
@@ -339,7 +352,7 @@ impl Detector for IdleWait {
                     id,
                     title: format!("{} of the run is spent asleep in `{name}`", pct(sh)),
                     summary: format!(
-                        "`{name}` waits on a timer: {} sleeps took {} ({} of the run). The program does nothing in that \
+                        "`{name}` waits on a timer: {} sleeps{beside} took {} ({} of the run). The program does nothing in that \
                          time. Check whether the pause is needed, and whether other work can go on meanwhile.",
                         num(count),
                         secs(total),
@@ -425,6 +438,19 @@ mod tests {
         let mut w = timer(1.5);
         w.profile.io[0].total_s = 18.0;
         assert!(kinds(&w).is_empty());
+    }
+
+    #[test]
+    fn sleeps_of_a_pool_count_for_the_time_the_function_was_seen() {
+        let mut w = World::new(0.6);
+        w.code(FILE, vec![sym("download", 2, 4)]);
+        w.project(FILE, "download", 0.45, 0.45);
+        sleeping(&mut w, "download", 3, 16, 3.2);
+        let found = crate::detect(&w.input());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].detector, "idle-wait");
+        assert!(found[0].summary.contains("side by side"), "{}", found[0].summary);
+        crate::testkit::close(found[0].share, 0.75);
     }
 
     #[test]
