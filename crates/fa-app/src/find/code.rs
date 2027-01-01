@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::find::findings::{Certainty, Findings, Place};
+use crate::find::findings::{Certainty, Finding, Findings, Place, from_function};
 use crate::find::kinds;
 use crate::find::scan::Scan;
 use crate::paths;
@@ -22,6 +22,14 @@ const MANY: u64 = 50;
 pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
     let mut files: HashMap<String, Vec<String>> = HashMap::new();
     for finding in &mut found.findings {
+        if finding.kind == "repeated-call"
+            && let Some(inner) = inner_search(finding, scan, base)
+        {
+            if finding.number <= 1 {
+                found.summary = found.summary.replacen(&finding.title, &inner.title, 1);
+            }
+            *finding = inner;
+        }
         let Some(place) = &finding.place else { continue };
         let text = files.entry(place.file.clone()).or_insert_with(|| read(base, &place.file).unwrap_or_default());
         if finding.kind == "nested-loop"
@@ -89,6 +97,33 @@ pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
             line.code = quoted(text, line.line);
         }
     }
+}
+
+/// The search that takes most of the time of a function called again and again with the same inputs. Making it
+/// quick helps every call, where keeping the answers helps only those that repeat.
+fn inner_search(finding: &Finding, scan: &Scan, base: &Path) -> Option<Finding> {
+    let place = finding.place.as_ref()?;
+    let at = scan
+        .issues
+        .iter()
+        .position(|issue| issue.kind == finding.kind && issue.targets.first().is_some_and(|target| place.is(target)))?;
+    let mut scan = scan.clone();
+    let issue = scan.issues.remove(at);
+    let hot = scan.hot.iter().find(|hot| {
+        let line = hot.lines.as_deref().and_then(<[_]>::first).filter(|(_, share)| *share >= finding.share * 0.6);
+        issue.targets.iter().any(|target| target.same(&hot.symbol))
+            && hot.calls.is_none_or(|calls| calls >= MANY)
+            && line.is_some_and(|(line, _)| read(base, &hot.symbol.file).is_some_and(|text| searches(&text, *line)))
+    })?;
+    let inner = from_function(&scan, hot);
+    (inner.kind == "hot-compute").then(|| Finding {
+        number: finding.number,
+        share: finding.share,
+        seconds: finding.seconds,
+        up_to: finding.up_to,
+        evidence: std::iter::once(finding.title.clone()).chain(inner.evidence).collect(),
+        ..inner
+    })
 }
 
 /// The text of one line of a file, as `quote` writes it.
@@ -245,6 +280,8 @@ pub fn without_texts(code: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::findings::findings;
+    use super::super::scan::{Hot, Issue, Scan, Symbol};
     use super::{asks_a_list, built, matched, searches, walks, without_texts};
 
     #[test]
@@ -270,6 +307,9 @@ mod tests {
         assert!(found("for _, c := range list {\n\tif c.ID == id {\n\t\treturn &c", 2));
         assert!(found("return next((c for c in items if c.id == id), None)", 1));
         assert!(found("return items.find((item) => item.id === id);", 1));
+        assert!(found("return users.filter((u) => u.id === order.user)[0];", 1));
+        assert!(found("return [b for a, b in self.edges if a == v]", 1));
+        assert!(!found("return users.filter((u) => u.id === order.user);", 1));
         for other in [
             "for c in items:\n    if c.id == id:\n        total += 1\n        n += 1\n",
             "x = items.find('name')",
@@ -278,6 +318,44 @@ mod tests {
         ] {
             assert!(!found(other, 1) && !found(other, 2), "{other}");
         }
+    }
+
+    #[test]
+    fn a_search_inside_a_repeated_call_is_the_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "const label = (o) =>\n  userOf(o);\nconst userOf = (o) =>\n  users.find((u) => u.id === o.user);\n";
+        std::fs::write(dir.path().join("a.js"), text).unwrap();
+        let symbol = |name: &str, line: u32| Symbol { file: "a.js".into(), name: name.into(), line };
+        let (label, user) = (symbol("label", 1), symbol("userOf", 3));
+        let hot = |symbol: &Symbol, own: f64, line: u32| Hot {
+            symbol: symbol.clone(),
+            own,
+            total: 0.7,
+            share: own,
+            lines: Some(vec![(line, 0.65)]),
+            calls: Some(900),
+            distinct: Some(90),
+            ..Hot::default()
+        };
+        let scan = Scan {
+            seconds: 1.0,
+            profile_seconds: Some(1.0),
+            hot: vec![hot(&user, 0.65, 4), hot(&label, 0.01, 2)],
+            issues: vec![Issue {
+                kind: "repeated-call".into(),
+                title: "`label` runs 900 times for about 90 different inputs".into(),
+                targets: vec![label, user],
+                share: 0.66,
+                ..Issue::default()
+            }],
+            ..Scan::default()
+        };
+        let mut found = findings(&scan);
+        super::quote(&mut found, &scan, dir.path());
+        let first = &found.findings[0];
+        assert_eq!((first.kind.as_str(), first.number), ("linear-search-in-loop", 1), "{first:?}");
+        assert_eq!(first.place.as_ref().and_then(|place| place.line), Some(4));
+        assert!(first.attempt.contains("Index the list once"), "{}", first.attempt);
     }
 
     #[test]

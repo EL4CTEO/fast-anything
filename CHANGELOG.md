@@ -12,7 +12,7 @@
 - On Node 24, the time of a function that the compiler puts into its caller, such as one that calls `Math.sin`, goes to that function. It was given to the file.
 - In Python, threads that run the same function side by side and an idle event loop are counted once. They could show more time than the run took.
 - A file read again and again at the top level of a script is named, and so are sleeps inside a pool of threads.
-- `.filter(…)[0]` and a Python list built with an `if` are recognised as searches.
+- `.filter(…)[0]` and a Python list built with an `if` are recognised as searches. A search that takes most of the time of a repeated call is named as the cause, with its own line.
 - Kotlin functions that take or return a function keep their name, and `go run -buildvcs` finds the package. Reported by 0xKattyEye in #268 and #269.
 - The leak check shows the line that allocates, and its JSON holds the trend of the whole run. The trend was reported by 0xKattyEye in #270.
 

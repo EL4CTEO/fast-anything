@@ -165,7 +165,14 @@ fn from_issue(scan: &Scan, issue: &Issue) -> Finding {
         .map(|at| Note { file: at.file.clone(), line: at.line, note: at.note.clone() })
         .collect();
     // Causes that were merged repeat each other's rows, with their kind in front.
-    let mut said: Vec<&str> = vec!["share of the run", "also explained by"];
+    let mut said: Vec<&str> = vec![
+        "share of the run",
+        "also explained by",
+        "the same time also shows in",
+        "time in this code",
+        "time in its own lines",
+        "of it computing",
+    ];
     for seen in &issue.evidence {
         let label = match seen.label.split_once(": ") {
             Some((kind, rest)) if kind.chars().all(|c| c.is_ascii_lowercase() || c == '-') => rest,
@@ -179,7 +186,7 @@ fn from_issue(scan: &Scan, issue: &Issue) -> Finding {
     row
 }
 
-fn from_function(scan: &Scan, h: &Hot) -> Finding {
+pub fn from_function(scan: &Scan, h: &Hot) -> Finding {
     let found = cause(scan, h);
     let counted = matches!(found.kind.as_str(), "disk" | "network" | "query" | "process")
         && scan.facts(h).is_some_and(|facts| !facts.io.is_empty());
@@ -511,7 +518,22 @@ pub fn explain(scan: &Scan, found: &Findings, focus: Option<&str>) -> anyhow::Re
     let mut checks = Vec::new();
     if let Some(facts) = facts {
         if !facts.effects.is_empty() {
-            watch.push(format!("It also has effects outside its result: {}.", facts.effects.join(", ")));
+            let does = |effect: &String| {
+                match effect.as_str() {
+                    "io" => "reads or writes files, a network or the screen",
+                    "nondeterministic" => "asks for the time, random values or the environment",
+                    "writes-global" => "changes values shared with other code",
+                    "reads-global" => "reads values shared with other code",
+                    "mutates-input" => "changes what it is given",
+                    "writes-instance" => "changes its object",
+                    "reads-instance" => "reads its object",
+                    other => return other.replace('-', " "),
+                }
+                .to_string()
+            };
+            let does: Vec<String> = facts.effects.iter().map(does).collect();
+            let does: Vec<&str> = does.iter().map(String::as_str).collect();
+            watch.push(format!("It also {}.", crate::words::list(&does)));
         }
         if facts.is_async {
             watch.push("It is asynchronous: keep the order that others rely on.".into());

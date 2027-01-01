@@ -153,7 +153,7 @@ pub fn advice(kind: &str) -> Option<(&'static str, &'static str)> {
             "Compare peak memory and allocations. Check ownership and retained references.",
         ),
         "repeated-call" => (
-            "Try per-operation reuse with a key that covers every input.",
+            "Keep the answers already given, with a key that covers every input, and use them again.",
             "Check mutation, invalidation, bounded memory and whether equal results must be distinct objects.",
         ),
         "serialization" => (
