@@ -85,11 +85,6 @@ pub fn generated<'a>(target: &'a str, seeds: &'a [Case], count: u32, seed: u64) 
     let mut later: Vec<Case> = Vec::new();
     let mut sorted = false;
     let mut emitted = 0;
-    let mut numbered = move |mut case: Case| {
-        emitted += 1;
-        case.id = format!("f{emitted}");
-        case
-    };
     std::iter::from_fn(move || {
         let mut stale = 0;
         while !usable.is_empty() && produced < count && stale < STALE_LIMIT {
@@ -124,14 +119,20 @@ pub fn generated<'a>(target: &'a str, seeds: &'a [Case], count: u32, seed: u64) 
                 later.push(case);
                 continue;
             }
-            return Some(numbered(case));
+            return Some(numbered(case, &mut emitted));
         }
         // Largest last, so that the ones least likely to hang are asked first.
         if !std::mem::replace(&mut sorted, true) {
             later.sort_by_cached_key(|c| std::cmp::Reverse(largest_int(c)));
         }
-        later.pop().map(&mut numbered)
+        later.pop().map(|case| numbered(case, &mut emitted))
     })
+}
+
+/// Ids follow the order in which the cases are handed out: `f1`, `f2`, ...
+fn numbered(case: Case, emitted: &mut u32) -> Case {
+    *emitted += 1;
+    Case { id: format!("f{emitted}"), ..case }
 }
 
 // A short range over longer backing text can expose a changed < versus <=
