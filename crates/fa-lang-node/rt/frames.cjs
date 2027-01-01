@@ -16,8 +16,8 @@
 // The function that made the call can also have been compiled into its caller, and is then lost with it. So
 // when the code that gets the sample makes no such call, and one function below it does and was seen at
 // work more often, the sample is that function's. V8 can also name the caller and not know where in it: it then
-// gives the line the caller starts on. That line runs once, so a sample that falls between two of the function
-// below is no sample of that line.
+// gives the line the caller starts on. That line runs before the function below, so a sample that comes after
+// the first one of that function is no sample of that line.
 "use strict";
 
 const SPECIAL = new Set(["(program)", "(idle)", "(garbage collector)"]);
@@ -215,8 +215,7 @@ function recoverLostFrames(profile, selfUs, weightOf, linesOf, lineChanges = new
     if (owner === n.id) continue;
     const left = callers.get(n.id)?.left || new Map(n.positionTicks.map((t) => [t.line, t.ticks]));
     const line = n.callFrame.lineNumber + 1;
-    const last = samples.lastIndexOf(owner);
-    for (let j = samples.indexOf(owner) + 1; j < last && ticks > 0; j++) {
+    for (let j = samples.indexOf(owner) + 1; j < samples.length && ticks > 0; j++) {
       const us = samples[j] === n.id ? Math.min(weightOf(j), selfUs.get(n.id)) : 0;
       if (!(us > 0)) continue;
       left.set(line, --ticks);

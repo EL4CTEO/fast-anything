@@ -86,13 +86,23 @@ pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
             }
         }
         for line in &mut finding.lines {
-            let code = line_of(text, line.line).map(|code| without_texts(code.trim()));
-            line.code = code.filter(|code| !code.is_empty()).map(|code| match code.char_indices().nth(LONGEST) {
-                Some((end, _)) => format!("{}…", &code[..end]),
-                None => code,
-            });
+            line.code = quoted(text, line.line);
         }
     }
+}
+
+/// The text of one line of a file, as `quote` writes it.
+pub fn line(base: &Path, file: &str, line: u64) -> Option<String> {
+    quoted(&read(base, file)?, u32::try_from(line).ok()?)
+}
+
+fn quoted(text: &[String], line: u32) -> Option<String> {
+    let code = without_texts(line_of(text, line)?.trim());
+    let code = match code.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{}…", &code[..end]),
+        None => code,
+    };
+    (!code.is_empty()).then_some(code)
 }
 
 fn line_of(text: &[String], line: u32) -> Option<&str> {

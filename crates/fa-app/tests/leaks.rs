@@ -77,7 +77,7 @@ fn request<'a>() -> Request<'a> {
 }
 
 fn screen(report: &leaks::Report) -> String {
-    fa_app::show::terminal::draw(&leaks::page(report), fa_app::show::terminal::look(), 100)
+    fa_app::show::terminal::draw(&leaks::page(report, std::path::Path::new(".")), fa_app::show::terminal::look(), 100)
 }
 
 fn functions(file: &str, site: &str) {

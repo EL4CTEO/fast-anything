@@ -299,7 +299,7 @@ fn block_lines(out: &mut Vec<String>, block: &Block, look: Look, w: usize) {
                 _ => "",
             };
             for (at, part) in wrap(&spoken(text), w - 6).iter().enumerate() {
-                let line = if at == 0 { format!("{mark}{part}") } else { format!("  {part}") };
+                let line = if at == 0 { format!("{mark}{part}") } else { pad("", columns(mark)) + part };
                 out.push(format!("  {}", look.tone(*tone, &line)));
             }
             out.push(String::new());
@@ -323,6 +323,11 @@ fn block_lines(out: &mut Vec<String>, block: &Block, look: Look, w: usize) {
                 return prose(out, look, w, 2, *tone, &text);
             }
             let column = (columns(name) + 2).max(15);
+            // A path in one piece can be copied. The terminal wraps it.
+            if text.contains(['/', '\\']) && !text.contains(' ') {
+                let name = look.tone(Tone::Quiet, &pad(name, column));
+                return out.push(format!("  {name}{}", look.tone(*tone, &text)));
+            }
             for (at, part) in wrap(&text, w - column - 4).iter().enumerate() {
                 let name = pad(if at == 0 { name } else { "" }, column);
                 out.push(format!("  {}{}", look.tone(Tone::Quiet, &name), look.tone(*tone, part)));

@@ -96,7 +96,15 @@ fn parse(args: &[String]) -> Result<Typed> {
             _ => {
                 // With its -- gone, the options of the measured command look like unknown options of fast.
                 let flags = options::FIELDS.iter().map(|field| field.flag).filter(|flag| !flag.is_empty());
-                let meant = crate::words::closest(name, flags.chain(["json", "details", "help", "version", "cwd"]));
+                let flags: Vec<&str> = flags.chain(["json", "details", "help", "version", "cwd"]).collect();
+                // --slowdown for --max-slowdown.
+                let part = || {
+                    flags
+                        .iter()
+                        .copied()
+                        .find(|flag| name.len() > 3 && flag.split_once('-').is_some_and(|(_, end)| end == name))
+                };
+                let meant = crate::words::closest(name, flags.iter().copied()).or_else(part);
                 let hint = if cfg!(windows) && split.is_none() && typed.words.len() > 1 {
                     "If it belongs to your command, write \"--\" first: PowerShell drops a bare --.".into()
                 } else if let Some(meant) = meant {

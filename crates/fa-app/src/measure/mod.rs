@@ -282,7 +282,7 @@ pub fn leaks(engine: &Engine, options: &Options) -> Result<Answer> {
             leaks::Status::Inconclusive => Outcome::Unclear,
         },
         summary: report.reason.clone(),
-        pages: vec![leaks::page(&report)],
+        pages: vec![leaks::page(&report, &engine.vault.root)],
         data: vec![("leaks", json!(report))],
         ..Answer::of("find")
     })

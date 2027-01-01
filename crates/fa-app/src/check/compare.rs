@@ -91,7 +91,18 @@ impl Engine<'_> {
         let Some(metric) = worst else {
             let mut answer = told(&last, base, Vec::new());
             if let Some(page) = answer.pages.first_mut() {
-                page.say(Tone::Plain, "The later version is not over the limit, so there is no commit to search for.");
+                page.say(
+                    Tone::Plain,
+                    match last.state {
+                        State::Changed => {
+                            "Speed is compared only while the result stays the same, so no commit can be searched for."
+                        }
+                        State::Unclear => {
+                            "Without a clear answer for the later version, no commit can be searched for."
+                        }
+                        _ => "The later version is not over the limit, so there is no commit to search for.",
+                    },
+                );
             }
             return Ok(answer);
         };

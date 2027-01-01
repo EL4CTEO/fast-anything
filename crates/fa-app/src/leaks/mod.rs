@@ -2,6 +2,7 @@
 //! identical batches. Node and Python are read by a small probe inside them, any other server by the
 //! operating system's counters.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
@@ -229,7 +230,7 @@ fn combine(mode: Mode, runtime: Runtime, calls: usize, counter: Option<String>, 
 }
 
 /// The report as a screen.
-pub fn page(report: &Report) -> Page {
+pub fn page(report: &Report, root: &Path) -> Page {
     let resident = report.runtime == Runtime::Resident;
     let measure = match report.runtime {
         Runtime::Resident if report.counter.as_deref() == Some("private") => {
@@ -271,7 +272,9 @@ pub fn page(report: &Report) -> Page {
         if !report.sites.is_empty() {
             p.head_of("Where to look", "allocated in both runs");
             let row = |s: &Site| {
-                Row::new([format!("{}:{}", s.file, s.line), s.name.clone().unwrap_or_default(), size(s.bytes as f64)])
+                let code = crate::find::code::line(root, &s.file, s.line).unwrap_or_default();
+                let place = format!("{}:{}", s.file, s.line);
+                Row::new([place, s.name.clone().unwrap_or_default(), size(s.bytes as f64), code])
             };
             p.rows(report.sites.iter().take(6).map(row));
         } else if !resident {

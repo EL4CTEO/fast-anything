@@ -82,15 +82,16 @@ fn invalid(at: &str) -> anyhow::Error {
     } else {
         "Check its type and allowed range."
     };
-    anyhow!("Invalid service scenario at {}. {hint}", if at.is_empty() { "root" } else { at })
+    anyhow!("Invalid service scenario at {}. {hint}", if at.is_empty() { "the top" } else { at })
 }
 
 impl<'a> At<'a> {
     fn new(value: &'a Value, name: String, fields: &[&str]) -> Result<At<'a>> {
         let map = value.as_object().ok_or_else(|| invalid(&name))?;
         if map.keys().any(|key| !fields.contains(&key.as_str())) {
-            let place = if name.is_empty() { "root" } else { &name };
-            bail!("Invalid service scenario at {place}. Unknown field.");
+            let place = if name.is_empty() { "the top" } else { &name };
+            // The wrong name is not repeated: a secret can be in the wrong place. The missing ones say enough.
+            bail!("Unknown field at {place} of the service scenario. It takes {}.", crate::words::list(fields));
         }
         Ok(At { map, name })
     }

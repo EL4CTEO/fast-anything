@@ -125,9 +125,12 @@ impl Limit {
         let shown = self.unit.show(most);
         let shown = if above > 0 && shown == self.unit.show(self.limit) { format!("{shown} ({most})") } else { shown };
         let runs = self.runs;
-        let verdict =
-            if above > 0 { format!("{above} of {runs} runs over it") } else { format!("all {runs} runs under it") };
-        format!("{name}: at most {shown}, limit {}, {verdict}.", self.requested)
+        let limit = &self.requested;
+        if above > 0 {
+            format!("{name}: up to {shown}, over the limit of {limit} in {above} of {runs} runs.")
+        } else {
+            format!("{name}: never more than {shown}, under the limit of {limit} in all {runs} runs.")
+        }
     }
 }
 
@@ -216,7 +219,7 @@ mod tests {
         assert_eq!(read(vec![10.0, 1024.0, 30.0]).status, Status::Pass);
         let over = read(vec![10.0, 1025.0, 30.0]);
         assert_eq!(over.status, Status::Exceeded);
-        assert_eq!(over.summary(), "Peak memory: at most 1.0 KiB (1025), limit 1KiB, 1 of 3 runs over it.");
+        assert_eq!(over.summary(), "Peak memory: up to 1.0 KiB (1025), over the limit of 1KiB in 1 of 3 runs.");
         assert_eq!(read(vec![10.0]).status, Status::Unavailable);
         assert!(check(&Options::default(), |_| vec![1.0]).is_none());
     }

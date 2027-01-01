@@ -723,7 +723,7 @@ const end = "\nfor (const k of ks) { total(k); hot(k); }";
 console.log(lost("\nfunction hot(n) { return Math.sin(n); }\nfunction total(n) { return n; }" + end));
 console.log(lost("\nfunction hot(n) { return Math.sin(n); }\nfunction total(n) { return n ** 2; }" + end));
 console.log(lost("\nfunction hot(n) { return n; }\nfunction total(n) { return n; }" + end));
-// The file itself was named, without a line: what falls between two samples of the function is the function's.
+// The file itself was named, without a line: what comes after the function was first seen is the function's.
 const named = [3, 3, 4, 5, 3, 3, 5, 3, 4, 3];
 console.log(lost("\nconst hot = (n) => Math.sin(n);\nfunction total(n) { return n; }" + end, named, [{ line: 1, ticks: 6 }]));
 console.log(lost("for (;;) go();\nconst hot = (n) => Math.sin(n);\nfunction total(n) { return n; }" + end, named, [{ line: 1, ticks: 6 }]));
@@ -732,7 +732,7 @@ console.log(lost("for (;;) go();\nconst hot = (n) => Math.sin(n);\nfunction tota
     let out = std::process::Command::new(crate::node_tests::node()).arg("-e").arg(script).arg(frames).output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout).replace('\r', "");
     // With two functions that can have made the call, or none, it stays with the file.
-    assert_eq!(said, "0,1,8,3\n0,7,2,3\n0,7,2,3\n0,3,5,2\n0,6,2,2\n", "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(said, "0,1,8,3\n0,7,2,3\n0,7,2,3\n0,2,6,2\n0,6,2,2\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// The same for code outside any function: its caller is the loader of Node, and it has no name to be called by.
