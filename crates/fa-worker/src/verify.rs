@@ -206,7 +206,7 @@ pub(super) fn measure_resources(p: &Project, w: &Workload, r: &Request) -> Resul
 fn writes(p: &Project, w: &Workload, r: &Request, root: &Path, expected: &Observation<'_>) -> Result<usize> {
     Events.step("Comparing observed writes");
     let read = |tree: &Path, name: &str, dir: &str| -> Result<Vec<_>> {
-        let x = sample(p, w, tree, &root.join(dir), true)?;
+        let x = or_changed(r, tree, sample(p, w, tree, &root.join(dir), true))?;
         ensure!(
             !x.reports.is_empty() && x.reports.iter().all(|s| s.writes_dropped == 0),
             "missing or partial write trace"
@@ -304,6 +304,18 @@ fn different(r: &Request, side: &str) -> Result<Value> {
         return Ok(json!({"status":"mismatch","reason":reason}));
     }
     bail!(reason)
+}
+
+/// The original ran to its end with this command. When the candidate does not, that is a change of the edit.
+fn or_changed<T>(r: &Request, tree: &Path, run: Result<T>) -> Result<T> {
+    run.map_err(|error| match error.downcast_ref::<fa_core::Fault>() {
+        Some(fault)
+            if tree == r.candidate && fault.code == "workload-failed" && fault.message.contains("exit code") =>
+        {
+            anyhow::anyhow!("candidate exit status differs from original: {}", fault.message)
+        }
+        _ => error,
+    })
 }
 
 fn unstable_reference() -> Value {
@@ -532,16 +544,21 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
             "insufficient whole-workload evidence. Print a deterministic result or declare outputs or state in fast.toml"
         );
         ensure!(w.outputs.is_empty() || !reference.outputs.is_empty(), "declared output files are missing");
-        let probe = measured_sample(p, w, &r.candidate, &root.join("candidate-check"), false, false, aside.temp(true))?;
+        let probe = measured_sample(p, w, &r.candidate, &root.join("candidate-check"), false, false, aside.temp(true));
+        let probe = match or_changed(r, &r.candidate, probe) {
+            Err(error) if r.op == "guard" && error.to_string().starts_with("candidate exit status") => {
+                return Ok(json!({"status":"mismatch","reason":error.to_string()}));
+            }
+            probe => probe?,
+        };
         aside.note(true, &probe);
         if expected != fingerprint(w, &probe)? {
             // Repeat only on disagreement. Variable baseline observations
             // are insufficient evidence of a behavior change in the revision.
-            if r.op == "guard" {
-                let retry = sample(p, w, &r.base, &root.join("reference-check"), false)?;
-                if expected != fingerprint(w, &retry)? {
-                    return Ok(unstable_reference());
-                }
+            let folder = root.join("reference-check");
+            let retry = measured_sample(p, w, &r.base, &folder, false, false, aside.temp(false))?;
+            if expected != fingerprint(w, &retry)? {
+                return Ok(unstable_reference());
             }
             return different(r, "candidate");
         }
@@ -610,7 +627,9 @@ pub(super) fn run(p: &Project, w: &Workload, r: &Request) -> Result<Value> {
             let n = 3 * done + i;
             Events.step(&format!("Benchmark {} / {}   ·   {side:?}", n + 1, 3 * target));
             let graphics = r.graphics || r.goal.graphics();
-            let x = measured_sample(p, w, tree, &root.join(format!("run-{n}")), false, graphics, aside.temp(ix == 1))?;
+            let folder = root.join(format!("run-{n}"));
+            let x = measured_sample(p, w, tree, &folder, false, graphics, aside.temp(ix == 1));
+            let x = or_changed(r, tree, x)?;
             aside.note(ix == 1, &x);
             ensure!(
                 *bytecode.get_or_insert(x.bytecode) == x.bytecode,

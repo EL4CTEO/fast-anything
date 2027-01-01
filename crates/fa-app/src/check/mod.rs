@@ -488,10 +488,11 @@ pub fn verdict(result: &Value) -> Verdict {
     let differs = ["differs from original", "outside writes differ", "replay mismatch"]
         .iter()
         .any(|words| reason.to_lowercase().contains(words));
-    // Times are taken only after both versions gave the same result.
+    let fails = reason.strip_prefix("candidate exit status differs from original: ");
     let same = match &timing {
+        _ if status == "rejected" && (differs || step.is_some()) => Same::Changed,
+        // Times are taken only after both versions gave the same result.
         Some(_) => Same::Same,
-        None if status == "rejected" && (differs || step.is_some()) => Same::Changed,
         None => Same::Unknown,
     };
     let range = timing.as_ref().and_then(|t| match (&metric, &reading) {
@@ -503,7 +504,11 @@ pub fn verdict(result: &Value) -> Verdict {
         (Some(_), _) if status == "keep" => Speed::Faster,
         (Some(_), Some((_, high, noise))) if high < 1.0 / (1.0 + noise.max(0.01)) => Speed::Slower,
         // The whole range is under the smallest gain that counts: enough was measured to say no.
-        (Some(t), Some((_, high, noise))) if high < 1.0 / (1.0 - t.min_gain) || high < 1.0 + noise => Speed::NotFaster,
+        (Some(t), Some((_, high, noise)))
+            if high < 1.0 / (1.0 - t.min_gain) || high < (1.0 + noise).min(1.0 / (1.0 - 2.0 * t.min_gain)) =>
+        {
+            Speed::NotFaster
+        }
         _ => Speed::Unknown,
     };
     let ok = speed == Speed::Faster && same == Same::Same;
@@ -522,6 +527,7 @@ pub fn verdict(result: &Value) -> Verdict {
         },
         (Same::Changed, _) => match step {
             Some(step) => format!("It no longer passes: {step} failed."),
+            None if fails.is_some() => "The new version fails.".into(),
             None => "The result changed.".into(),
         },
         _ if over => "Over a limit you set.".into(),
@@ -538,6 +544,13 @@ pub fn verdict(result: &Value) -> Verdict {
     };
     let reason = if reason.contains("output, state or exit status differs") {
         "It prints, writes or returns something else than before.".into()
+    } else if let Some(how) = fails {
+        // What it printed starts on a line of its own.
+        words::sentence(&how.replacen(": ", ":\n", 1))
+    } else if let Some(lines) = reason.strip_prefix("candidate standard error differs from original (") {
+        format!("It prints something else on standard error than before: {}", lines.trim_end_matches(')'))
+    } else if reason.starts_with("Baseline output") {
+        "Without the edit the command prints, writes or returns something else each time, so the two versions cannot be compared. Keep times and random values out of its output, or list those lines in ignore_lines in fast.toml.".into()
     } else {
         difference(&reason).unwrap_or(reason)
     };
@@ -672,13 +685,40 @@ mod tests {
     }
 
     #[test]
+    fn a_change_is_told_whatever_the_times_say() {
+        let of = |reason: &str, timed: bool| {
+            let mut result = json!({"status": "rejected", "reason": reason});
+            if timed {
+                result["timing"] = timing(0.9, 1.1);
+            }
+            verdict(&result)
+        };
+        let v = of("candidate standard error differs from original (-warn: x · +warn: y)", true);
+        assert_eq!((v.result, v.headline.as_str()), (Same::Changed, "The result changed."));
+        assert_eq!(v.reason, "It prints something else on standard error than before: -warn: x · +warn: y");
+        let v = of(
+            "candidate exit status differs from original: the command failed with exit code 3: Traceback\n  a.py: 1",
+            false,
+        );
+        assert_eq!((v.result, v.headline.as_str()), (Same::Changed, "The new version fails."));
+        assert_eq!(v.reason, "The command failed with exit code 3:\nTraceback\n  a.py: 1");
+    }
+
+    #[test]
+    fn with_much_noise_it_cannot_tell() {
+        let mut result = json!({"status": "rejected", "reason": "", "timing": timing(0.77, 1.53)});
+        result["timing"]["noise"] = json!(0.78);
+        assert_eq!(verdict(&result).speed, Speed::Unknown);
+    }
+
+    #[test]
     fn a_limit_stops_a_faster_edit() {
         let mut result = json!({"status": "keep", "reason": "", "timing": timing(1.8, 2.2)});
         apply_limits(&mut result, &Options::default().with("maxTime", "100ms"));
         let v = verdict(&result);
         assert!(!v.ok);
         assert_eq!(v.headline, "Over a limit you set.");
-        assert!(v.reason.starts_with("Elapsed time: at most 500.0 ms"), "{}", v.reason);
+        assert!(v.reason.starts_with("Elapsed time: up to 500.0 ms"), "{}", v.reason);
     }
 
     #[test]

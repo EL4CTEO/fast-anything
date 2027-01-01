@@ -105,7 +105,7 @@ pub fn analyze(bytes: &[u64], calls: usize, resident: bool) -> Analysis {
     };
     result.growth_bytes = round(growth);
     result.bytes_per_call = step / calls as f64;
-    result.trend_bytes = round(step);
+    result.trend_bytes = round(trend);
     result.noise_bytes = round(noise);
     result
 }
@@ -122,6 +122,9 @@ mod tests {
     fn verdicts_for_typical_shapes() {
         const K: u64 = 1024;
         let line = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        // The trend is that of the whole run, as the growth beside it.
+        let steady = analyze(&line.map(|i| i * 40 * K), 10, false);
+        assert_eq!((steady.trend_bytes, steady.growth_bytes), (400 * 1024, 400 * 1024));
         assert_eq!(run(line.map(|i| i * 40 * K), false), Status::Growth);
         // The same rise is below what a process counter can show.
         assert_eq!(run(line.map(|i| i * 40 * K), true), Status::Stable);

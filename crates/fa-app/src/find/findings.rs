@@ -323,6 +323,11 @@ pub fn findings(scan: &Scan) -> Findings {
     }
     // Code outside any function, where a script does much of its work.
     for (file, share) in scan.account.iter().flat_map(|part| &part.files).filter(|(_, share)| *share >= 0.1) {
+        // A cause that was found there says more than where it is.
+        let top = |known: &Symbol| known.file == *file && matches!(known.name.as_str(), "(module)" | "<module>");
+        if covered.iter().any(|(known, part)| top(known) && *part >= share * 0.5) {
+            continue;
+        }
         let mut row =
             draft("top-level", takes(&format!("The top level of {file}"), *share), *share, Certainty::Unknown);
         let code = scan.hot.iter().find(|h| h.symbol.file == *file && h.symbol.subject() == file);

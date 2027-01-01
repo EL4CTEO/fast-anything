@@ -342,8 +342,8 @@ impl Engine<'_> {
             Err(_) if late => Ok(Answer {
                 outcome: Outcome::Unclear,
                 summary: format!(
-                    "The {} seconds ran out before there was an answer. Allow more with --budget.",
-                    budget.unwrap_or_default()
+                    "No answer within {}. Allow more with --budget.",
+                    words::plural(usize::try_from(budget.unwrap_or_default()).unwrap_or(usize::MAX), "second")
                 ),
                 ..base
             }),

@@ -58,7 +58,7 @@ pub fn quote(found: &mut Findings, scan: &Scan, base: &Path) {
             finding.label = kinds::name(kind);
             finding.certainty = Certainty::Likely;
             let each = if whole { "call" } else { "pass" };
-            finding.evidence.push(format!("Every {each} goes through the list until it finds a match"));
+            finding.evidence.push(format!("Every {each} goes through the list to find a match"));
             finding.attempt = if whole {
                 "Index the list once by the value it is searched for, before the calls. Then look each one up in the index."
             } else {
@@ -158,7 +158,7 @@ fn searches(text: &[String], line: u32) -> bool {
         LazyLock::new(|| Regex::new(r"[\w)\]'\x22]\s*={2,3}\s*[\w('\x22&*$@-]|\.equals\(|\beq\b").ok());
     static ASKED: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
-            r"(?i)\bnext\(.+\bfor\b.+\bin\b.+\bif\b|\.(?:find|findIndex|some|any|position|first\w*|detect)\s*[({]",
+            r"(?i)(?:\bnext\(|\[).+\bfor\b.+\bin\b.+\bif\b|\.filter\(.+\)\s*(?:\[0\]|\.at\(0\)|\.shift\(\))|\.(?:find|findIndex|some|any|position|first\w*|detect)\s*[({]",
         )
         .ok()
     });

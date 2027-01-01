@@ -575,7 +575,7 @@ pub fn cause(scan: &Scan, h: &Hot) -> Cause {
     let site = facts.and_then(|facts| facts.sites.iter().find(|site| site.loop_depth > 0));
     let (attempt, keep) = if !is_wait(&kind) && kind != "memory-churn" && calls_matter(scan, h) {
         // Its calls have effects: the advice may not be to leave some out.
-        let text = keep_calls(facts, h, &lines, site, advice.as_deref());
+        let text = keep_calls(facts, h, share, &lines, site, advice.as_deref());
         (text, "Preserve the number and order of calls, state changes and errors.".into())
     } else {
         let subject = h.symbol.subject();
@@ -633,8 +633,22 @@ pub fn cause(scan: &Scan, h: &Hot) -> Cause {
 const COMPARE: &str = "Compare outputs and side effects on empty, repeated and boundary inputs.";
 
 /// Where to look in a function whose calls all have to stay.
-fn keep_calls(facts: Option<&Facts>, h: &Hot, lines: &[HotLine], site: Option<&Site>, often: Option<&str>) -> String {
+fn keep_calls(
+    facts: Option<&Facts>,
+    h: &Hot,
+    share: f64,
+    lines: &[HotLine],
+    site: Option<&Site>,
+    often: Option<&str>,
+) -> String {
     let first = lines.first();
+    // A line is told with what it calls. Much more than the function's own time is the time of others.
+    if let Some(first) = first.filter(|first| first.share > share * 2.0) {
+        return format!(
+            "The time is in what line {} calls, not in this function itself. Start with those.",
+            first.line
+        );
+    }
     let mut parts = Vec::new();
     if let Some(first) = first {
         parts.push(format!("Line {} accounts for {} of the run.", first.line, percent_1(first.share)));
@@ -654,7 +668,7 @@ fn keep_calls(facts: Option<&Facts>, h: &Hot, lines: &[HotLine], site: Option<&S
         parts.push(if first.loop_depth.is_some_and(|depth| depth > 0) {
             format!("Trace {call} inside the loop. Separate setup from per-item work.")
         } else {
-            format!("Trace {call}. Check the cost of preparing its inputs.")
+            format!("Check how often it has to call {call}, and how large its inputs are.")
         });
     } else if deed.is_some() {
         parts.push("Check how much data each call handles.".into());

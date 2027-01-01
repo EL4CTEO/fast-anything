@@ -297,6 +297,8 @@ struct Pass {
     stable: Option<Witnesses>,
     /// Inputs to derive generated cases from.
     seeds: Vec<Case>,
+    /// The longest a recorded call took.
+    slowest: Duration,
 }
 
 type Witnesses = witness::Witnesses<(CaseInput, ReplayMode, Answer)>;
@@ -416,7 +418,9 @@ impl Referee<'_> {
                     Events.detail(&format!("{number} recorded calls"));
                 }
                 let (input, mode) = self.prepare(&case)?;
+                let started = std::time::Instant::now();
                 let answers = trio.ask(&input, mode, self.timeout, together)?;
+                pass.slowest = pass.slowest.max(started.elapsed());
                 if together && answers.interrupted() {
                     return Ok(None);
                 }
@@ -469,6 +473,9 @@ impl Referee<'_> {
         let id = self.id;
         let (mut compared, mut skipped, mut lost) = (0usize, 0usize, 0usize);
         let mut stable = pass.stable.take().unwrap_or_else(Witnesses::new);
+        // An input that hangs both versions says nothing, and three of them took half a minute. When only one
+        // stops here, the question is asked again below with all the time there is.
+        let patience = (pass.slowest * 20).max(Duration::from_secs(1)).min(self.timeout);
         for (i, case) in fa_proof::fuzz::generated(id, &pass.seeds, requested, self.seed).enumerate() {
             if i.is_multiple_of(8) {
                 Events.detail(&format!("Generated cases · {} / {requested}", i + 1));
@@ -478,7 +485,7 @@ impl Referee<'_> {
                 continue;
             }
             let (input, mode) = self.prepare(&case)?;
-            let mut answers = trio.ask(&input, mode, self.timeout, true)?;
+            let mut answers = trio.ask(&input, mode, patience, true)?;
             let mut stale = answers.interrupted();
             // Original and control both gone: the input is at fault. Anything else may only come
             // from sharing the machine, so ask three fresh processes, one at a time.
