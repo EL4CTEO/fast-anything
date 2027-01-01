@@ -1439,6 +1439,26 @@ fn the_index_of_a_copy_is_refreshed_once_and_an_edit_of_the_same_size_is_still_p
 }
 
 #[test]
+fn putting_files_back_runs_no_hook_of_the_repository() {
+    let sandbox = Sandbox::new(&[("fast.toml", "[project]\n"), ("data.txt", "orig")]);
+    let tree = sandbox.copy("copy");
+    let hooks = sandbox.work.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let ran = sandbox.work.join("hook-ran");
+    let hook = hooks.join("post-index-change");
+    std::fs::write(&hook, format!("#!/bin/sh\necho x > '{}'\n", ran.display().to_string().replace('\\', "/"))).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    sandbox.git_in(&tree, &["config", "core.hooksPath", &hooks.display().to_string()]);
+
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(tree.join("data.txt"), "edit").unwrap();
+    restore_tracked(&tree, None, None, &NoProgress).unwrap();
+    assert_eq!(read_in(&tree, "data.txt"), "orig");
+    assert!(!ran.exists(), "a hook ran in the copy");
+}
+
+#[test]
 fn the_refresh_is_tried_again_after_a_failure_and_done_again_for_a_new_copy() {
     let sandbox = Sandbox::new(&[("fast.toml", "[project]\n"), ("data.txt", "orig")]);
     for _ in 0..2 {

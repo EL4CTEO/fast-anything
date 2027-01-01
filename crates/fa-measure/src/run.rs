@@ -803,25 +803,10 @@ fn skip_folders(links: &[String]) -> Vec<String> {
     links.iter().filter_map(|l| exec::safe_relative(l)).collect()
 }
 
-/// A git command for `tree` that cannot be steered by the caller's environment.
+/// Git calls in the copy `tree`.
 fn git_in(tree: &Path) -> anyhow::Result<impl Fn(&[&str]) -> Command + use<>> {
-    let git = fa_sys::proc::which("git").ok_or_else(|| {
-        Fault::new("git-missing", "git is not installed, or not on your PATH")
-            .hint("install git from https://git-scm.com and open a new terminal")
-    })?;
-    let tree = tree.to_path_buf();
-    Ok(move |args: &[&str]| {
-        Command::new(&git, &tree)
-            .args(["-c", "core.quotepath=off", "-c", "core.longpaths=true", "-c", "gc.auto=0"])
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("LC_ALL", "C")
-            .keep_tail(usize::MAX)
-    })
+    let base = fa_sys::git::command(tree, &[])?;
+    Ok(move |args: &[&str]| base.clone().args(args))
 }
 
 /// Left in the git folder of a copy once its index is refreshed, and removed together with the copy.
