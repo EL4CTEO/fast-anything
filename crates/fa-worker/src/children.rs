@@ -324,7 +324,7 @@ fn native_evidence(row: &mut Value, children: &[&ChildProfile], root: &Path) {
     }
 }
 
-/// Does this frame only wait for another program or another thread of this one?
+/// Does this frame only wait for another program, another thread or the event loop?
 pub fn waits(f: &FunctionStat) -> Option<Waits> {
     if f.origin == Origin::Project {
         return None;
@@ -335,6 +335,10 @@ pub fn waits(f: &FunctionStat) -> Option<Waits> {
     if ends("node:child_process") || ends("node:internal/child_process") || ends("/subprocess.py") {
         return Some(Waits::Program);
     }
+    // Only met from a stack where no coroutine of the project runs.
+    if ends("/asyncio/base_events.py") && name == "_run_once" {
+        return Some(Waits::Loop);
+    }
     let thread = (ends("/threading.py") && matches!(name, "wait" | "join" | "_wait_for_tstate_lock"))
         || (ends("/concurrent/futures/_base.py") && matches!(name, "result" | "wait"));
     thread.then_some(Waits::Thread)
@@ -344,6 +348,8 @@ pub fn waits(f: &FunctionStat) -> Option<Waits> {
 pub enum Waits {
     Program,
     Thread,
+    /// An event loop with nothing ready to run.
+    Loop,
 }
 
 /// Is this operation the start of a program?
@@ -533,6 +539,8 @@ mod tests {
         assert_eq!(waits(&frame("node:internal/child_process", "spawnSync")), Some(Waits::Program));
         assert_eq!(waits(&frame("C:\\py\\Lib\\subprocess.py", "Popen.wait")), Some(Waits::Program));
         assert_eq!(waits(&frame("/usr/lib/python3/threading.py", "Condition.wait")), Some(Waits::Thread));
+        let turn = frame("C:\\py\\Lib\\asyncio\\base_events.py", "BaseEventLoop._run_once");
+        assert_eq!(waits(&turn), Some(Waits::Loop));
         assert_eq!(waits(&frame("/usr/lib/python3/json/decoder.py", "decode")), None);
     }
 }

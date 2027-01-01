@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 fn kind(stack: &[&FunctionStat]) -> Option<&'static str> {
     for f in stack.iter().rev() {
         match children::waits(f) {
-            Some(Waits::Program) => return Some("idle"),
+            Some(Waits::Program | Waits::Loop) => return Some("idle"),
             Some(Waits::Thread) => return None,
             None => {}
         }
@@ -147,6 +147,8 @@ mod tests {
                 f("app.py", "work", Origin::Project),
                 f("<v8>", "(garbage collector)", Origin::Runtime),
                 f("/lib/threading.py", "run", Origin::Runtime),
+                f("/lib/asyncio/base_events.py", "BaseEventLoop._run_once", Origin::Runtime),
+                f("/lib/selectors.py", "SelectSelector.select", Origin::Runtime),
             ],
             stacks: vec![
                 stack(&[0], 1.0),
@@ -156,6 +158,8 @@ mod tests {
                 stack(&[0, 3, 4], 0.5),
                 stack(&[5, 2], 1.0),
                 stack(&[5], 0.01),
+                // A loop with nothing to run is no work of the code that started it.
+                stack(&[0, 6, 7], 0.5),
             ],
             ..Default::default()
         };
@@ -169,7 +173,12 @@ mod tests {
         );
         let top = rows.iter().find(|r| r["kind"] == "top-level").unwrap();
         assert_eq!(top["files"][0][0], "app.py", "{top}");
-        assert!(near(share("collector"), 0.05) && near(share("library"), 0.1) && near(share("outside"), 0.249));
+        assert!(
+            near(share("collector"), 0.05)
+                && near(share("library"), 0.1)
+                && near(share("idle"), 0.05)
+                && near(share("outside"), 0.199)
+        );
         assert!(of(&Profile::default(), &Children::default()).is_empty());
     }
 

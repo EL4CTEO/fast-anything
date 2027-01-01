@@ -265,14 +265,14 @@ impl Detector for LockWait {
     fn detect(&self, input: &DetectInput<'_>) -> Vec<Finding> {
         let mut out = Vec::new();
         for (id, (blocked, lines)) in lock_seconds(input) {
-            // Several threads can be blocked at once, so the seconds can pass those of the run.
+            // Several threads can be blocked at once, and some profilers add their seconds up.
             let sh = share(input, blocked);
             if sh < MIN_BLOCKED_SHARE {
                 continue;
             }
             let Some((file, symbol)) = input.graph.find(&id) else { continue };
             let name = &symbol.name;
-            let mut evidence = vec![ev("time blocked on the lock, all threads together", secs(blocked))];
+            let mut evidence = vec![ev("time blocked on the lock", secs(blocked))];
             let asleep: f64 = input
                 .profile
                 .io
@@ -291,8 +291,8 @@ impl Detector for LockWait {
                     id: id.clone(),
                     title: format!("threads are blocked for {} on a lock in `{name}`", secs(blocked)),
                     summary: format!(
-                        "Threads that call `{name}` wait for one another at its lock: together they spent {} blocked, in \
-                         a run of {}. Holding the lock for less, or not across slow work, lets them run side by side.",
+                        "Threads that call `{name}` wait for one another at its lock: {} of blocked time was sampled there, \
+                         in a run of {}. Holding the lock for less, or not across slow work, lets them run side by side.",
                         secs(blocked),
                         secs(input.profile.wall())
                     ),

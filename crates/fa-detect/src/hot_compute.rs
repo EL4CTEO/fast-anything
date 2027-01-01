@@ -226,6 +226,27 @@ fn loading(p: &Profile) -> HashMap<u32, f64> {
     spent.into_iter().filter(|(_, (all, _))| *all > 0.0).map(|(f, (all, below))| (f, below / all)).collect()
 }
 
+/// Where Python's own library stands while a thread waits for another one, or for the event loop.
+const PYTHON_WAITS: [(&str, &[&str]); 5] = [
+    ("threading.py", &["wait", "join", "_wait_for_tstate_lock"]),
+    ("queue.py", &["get", "join"]),
+    ("selectors.py", &["select", "_select"]),
+    ("windows_events.py", &["_poll"]),
+    ("connection.py", &["wait"]),
+];
+
+/// The sampled seconds under `f` in which the stack ended in one of those waits.
+fn blocked(p: &Profile, f: u32) -> f64 {
+    let waits = |i: &u32| {
+        p.functions.get(*i as usize).is_some_and(|s| {
+            let name = s.symbol.name.rsplit('.').next().unwrap_or_default();
+            let file = s.symbol.file.rsplit(['/', '\\']).next().unwrap_or_default();
+            s.origin != Origin::Project && PYTHON_WAITS.iter().any(|(f, names)| *f == file && names.contains(&name))
+        })
+    };
+    p.stacks.iter().filter(|s| s.frames.contains(&f) && s.frames.last().is_some_and(waits)).map(|s| s.self_s).sum()
+}
+
 fn bucket(fs: &fa_core::profile::FunctionStat) -> Option<String> {
     match &fs.origin {
         Origin::Library(name) => Some(name.clone()),
@@ -259,6 +280,8 @@ impl Walk<'_, '_> {
             .filter(|g| g.key != crate::waiting::TIMER && g.site.as_ref().is_some_and(|s| members.contains(&s.id())))
             .map(|g| g.total_s)
             .sum();
+        // A wait seen on the stack and an outside call timed below are often the same seconds.
+        let outside = outside.max(blocked(p, f));
         let waiting = outside + self.locked.iter().filter(|(id, _)| members.contains(*id)).map(|(_, s)| s).sum::<f64>();
         let loading = self.loading.get(&f).copied().unwrap_or(0.0);
         if (fs.total_s - waiting.min(fs.total_s)) / fs.total_s - loading < MIN_CPU_PART {
@@ -1463,5 +1486,16 @@ mod tests {
         let f = &run(&w)[0];
         assert_eq!(f.plays, [PlayKind::NativePort]);
         assert_eq!(f.estimate.confidence, Level::Low);
+    }
+
+    #[test]
+    fn waiting_for_other_threads_is_not_computing() {
+        let mut w = World::new(10.0);
+        let main = w.project(FILE, "<module>", 0.5, 10.0);
+        let join = w.func("C:/Python/Lib/threading.py", "Thread.join", Origin::Runtime, 9.0, 9.0);
+        w.code(FILE, vec![sym("<module>", 1, 9)]);
+        w.stack(&[main, join], 9.0);
+        w.stack(&[main], 0.5);
+        assert!(run(&w).is_empty(), "{:?}", run(&w));
     }
 }

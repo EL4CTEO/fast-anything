@@ -1653,3 +1653,32 @@ fn the_time_of_the_probe_itself_is_not_the_programs() {
         assert!(ran > report.watched_s && ran < whole, "{ran} of {whole}");
     }
 }
+
+/// Four threads beside each other: their times are parts of one run, not four runs.
+#[test]
+fn threads_that_run_side_by_side_share_the_time() {
+    let project = Project::new(&[(
+        "app.py",
+        r#"
+import threading, time
+
+def nap():
+    for _ in range(10):
+        time.sleep(0.03)
+
+def main():
+    ts = [threading.Thread(target=nap) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+main()
+"#,
+    )]);
+    let run = profile(&project, "app.py");
+    let report = run.main();
+    let nap = function(report, "nap");
+    // 0.3 s pass; without sharing the four of them add up to 1.2 s.
+    assert!(nap.total_s > 0.15 && nap.total_s < 0.6, "{}", nap.total_s);
+}
