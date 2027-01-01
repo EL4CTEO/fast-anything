@@ -105,7 +105,7 @@ pub fn analyze(bytes: &[u64], calls: usize, resident: bool) -> Analysis {
     };
     result.growth_bytes = round(growth);
     result.bytes_per_call = step / calls as f64;
-    result.trend_bytes = round(step);
+    result.trend_bytes = round(trend);
     result.noise_bytes = round(noise);
     result
 }
@@ -138,6 +138,15 @@ mod tests {
         let mut spiked = line.map(|i| i * 40 * K);
         spiked[4] += 900 * K;
         assert_eq!(run(spiked, false), Status::Growth);
+        let linear = analyze(&line.map(|i| 50_000_000 + i * 40 * K), 10, false);
+        assert_eq!(linear.growth_bytes, (400 * K) as i64);
+        assert_eq!(linear.trend_bytes, (400 * K) as i64);
+        assert_eq!(linear.bytes_per_call, (4 * K) as f64);
+        let mut spiked_end = line.map(|i| 50_000_000 + i * 40 * K);
+        spiked_end[10] += 900 * K;
+        let robust = analyze(&spiked_end, 10, false);
+        assert_eq!(robust.growth_bytes, (1300 * K) as i64);
+        assert_eq!(robust.trend_bytes, (400 * K) as i64);
         assert_eq!(analyze(&[1, 2, 3], 10, false).status, Status::Inconclusive);
         assert_eq!(analyze(&[0; 11], 0, false).status, Status::Inconclusive);
     }
