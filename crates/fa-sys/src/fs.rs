@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
 
 pub use crate::glob::glob_match;
 pub use crate::stamp::Stamp;
@@ -189,9 +190,9 @@ fn remove_any(path: &Path) -> io::Result<()> {
     }
     if kind.is_dir() {
         make_deletable(path);
-        for entry in std::fs::read_dir(path)? {
-            remove_any(&entry?.path())?;
-        }
+        let entries = std::fs::read_dir(path)?.map(|entry| entry.map(|e| e.path())).collect::<io::Result<Vec<_>>>()?;
+        // Several at once: a copy of a large project holds many thousands of files.
+        entries.par_iter().try_for_each(|entry| remove_any(entry))?;
         return retrying(path, || std::fs::remove_dir(path));
     }
     retrying(path, || std::fs::remove_file(path))
