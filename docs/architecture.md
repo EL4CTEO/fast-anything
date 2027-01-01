@@ -17,6 +17,20 @@ Fast Anything is one Rust program, `fast`. The npm package only installs it and 
 | `fa-core` | Shared data types and configuration |
 | `tree-sitter-blood` | Grammar for the Blood language |
 
+Inside `fa-app/src`:
+
+| Folder | Job |
+|---|---|
+| `cli/` | What was typed: commands, options, help and the menu |
+| `mcp.rs` | The same four commands as tools for AI agents |
+| `engine.rs` | What each command does, from its options to its answer |
+| `find/` | Where the time goes: problems, causes and languages |
+| `measure/`, `service/`, `leaks/` | Measuring commands, servers and memory that stays |
+| `check/` | Comparing two versions: `check`, `compare`, limits, plans and pull requests |
+| `store/` | Saved runs and private copies |
+| `project/` | What a project can run |
+| `show/` | The answer as a page, drawn in the terminal, as HTML and as Markdown |
+
 A `find` makes a private copy, runs your command, and saves the measurements. `explain` reads them. `check` makes two more copies and runs the original and your version in turns.
 
 To build from source you need Rust 1.101 or newer, a linker and Git:

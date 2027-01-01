@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::options;
+use crate::cli::options;
 use crate::words::{closest, sentence};
 
 const BUILD_HINT: &str =
@@ -67,7 +67,7 @@ pub fn unknown_command(name: &str) -> anyhow::Error {
         );
         return Problem::error("command_moved", message, "");
     }
-    let hint = match closest(name, crate::commands::COMMANDS.iter().map(|command| command.name)) {
+    let hint = match closest(name, crate::cli::commands::COMMANDS.iter().map(|command| command.name)) {
         Some(meant) => format!("Did you mean fast {meant}?"),
         None => "Run fast --help to list the commands.".into(),
     };
@@ -194,7 +194,7 @@ pub fn for_agent(text: &str) -> String {
         let tail = |word: &str| word[bare(word).len()..].to_string();
         if word == "fast "
             && let Some(next) = words.peek()
-            && crate::commands::TOOLS.contains(&bare(next).as_str())
+            && crate::cli::commands::TOOLS.contains(&bare(next).as_str())
         {
             out.push_str(&format!("fast_{}{}", bare(next), tail(next)));
             words.next();

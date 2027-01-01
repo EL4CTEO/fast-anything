@@ -44,7 +44,7 @@ fn imports_typescript(path: &Path, name: &str) -> bool {
 pub(super) fn standalone(root: &Path, warnings: &mut Vec<String>) -> Option<Vec<String>> {
     let files: Vec<String> = entries(root)
         .into_iter()
-        .filter(|(name, kind)| kind.is_file() && crate::languages::is_benchmark(name))
+        .filter(|(name, kind)| kind.is_file() && crate::find::languages::is_benchmark(name))
         .map(|(name, _)| name)
         .collect();
     let file = match files.as_slice() {

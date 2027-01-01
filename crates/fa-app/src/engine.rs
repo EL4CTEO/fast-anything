@@ -8,18 +8,21 @@ use serde_json::json;
 
 use crate::answer::{Action, Answer, Outcome, Past, Support, Tool};
 use crate::check::{self, Attempt, Same, Speed, drop_empty};
-use crate::findings::{Findings, explain, findings};
-use crate::languages::{self, LANGUAGES};
-use crate::lock::Writer;
-use crate::options::{self, Options, WORKLOAD};
+use crate::cli::options::{self, Options, WORKLOAD};
+use crate::find::findings::{Findings, explain, findings};
+use crate::find::languages::{self, LANGUAGES};
+use crate::find::scan::{Phases, Scan};
 use crate::problems::Problem;
 use crate::project::{self, Execution, Request};
-use crate::scan::{Phases, Scan};
-use crate::session::Session;
-use crate::vault::{Taken, Vault};
+use crate::store::lock::Writer;
+use crate::store::session::Session;
+use crate::store::vault::{Taken, Vault};
 use crate::{
-    Progress, built, code, commands, emitted, ignored, libraries, measure, paths, plan, profile, pull, scale, words,
-    worker,
+    Progress,
+    check::{plan, pull},
+    cli::commands,
+    find::{built, code, emitted, ignored, libraries, profile, scale},
+    measure, paths, words, worker,
 };
 
 const AFTER_EDIT: &str = "After your edit: is it faster, and still right?";
@@ -55,7 +58,7 @@ pub fn run(root: &Path, command: &str, options: &Options, progress: Progress) ->
         "check" => engine.check(options),
         "compare" => engine.compare(options),
         "history" => engine.history(),
-        "report" => crate::report::report(&engine, options),
+        "report" => crate::show::report::report(&engine, options),
         "init" => engine.init(options),
         name => bail!("{name} is not there yet."),
     };
@@ -276,7 +279,7 @@ impl Engine<'_> {
         {
             scan.notes.insert(0, warning.clone());
         }
-        if scan.built && scan.level == crate::scan::Level::Replay {
+        if scan.built && scan.level == crate::find::scan::Level::Replay {
             progress("Finding the TypeScript sources of the built code");
             emitted::map_emitted(&mut scan, &taken.base)?;
         }
@@ -353,7 +356,7 @@ impl Engine<'_> {
             let session = self.vault.load(Some(&id)).ok()?;
             let last = session.attempts.last();
             let verdict = match last {
-                None => crate::views::NOT_CHECKED.into(),
+                None => crate::show::views::NOT_CHECKED.into(),
                 Some(last) => match last["verdict"]["headline"].as_str() {
                     Some(headline) => headline.into(),
                     None if last["result"]["status"] == "keep" => "Faster, checked by an earlier version.".into(),

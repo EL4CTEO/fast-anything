@@ -10,13 +10,13 @@ use serde_json::{Value, json};
 
 use super::Copy;
 use crate::answer::Answer;
-use crate::command::{line, shown};
-use crate::commands::not_for;
+use crate::cli::command::{line, shown};
+use crate::cli::commands::not_for;
+use crate::cli::options::{Options, WORKLOAD};
 use crate::engine::Engine;
-use crate::lock::Writer;
-use crate::options::{Options, WORKLOAD};
-use crate::page::{Page, Row, Tone};
 use crate::problems::Problem;
+use crate::show::page::{Page, Row, Tone};
+use crate::store::lock::Writer;
 use crate::words::{percent, seconds};
 use crate::{project, worker};
 

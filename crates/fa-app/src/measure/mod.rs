@@ -8,17 +8,21 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::answer::{Action, Answer, Outcome};
-use crate::command::shown;
-use crate::commands::not_for;
+use crate::check::limits::{self, Status, Unit};
+use crate::cli::command::shown;
+use crate::cli::commands::not_for;
+use crate::cli::options::{LIMITS, Options, PLAN, WORKLOAD};
 use crate::engine::{Engine, selected};
-use crate::limits::{self, Status, Unit};
-use crate::lock::Writer;
-use crate::options::{LIMITS, Options, PLAN, WORKLOAD};
-use crate::page::{Page, Row, Tone};
 use crate::problems::Problem;
 use crate::project::{self, Execution};
-use crate::vault::Taken;
-use crate::{Progress, built, leaks, libraries, service, words, worker};
+use crate::show::page::{Page, Row, Tone};
+use crate::store::lock::Writer;
+use crate::store::vault::Taken;
+use crate::{
+    Progress,
+    find::{built, libraries},
+    leaks, service, words, worker,
+};
 
 mod noise;
 
@@ -166,7 +170,7 @@ pub fn check(engine: &Engine, options: &Options) -> Result<Option<Answer>> {
         Status::Exceeded => Outcome::Failed,
         Status::Unavailable => Outcome::Unclear,
     };
-    let command = copy.run.argv.as_deref().map(crate::command::line);
+    let command = copy.run.argv.as_deref().map(crate::cli::command::line);
     let command = command.unwrap_or_else(|| copy.workload.clone().unwrap_or_default());
     raw["limits"] = json!(report);
     Ok(Some(Answer {

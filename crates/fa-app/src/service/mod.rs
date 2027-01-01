@@ -15,7 +15,7 @@ pub(crate) use http::{Client, Failure};
 pub use scenario::{Expect, FILE, Route, Scenario, read};
 pub(crate) use server::{Launch, Live, with_server};
 
-use crate::page::{Page, Row, Tone};
+use crate::show::page::{Page, Row, Tone};
 use crate::{Progress, sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

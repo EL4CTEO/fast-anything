@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fa_app::session::Session;
-use fa_app::vault::{Taken, Vault};
+use fa_app::store::session::Session;
+use fa_app::store::vault::{Taken, Vault};
 use serde_json::json;
 
 struct Project {

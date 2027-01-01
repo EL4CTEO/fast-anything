@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Context as _, Result};
 use serde_json::{Map, Value, json};
 
-use crate::commands::{self, COMMANDS};
-use crate::options::{self, Options};
+use crate::cli::commands::{self, COMMANDS};
+use crate::cli::options::{self, Options};
 use crate::problems::{self, Problem};
 use crate::{engine, worker};
 

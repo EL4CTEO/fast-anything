@@ -46,7 +46,7 @@ struct Folder {
 impl Folder {
     fn new(state: &Path, runtime: Runtime) -> Result<Folder> {
         let dir = state.join(format!("probe-{:08x}", fastrand::u32(..)));
-        crate::vault::private_dir(&dir)?;
+        crate::store::vault::private_dir(&dir)?;
         let (name, text) = match runtime {
             Runtime::Python => ("probe.py", PYTHON_PROBE),
             _ => ("probe.mjs", NODE_PROBE),

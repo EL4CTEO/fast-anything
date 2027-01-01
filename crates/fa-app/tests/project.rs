@@ -3,11 +3,11 @@
 
 use std::path::Path;
 
-use fa_app::built::{cargo_build, use_built};
-use fa_app::emitted::map_emitted;
-use fa_app::ignored::explain_missing;
+use fa_app::find::built::{cargo_build, use_built};
+use fa_app::find::emitted::map_emitted;
+use fa_app::find::ignored::explain_missing;
+use fa_app::find::scan::{Hot, Issue, Level, Scan, Symbol};
 use fa_app::project::{Execution, Request, config_text, execution, inspect, needs_cargo};
-use fa_app::scan::{Hot, Issue, Level, Scan, Symbol};
 use tempfile::TempDir;
 
 fn put(root: &Path, file: &str, text: &str) {

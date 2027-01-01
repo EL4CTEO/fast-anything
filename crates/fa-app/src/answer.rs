@@ -4,9 +4,9 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::check::Attempt;
-use crate::findings::{Explanation, Finding, Findings};
-use crate::options::Options;
-use crate::scan::Scan;
+use crate::cli::options::Options;
+use crate::find::findings::{Explanation, Finding, Findings};
+use crate::find::scan::Scan;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -58,7 +58,7 @@ pub struct Tool {
 #[serde(rename_all = "camelCase")]
 pub struct Support {
     pub name: &'static str,
-    pub level: crate::languages::Level,
+    pub level: crate::find::languages::Level,
     pub extensions: Vec<&'static str>,
     pub on_path: Vec<&'static str>,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -83,7 +83,7 @@ pub struct Answer {
     pub tools: Option<Vec<Tool>>,
     pub languages: Option<Vec<Support>>,
     /// Answers that need no more than words and tables, ready to show, with the same as data by its name.
-    pub pages: Vec<crate::page::Page>,
+    pub pages: Vec<crate::show::page::Page>,
     pub data: Vec<(&'static str, Value)>,
     /// Files that were written: what each is, and its path.
     pub files: Vec<(&'static str, String)>,

@@ -1,10 +1,9 @@
 #![allow(clippy::unwrap_used)]
 //! Memory checks in real Node and Python processes. Skipped where they are not installed.
 
-
 use fa_app::leaks::{self, Request, Status};
 use fa_app::paths;
-use fa_app::vault::Vault;
+use fa_app::store::vault::Vault;
 
 const NODE: &str = r#"
 const kept = [];
@@ -78,7 +77,7 @@ fn request<'a>() -> Request<'a> {
 }
 
 fn screen(report: &leaks::Report) -> String {
-    fa_app::terminal::draw(&leaks::page(report), fa_app::terminal::look(), 100)
+    fa_app::show::terminal::draw(&leaks::page(report), fa_app::show::terminal::look(), 100)
 }
 
 fn functions(file: &str, site: &str) {

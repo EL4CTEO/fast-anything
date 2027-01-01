@@ -67,7 +67,7 @@ fn a_scenario_is_checked_and_timed_and_leaves_nothing() {
     assert_eq!((report.latencies.requests, report.concurrency, report.warmup), (18, 3, 1));
     assert!(report.routes.iter().all(|r| r.latencies.requests == 6 && r.latencies.p95_ms >= r.latencies.median_ms));
     assert_eq!(report.routes.iter().map(|r| r.status).collect::<Vec<_>>(), [200, 201, 302]);
-    let text = fa_app::terminal::draw(&service::page(&report, ""), fa_app::terminal::look(), 100)
+    let text = fa_app::show::terminal::draw(&service::page(&report, ""), fa_app::show::terminal::look(), 100)
         + &serde_json::to_string(&report).unwrap();
     assert!(!text.contains("PRIVATE") && text.contains("\"p95Ms\"") && text.contains("\"requestsPerSecond\""));
     let scratch = std::fs::read_to_string(root.join("scratch-path")).unwrap();

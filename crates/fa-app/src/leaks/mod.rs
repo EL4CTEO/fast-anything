@@ -15,9 +15,9 @@ pub use analysis::{Analysis, BATCHES, Status, analyze, threshold_bytes};
 pub use job::{FILE, Runtime, is_target};
 
 use crate::Progress;
-use crate::page::{Page, Row, Tone};
-use crate::session::Session;
-use crate::vault::{Taken, Vault};
+use crate::show::page::{Page, Row, Tone};
+use crate::store::session::Session;
+use crate::store::vault::{Taken, Vault};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {

@@ -164,7 +164,7 @@ pub(crate) fn with_server<T: Send>(launch: Launch, exercise: impl FnOnce(&Live) 
         .context("No local service port available.")?
         .port();
     let temp = Scratch(std::env::temp_dir().join(format!("fast-service-{:016x}", fastrand::u64(..))));
-    crate::vault::private_dir(&temp.0)?;
+    crate::store::vault::private_dir(&temp.0)?;
     let limit = launch.scenario.timeout_ms;
     let mut until = Instant::now() + Duration::from_millis(limit);
     until = launch.until.map_or(until, |outer| outer.min(until));
