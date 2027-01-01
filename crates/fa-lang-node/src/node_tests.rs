@@ -539,6 +539,12 @@ for (let k = 0; k < 30; k++) r += c.total() + hot(200000);
 console.log(r > 0);
 "#;
 
+/// Each function with its own time and its lines, for the message of a failed test.
+pub fn where_time_went(report: &fa_core::protocol::ProbeReport) -> String {
+    let busy = report.functions.iter().filter(|f| f.self_s > 0.0);
+    busy.map(|f| format!("\n{}::{}:{} {:.4} s {:?}", f.file, f.name, f.line, f.self_s, f.lines)).collect()
+}
+
 #[test]
 fn profile_names_the_hot_function_and_the_class_method_with_their_shares() {
     let p = Project::new(&[("app.js", CJS_APP)]);
@@ -557,7 +563,7 @@ fn profile_names_the_hot_function_and_the_class_method_with_their_shares() {
     assert_eq!((hot.line, total.line), (7, 5), "the line of the definition");
     // together the two do nearly all the work, and neither is negligible
     let all: f64 = report.functions.iter().map(|f| f.self_s).sum();
-    assert!(hot.self_s / all > 0.3, "hot is {:.0}% of {all}", 100.0 * hot.self_s / all);
+    assert!(hot.self_s / all > 0.3, "hot is {:.0}% of {all}: {}", 100.0 * hot.self_s / all, where_time_went(&report));
     assert!(total.self_s / all > 0.05, "Cart.total is {:.0}%", 100.0 * total.self_s / all);
     assert!((hot.self_s + total.self_s) / all > 0.7);
     assert!(hot.total_s >= hot.self_s);

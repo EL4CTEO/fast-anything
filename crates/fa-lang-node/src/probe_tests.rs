@@ -714,6 +714,6 @@ fn time_in_a_built_in_goes_to_the_file_that_called_it_not_to_the_loader() {
         assert!(top.self_s > 0.05 && top.self_s > 0.5 * sampled, "{file}: {:.3} s of {sampled:.3} s", top.self_s);
         let line = top.lines.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(line, _)| *line);
         // On a busy machine no sample may carry a line. A wrong one is never given.
-        assert!(matches!(line, None | Some(2)), "{file}: {:?}", top.lines);
+        assert!(matches!(line, None | Some(2)), "{file}: {}", crate::node_tests::where_time_went(&report));
     }
 }

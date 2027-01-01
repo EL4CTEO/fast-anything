@@ -243,6 +243,13 @@ fn this_program() -> Result<PathBuf> {
 /// `find --leaks`: repeats the same work and watches the memory that stays.
 pub fn leaks(engine: &Engine, options: &Options) -> Result<Answer> {
     if let Some(field) = options.beyond(&["leaks", "focus", "inputs", "scenario", "resident", "timeout"]) {
+        if field.key == "argv" {
+            return Err(Problem::error(
+                "invalid_input",
+                "find --leaks repeats one function, not a command.",
+                "Name the function and its inputs: fast find --leaks --focus app.py::handle --inputs cases.json",
+            ));
+        }
         return Err(not_for("find --leaks", field));
     }
     let focus = options.text("focus");

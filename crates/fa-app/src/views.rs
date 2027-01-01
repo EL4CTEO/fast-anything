@@ -136,9 +136,12 @@ fn find(p: &mut Page, answer: &Answer, details: bool) {
         for finding in &found.findings[..shown] {
             p.blocks.push(problem(finding, details || finding.number <= 3));
         }
-        let hidden = many - shown + found.smaller;
-        if hidden > 0 {
-            p.say(Tone::Quiet, format!("{} not shown.", plural(hidden, "smaller one")));
+        let (more, tiny) = (many - shown, found.smaller);
+        if more > 0 {
+            p.say(Tone::Quiet, format!("{} with --details.", plural(more, "smaller one")));
+        }
+        if tiny > 0 {
+            p.say(Tone::Quiet, format!("{} too small to matter.", plural(tiny, "other")));
         }
     }
     if found.account.len() > 1 && (details || many == 0) {
