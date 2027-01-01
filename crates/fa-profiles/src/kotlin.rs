@@ -189,7 +189,13 @@ fn matching(code: &[u8], open: usize) -> Option<usize> {
         },
     );
     let mut depth = 0;
-    for (k, &ch) in code.iter().enumerate().skip(open) {
+    let mut k = open;
+    while k < code.len() {
+        if o == b'<' && code[k] == b'-' && code.get(k + 1) == Some(&b'>') {
+            k += 2;
+            continue;
+        }
+        let ch = code[k];
         if ch == o {
             depth += 1;
         } else if ch == c {
@@ -198,6 +204,7 @@ fn matching(code: &[u8], open: usize) -> Option<usize> {
                 return Some(k);
             }
         }
+        k += 1;
     }
     None
 }
@@ -406,12 +413,16 @@ fn describe_file(path: &Path) -> Vec<Method> {
                     }
                     let mut returns = None;
                     if c.get(k) == Some(&b':') {
-                        let mut depth = 0;
+                        let mut depth = 0usize;
                         let start = k + 1;
                         while k < c.len() {
+                            if c[k] == b'-' && c.get(k + 1) == Some(&b'>') {
+                                k += 2;
+                                continue;
+                            }
                             match c[k] {
                                 b'<' | b'(' => depth += 1,
-                                b'>' | b')' => depth -= 1,
+                                b'>' | b')' => depth = depth.saturating_sub(1),
                                 b'{' | b'=' | b'\n' if depth == 0 => break,
                                 _ => {}
                             }
@@ -627,5 +638,40 @@ mod tests {
         assert_eq!((by("total").line, by("total").end_line), (7, 9));
         assert!(by("noisy").blockers.iter().any(|b| b.contains("I/O")), "{:?}", by("noisy").blockers);
         assert!(by("after").blockers.is_empty());
+    }
+
+    #[test]
+    fn function_type_return_types_keep_body_and_blockers() {
+        let text = "package demo\n\n\
+                    fun makeAdder(x: Int): (Int) -> Int {\n    return { y -> helper(x, y) }\n}\n\n\
+                    fun builders(): List<() -> Unit> = listOf { println(\"hi\") }\n\n\
+                    fun curry(): (Int) -> (Int) -> Int =\n    { a -> { b -> a + b } }\n\n\
+                    fun <F : () -> Unit> runWith(f: F) {\n    f()\n}\n\n\
+                    private fun helper(a: Int, b: Int): Int = a + b\n";
+        let ms = describe_text("arrows.kt", text);
+        let by = |n: &str| {
+            ms.iter()
+                .find(|m| m.name == n)
+                .unwrap_or_else(|| panic!("no {n}: {:?}", ms.iter().map(|m| &m.name).collect::<Vec<_>>()))
+        };
+        let adder = by("makeAdder");
+        assert_eq!((adder.line, adder.end_line), (3, 5));
+        assert!(adder.blockers.is_empty(), "{:?}", adder.blockers);
+        assert_eq!(adder.calls, ["helper"]);
+
+        let builders = by("builders");
+        assert_eq!((builders.line, builders.end_line), (7, 7));
+        assert!(builders.blockers.iter().any(|b| b.contains("I/O")), "{:?}", builders.blockers);
+        assert!(builders.blockers.iter().all(|b| !b.starts_with("no body")), "{:?}", builders.blockers);
+
+        let curry = by("curry");
+        assert_eq!((curry.line, curry.end_line), (9, 10));
+        assert!(curry.blockers.is_empty(), "{:?}", curry.blockers);
+
+        let runner = by("runWith");
+        assert_eq!((runner.line, runner.end_line), (12, 14));
+        assert!(runner.blockers.iter().any(|b| b == "generic"), "{:?}", runner.blockers);
+        assert!(runner.blockers.iter().any(|b| b.contains("Unit")), "{:?}", runner.blockers);
+        assert!(runner.blockers.iter().all(|b| !b.starts_with("no body")), "{:?}", runner.blockers);
     }
 }
