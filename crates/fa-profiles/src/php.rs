@@ -139,10 +139,15 @@ fn hotspot(ctx: &Ctx, f: &Func, calls: u64, own: f64, cum: f64) -> Hotspot {
 /// Offsets are byte indexes into the original file (PHP's tokenizer is byte-based).
 fn insert_at(text: &[u8], mut at: Vec<(usize, String)>) -> Vec<u8> {
     at.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let mut out = text.to_vec();
-    for (offset, piece) in at {
-        out.splice(offset..offset, piece.into_bytes());
+    let extra: usize = at.iter().map(|(_, piece)| piece.len()).sum();
+    let mut out = Vec::with_capacity(text.len() + extra);
+    let mut last = 0usize;
+    for (offset, piece) in at.into_iter().rev() {
+        out.extend_from_slice(&text[last..offset]);
+        out.extend_from_slice(piece.as_bytes());
+        last = offset;
     }
+    out.extend_from_slice(&text[last..]);
     out
 }
 
@@ -365,5 +370,13 @@ mod tests {
         assert!(p.functions.iter().any(|f| f.name == "scale" && f.ncalls == 20000), "{:?}", p.functions);
         assert!(!p.functions.iter().any(|f| f.name == "never"), "never ran, and nothing that ran calls it");
         assert_eq!(after, lib);
+    }
+
+    #[test]
+    fn insert_at_preserves_reverse_order_for_equal_offsets() {
+        let src = b"<?php function a() { return 1; }";
+        let pos = src.iter().position(|&b| b == b'{').unwrap() + 1;
+        let out = insert_at(src, vec![(pos, "A".into()), (pos, "B".into())]);
+        assert_eq!(out, b"<?php function a() {BA return 1; }");
     }
 }

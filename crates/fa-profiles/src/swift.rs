@@ -490,10 +490,15 @@ fn runtime(name: &str, filename: &str) -> String {
 
 fn instrument(source: &str, mut changes: Vec<(usize, String)>, support: &str) -> String {
     changes.sort_by_key(|c| std::cmp::Reverse(c.0));
-    let mut modified = source.to_string();
-    for (offset, value) in changes {
-        modified.insert_str(offset, &value);
+    let extra: usize = changes.iter().map(|(_, value)| value.len()).sum();
+    let mut modified = String::with_capacity(source.len() + extra + 1 + support.len());
+    let mut last = 0usize;
+    for (offset, value) in changes.into_iter().rev() {
+        modified.push_str(&source[last..offset]);
+        modified.push_str(&value);
+        last = offset;
     }
+    modified.push_str(&source[last..]);
     modified.push('\n');
     modified.push_str(support);
     modified
@@ -708,5 +713,13 @@ mod tests {
         assert_eq!(outer.1 + inner.2, outer.2, "outer's own time is what inner didn't take: {outer:?} {inner:?}");
         assert!(outer.1 < outer.2, "{outer:?}");
         assert_eq!(sum.1, sum.2, "each recursive call's own time adds up to the outermost call's total: {sum:?}");
+    }
+
+    #[test]
+    fn instrument_preserves_reverse_order_for_equal_offsets() {
+        let src = "func f() { return 1 }\n";
+        let pos = src.find('{').unwrap() + 1;
+        let out = instrument(src, vec![(pos, "A".into()), (pos, "B".into())], "// rt");
+        assert_eq!(out, "func f() {BA return 1 }\n\n// rt");
     }
 }

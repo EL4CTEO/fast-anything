@@ -11,11 +11,83 @@ use crate::python::DISABLE_ENV;
 use crate::util::{self, combined, output, tail};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word =
+                u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+            self.add(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.add(u64::from(word));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.add(u64::from(word));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FastSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 const PROF_H: &str = include_str!("cfamily/prof.h");
 const PROF_C: &str = include_str!("cfamily/prof.c");
@@ -416,25 +488,6 @@ const KEYWORDS: &[&str] = &[
     "static_assert",
     "defined",
 ];
-const IO: &[&str] = &[
-    "printf", "fprintf", "puts", "fputs", "putchar", "fputc", "fwrite", "fread", "fopen", "fclose", "fgets", "fgetc",
-    "getchar", "scanf", "fscanf", "perror", "system", "exit", "abort", "getline", "cout", "cerr", "cin", "clog",
-    "ofstream", "ifstream", "fstream", "sleep", "usleep", "Sleep", "remove", "rename", "getenv", "open", "read",
-    "write", "close", "send", "recv", "socket", "thread", "async",
-];
-const NONDET: &[&str] = &[
-    "rand",
-    "srand",
-    "random",
-    "time",
-    "clock",
-    "random_device",
-    "system_clock",
-    "steady_clock",
-    "high_resolution_clock",
-    "mt19937",
-    "default_random_engine",
-];
 
 #[derive(Debug, Clone)]
 struct CFunc {
@@ -544,20 +597,18 @@ fn parse_params(list: &str) -> Vec<Param> {
         .collect()
 }
 
-fn parse(src: &str) -> Vec<CFunc> {
-    let text = blank(src);
+fn parse_blanked(text: &str) -> Vec<CFunc> {
     let b = text.as_bytes();
     let mut stack: Vec<Scope> = Vec::new();
+    let mut body_depth = 0usize;
     let mut stmt = 0usize;
     let mut found: Vec<CFunc> = Vec::new();
-    let decl_scope = |stack: &Vec<Scope>| {
-        stack.iter().all(|s| matches!(s, Scope::Namespace(_) | Scope::Transparent | Scope::Class(_)))
-    };
     for i in 0..b.len() {
         match b[i] {
             b'{' => {
-                if !decl_scope(&stack) {
+                if body_depth > 0 {
                     stack.push(Scope::Other);
+                    body_depth += 1;
                     continue;
                 }
                 let raw_head = &text[stmt..i];
@@ -581,29 +632,41 @@ fn parse(src: &str) -> Vec<CFunc> {
                     .filter(|_| !head.contains('(') && !head.contains('='))
                 {
                     if w.get(k).is_some_and(|x| *x == "union") {
+                        body_depth += 1;
                         Scope::Other
                     } else {
                         Scope::Class(w.get(k + 1).map(|s| s.to_string()).unwrap_or_default())
                     }
                 } else if let Some(f) = function_head(head, decl_start, i, &stack) {
                     found.push(f);
+                    body_depth += 1;
                     Scope::Body(found.len() - 1)
                 } else {
+                    body_depth += 1;
                     Scope::Other
                 };
                 stack.push(scope);
                 stmt = i + 1;
             }
             b'}' => {
-                if let Some(Scope::Body(k)) = stack.pop() {
-                    found[k].body_close = i;
+                if let Some(popped) = stack.pop() {
+                    match popped {
+                        Scope::Body(k) => {
+                            body_depth = body_depth.saturating_sub(1);
+                            found[k].body_close = i;
+                        }
+                        Scope::Other => {
+                            body_depth = body_depth.saturating_sub(1);
+                        }
+                        Scope::Namespace(_) | Scope::Transparent | Scope::Class(_) => {}
+                    }
                 }
-                if decl_scope(&stack) {
+                if body_depth == 0 {
                     stmt = i + 1;
                 }
             }
-            b';' if decl_scope(&stack) => stmt = i + 1,
-            b':' if decl_scope(&stack) && b.get(i + 1) != Some(&b':') && i > 0 && b[i - 1] != b':' => {
+            b';' if body_depth == 0 => stmt = i + 1,
+            b':' if body_depth == 0 && b.get(i + 1) != Some(&b':') && i > 0 && b[i - 1] != b':' => {
                 let head = text[stmt..i].trim();
                 if ["public", "private", "protected"].contains(&head) {
                     stmt = i + 1;
@@ -614,6 +677,11 @@ fn parse(src: &str) -> Vec<CFunc> {
     }
     found.retain(|f| f.body_close > f.body_open);
     found
+}
+
+#[allow(dead_code)]
+fn parse(src: &str) -> Vec<CFunc> {
+    parse_blanked(&blank(src))
 }
 
 fn function_head(head: &str, decl_start: usize, brace: usize, stack: &[Scope]) -> Option<CFunc> {
@@ -856,7 +924,193 @@ fn scalar_rust(s: Scalar) -> &'static str {
     }
 }
 
-fn blockers(f: &CFunc, body: &str, cpp: bool, funcs: &[CFunc]) -> (Vec<String>, Vec<String>) {
+#[inline]
+fn is_io_word(w: &str) -> bool {
+    matches!(
+        w,
+        "printf"
+            | "fprintf"
+            | "puts"
+            | "fputs"
+            | "putchar"
+            | "fputc"
+            | "fwrite"
+            | "fread"
+            | "fopen"
+            | "fclose"
+            | "fgets"
+            | "fgetc"
+            | "getchar"
+            | "scanf"
+            | "fscanf"
+            | "perror"
+            | "system"
+            | "exit"
+            | "abort"
+            | "getline"
+            | "cout"
+            | "cerr"
+            | "cin"
+            | "clog"
+            | "ofstream"
+            | "ifstream"
+            | "fstream"
+            | "sleep"
+            | "usleep"
+            | "Sleep"
+            | "remove"
+            | "rename"
+            | "getenv"
+            | "open"
+            | "read"
+            | "write"
+            | "close"
+            | "send"
+            | "recv"
+            | "socket"
+            | "thread"
+            | "async"
+    )
+}
+
+#[inline]
+fn is_stream_or_thread_io(w: &str) -> bool {
+    matches!(w, "cout" | "cerr" | "cin" | "clog" | "ofstream" | "ifstream" | "fstream" | "thread")
+}
+
+#[inline]
+fn is_nondet_word(w: &str) -> bool {
+    matches!(
+        w,
+        "rand"
+            | "srand"
+            | "random"
+            | "time"
+            | "clock"
+            | "random_device"
+            | "system_clock"
+            | "steady_clock"
+            | "high_resolution_clock"
+            | "mt19937"
+            | "default_random_engine"
+    )
+}
+
+#[inline]
+fn is_cuda_scalar_type(w: &str) -> bool {
+    matches!(
+        w,
+        "auto"
+            | "bool"
+            | "char"
+            | "double"
+            | "float"
+            | "int"
+            | "long"
+            | "short"
+            | "size_t"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+    )
+}
+
+#[inline]
+fn is_cuda_ignored_token(w: &str) -> bool {
+    matches!(
+        w,
+        "std"
+            | "const"
+            | "volatile"
+            | "unsigned"
+            | "signed"
+            | "break"
+            | "continue"
+            | "case"
+            | "default"
+            | "true"
+            | "false"
+            | "nullptr"
+            | "static_cast"
+            | "const_cast"
+            | "reinterpret_cast"
+            | "nullptr_t"
+            | "if"
+            | "for"
+            | "while"
+            | "switch"
+            | "catch"
+            | "return"
+            | "sizeof"
+            | "else"
+            | "do"
+            | "new"
+            | "delete"
+            | "throw"
+            | "alignof"
+            | "decltype"
+            | "static_assert"
+            | "defined"
+    )
+}
+
+struct FileFuncIndex<'a> {
+    same_class_or_free: FastSet<(Option<&'a str>, &'a str)>,
+    host_funcs: FastSet<&'a str>,
+}
+
+impl<'a> FileFuncIndex<'a> {
+    fn new(funcs: &'a [CFunc], cuda: bool) -> Self {
+        let mut same_class_or_free = FastSet::with_capacity_and_hasher(funcs.len(), BuildHasherDefault::default());
+        for f in funcs {
+            same_class_or_free.insert((f.class.as_deref(), f.name.as_str()));
+        }
+        let mut host_funcs = if cuda {
+            FastSet::with_capacity_and_hasher(funcs.len(), BuildHasherDefault::default())
+        } else {
+            FastSet::default()
+        };
+        if cuda {
+            for f in funcs {
+                if !f.device {
+                    host_funcs.insert(f.name.as_str());
+                }
+            }
+        }
+        Self { same_class_or_free, host_funcs }
+    }
+
+    #[inline]
+    fn has_same_class(&self, class: Option<&str>, name: &str) -> bool {
+        self.same_class_or_free.contains(&(class, name))
+    }
+
+    #[inline]
+    fn is_host_func(&self, name: &str) -> bool {
+        self.host_funcs.contains(name)
+    }
+}
+
+struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    fn new(src: &str) -> Self {
+        Self(src.bytes().enumerate().filter_map(|(i, b)| (b == b'\n').then_some(i)).collect())
+    }
+
+    #[inline]
+    fn line_of(&self, offset: usize) -> u32 {
+        let count = self.0.partition_point(|&nl| nl < offset);
+        u32::try_from(count).unwrap_or(u32::MAX).saturating_add(1)
+    }
+}
+
+fn blockers(f: &CFunc, body: &str, cpp: bool, index: &FileFuncIndex<'_>) -> (Vec<String>, Vec<String>) {
     let mut blockers = Vec::new();
     if f.class.is_some() && !f.is_static {
         blockers.push("instance method".into());
@@ -904,6 +1158,7 @@ fn blockers(f: &CFunc, body: &str, cpp: bool, funcs: &[CFunc]) -> (Vec<String>, 
     while i < b.len() {
         if b[i].is_ascii_alphabetic() || b[i] == b'_' {
             let start = i;
+            i += 1;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
@@ -917,17 +1172,16 @@ fn blockers(f: &CFunc, body: &str, cpp: bool, funcs: &[CFunc]) -> (Vec<String>, 
             if w == "static" {
                 statics = true;
             }
-            if !member
-                && IO.contains(&w)
-                && (call || ["cout", "cerr", "cin", "clog", "ofstream", "ifstream", "fstream", "thread"].contains(&w))
-            {
-                io.push(w.to_string());
-            }
-            if !member && NONDET.contains(&w) {
-                nondet.push(w.to_string());
-            }
-            if !member && call && w != f.name && funcs.iter().any(|g| g.name == w && g.class == f.class) {
-                helpers.push(w.to_string());
+            if !member {
+                if is_io_word(w) && (call || is_stream_or_thread_io(w)) {
+                    io.push(w.to_string());
+                }
+                if is_nondet_word(w) {
+                    nondet.push(w.to_string());
+                }
+                if call && w != f.name && index.has_same_class(f.class.as_deref(), w) {
+                    helpers.push(w.to_string());
+                }
             }
         } else {
             i += 1;
@@ -955,12 +1209,8 @@ struct Described {
     hs: Hotspot,
 }
 
-fn line_of(src: &str, offset: usize) -> u32 {
-    src[..offset.min(src.len())].bytes().filter(|&c| c == b'\n').count() as u32 + 1
-}
-
 /// Device functions and code that can reach the CUDA runtime stay in the original binary.
-fn cuda_unsafe_call(body: &str, funcs: &[CFunc]) -> bool {
+fn cuda_unsafe_call(body: &str, index: &FileFuncIndex<'_>) -> bool {
     if body.contains("<<<") {
         return true;
     }
@@ -973,7 +1223,7 @@ fn cuda_unsafe_call(body: &str, funcs: &[CFunc]) -> bool {
         if remaining.trim_start().starts_with('(')
             && !KEYWORDS.contains(&name)
             && !matches!(name, "static_cast" | "int" | "long" | "float" | "double" | "bool")
-            && !funcs.iter().any(|f| f.name == name && !f.device)
+            && !index.is_host_func(name)
         {
             return true;
         }
@@ -981,48 +1231,31 @@ fn cuda_unsafe_call(body: &str, funcs: &[CFunc]) -> bool {
     false
 }
 
-fn cuda_external_state(function: &CFunc, body: &str, funcs: &[CFunc]) -> bool {
-    const TYPES: &[&str] = &[
-        "auto", "bool", "char", "double", "float", "int", "long", "short", "size_t", "int8_t", "int16_t", "int32_t",
-        "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
-    ];
-    const TOKENS: &[&str] = &[
-        "std",
-        "const",
-        "volatile",
-        "unsigned",
-        "signed",
-        "break",
-        "continue",
-        "case",
-        "default",
-        "true",
-        "false",
-        "nullptr",
-        "static_cast",
-        "const_cast",
-        "reinterpret_cast",
-        "nullptr_t",
-    ];
-    let tokens: Vec<_> = words(body).collect();
-    let mut locals: Vec<_> = function.params.iter().map(|p| p.name.as_str()).collect();
+fn cuda_external_state(function: &CFunc, body: &str, index: &FileFuncIndex<'_>) -> bool {
+    let mut locals: Vec<&str> = function.params.iter().map(|p| p.name.as_str()).collect();
     let start = body.as_ptr() as usize;
-    for pair in tokens.windows(2) {
-        let [kind, name] = pair else { continue };
-        let end = kind.as_ptr() as usize - start + kind.len();
-        let next = name.as_ptr() as usize - start;
-        if TYPES.contains(kind) && body[end..next].chars().all(char::is_whitespace) {
-            locals.push(name);
+    let mut prev: Option<(&str, usize)> = None;
+    for token in words(body) {
+        let token_start = token.as_ptr() as usize - start;
+        if let Some((kind, kind_end)) = prev
+            && is_cuda_scalar_type(kind)
+            && body[kind_end..token_start].chars().all(char::is_whitespace)
+        {
+            locals.push(token);
+        }
+        prev = Some((token, token_start + token.len()));
+    }
+    for token in words(body) {
+        if token.starts_with(|c: char| !c.is_ascii_digit())
+            && !is_cuda_scalar_type(token)
+            && !is_cuda_ignored_token(token)
+            && !locals.contains(&token)
+            && !index.is_host_func(token)
+        {
+            return true;
         }
     }
-    tokens.into_iter().any(|token| {
-        token.starts_with(|c: char| !c.is_ascii_digit())
-            && !TYPES.contains(&token)
-            && !TOKENS.contains(&token)
-            && !KEYWORDS.contains(&token)
-            && !locals.contains(&token)
-            && !funcs.iter().any(|f| f.name == token && !f.device)
-    })
+    false
 }
 
 fn describe(ctx: &Ctx, b: &Build, lang: Lang) -> Result<Vec<Described>> {
@@ -1031,30 +1264,32 @@ fn describe(ctx: &Ctx, b: &Build, lang: Lang) -> Result<Vec<Described>> {
         let path = util::absolute(&ctx.root.join(s));
         let src = read_source(&path, s)?;
         let cpp = cpp_backend(lang) || is_cpp_file(s);
-        let funcs = parse(&src);
         let text = blank(&src);
+        let funcs = parse_blanked(&text);
+        let index = FileFuncIndex::new(&funcs, lang == Lang::Cuda);
+        let lines = LineIndex::new(&src);
         let file = util::forward_slashes(path.strip_prefix(&ctx.root).unwrap_or(&path));
         for f in &funcs {
             let body = &text[f.body_open + 1..f.body_close];
-            let (mut blockers, calls) = blockers(f, body, cpp, &funcs);
+            let (mut blockers, calls) = blockers(f, body, cpp, &index);
             if f.constant {
                 blockers.push("requires compile-time evaluation".into());
             }
             if lang == Lang::Cuda {
-                if f.device || cuda_unsafe_call(body, &funcs) {
+                if f.device || cuda_unsafe_call(body, &index) {
                     blockers.push("CUDA execution or an unverified external call".into());
-                } else if cuda_external_state(f, body, &funcs) {
+                } else if cuda_external_state(f, body, &index) {
                     blockers.push("uses state outside the CUDA host function's arguments and locals".into());
                 }
             }
-            let line = line_of(&src, f.decl_start);
+            let line = lines.line_of(f.decl_start);
             let mut qual: Vec<String> = f.namespaces.iter().filter(|n| !n.is_empty()).cloned().collect();
             qual.extend(f.class.clone());
             qual.push(f.name.clone());
             let hs = Hotspot {
                 file: file.clone(),
                 line,
-                end_line: line_of(&src, f.body_close),
+                end_line: lines.line_of(f.body_close),
                 name: f.name.clone(),
                 qualname: qual.join("."),
                 kind: "function".into(),
@@ -1071,10 +1306,15 @@ fn describe(ctx: &Ctx, b: &Build, lang: Lang) -> Result<Vec<Described>> {
 
 fn insert_at(text: &str, mut at: Vec<(usize, String)>) -> String {
     at.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let mut out = text.to_string();
-    for (offset, piece) in at {
-        out.insert_str(offset, &piece);
+    let extra: usize = at.iter().map(|(_, piece)| piece.len()).sum();
+    let mut out = String::with_capacity(text.len() + extra);
+    let mut last = 0usize;
+    for (offset, piece) in at.into_iter().rev() {
+        out.push_str(&text[last..offset]);
+        out.push_str(&piece);
+        last = offset;
     }
+    out.push_str(&text[last..]);
     out
 }
 
@@ -1329,7 +1569,8 @@ mod tests {
             [("a", Some("int")), ("b", Some("int"))]
         );
         let body = "return\u{3000}a + b;\n    return\u{a0}rand();";
-        let (stops, ..) = blockers(&f[0], body, false, &f);
+        let index = FileFuncIndex::new(&f, false);
+        let (stops, ..) = blockers(&f[0], body, false, &index);
         assert!(stops.iter().any(|b| b.starts_with("not deterministic: rand")), "{stops:?}");
     }
 
@@ -1355,7 +1596,8 @@ mod tests {
         );
         assert!(!f[4].is_static && f[6].is_static);
         // an extern "C" function is as portable as any other
-        let (stops, ..) = blockers(&f[4], "return a + b;", true, &f);
+        let index = FileFuncIndex::new(&f, false);
+        let (stops, ..) = blockers(&f[4], "return a + b;", true, &index);
         assert!(stops.is_empty(), "{stops:?}");
     }
 
@@ -1423,11 +1665,12 @@ mod tests {
         assert!(funcs[0].device && funcs[1].device);
         assert!(!funcs[2].device && !funcs[3].device);
         let body = |i: usize| &source[funcs[i].body_open + 1..funcs[i].body_close];
-        assert!(cuda_unsafe_call(body(2), &funcs));
-        assert!(!cuda_unsafe_call(body(3), &funcs));
-        assert!(cuda_unsafe_call("return cudaMemcpy(dst, src, count, kind);", &funcs));
-        assert!(!cuda_external_state(&funcs[3], "int local = x; return local;", &funcs));
-        assert!(cuda_external_state(&funcs[3], "return static_cast<int>(device_count);", &funcs));
+        let index = FileFuncIndex::new(&funcs, true);
+        assert!(cuda_unsafe_call(body(2), &index));
+        assert!(!cuda_unsafe_call(body(3), &index));
+        assert!(cuda_unsafe_call("return cudaMemcpy(dst, src, count, kind);", &index));
+        assert!(!cuda_external_state(&funcs[3], "int local = x; return local;", &index));
+        assert!(cuda_external_state(&funcs[3], "return static_cast<int>(device_count);", &index));
     }
 
     #[test]
@@ -1492,5 +1735,23 @@ mod tests {
         assert_eq!((mp.line, mp.end_line), (2, 8));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_at_preserves_reverse_order_for_equal_offsets() {
+        let src = "int f() { return 1; }\n";
+        let pos = src.find('{').unwrap() + 1;
+        let out = insert_at(src, vec![(pos, "A".into()), (pos, "B".into())]);
+        assert_eq!(out, "int f() {BA return 1; }\n");
+    }
+
+    #[test]
+    fn line_index_matches_byte_scan_across_all_offsets() {
+        let src = "alpha\nbeta\r\ngamma\ndelta";
+        let index = LineIndex::new(src);
+        for offset in 0..=src.len() + 5 {
+            let expected = src[..offset.min(src.len())].bytes().filter(|&c| c == b'\n').count() as u32 + 1;
+            assert_eq!(index.line_of(offset), expected, "offset={offset}");
+        }
     }
 }
