@@ -20,33 +20,89 @@ fn plain(name: &str, more: &str) -> bool {
     !name.is_empty() && name.len() <= NAME && name.chars().all(|c| c.is_ascii_alphanumeric() || more.contains(c))
 }
 
+/// If `text` is wrapped in a single matching pair of quotes (`"..."` or `'...'`), returns the
+/// inner slice. Returns `None` if the opening quote closes before the end of `text` or if quotes
+/// are unmatched.
+fn unquote(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let quote = match bytes.first().copied()? {
+        q @ (b'"' | b'\'') => q,
+        _ => return None,
+    };
+    let mut i = 1;
+    while i < bytes.len() {
+        if quote == b'"' && bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return (i + 1 == bytes.len()).then(|| &text[1..i]);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// The project's own file that `word` names, as a path from `root`.
 fn file(word: &str, root: &Path) -> Option<String> {
-    let path = word.trim_matches(['"', '\'']).replace('\\', "/");
+    let path = unquote(word).unwrap_or(word).replace('\\', "/");
     let base = root.to_string_lossy().replace('\\', "/");
+    let base = base.trim_end_matches('/');
     // `C:/work/shop` and `c:/work/shop` are one folder.
-    let inside = path
-        .get(..base.len())
-        .filter(|start| start.eq_ignore_ascii_case(&base))
+    let inside = (!base.is_empty())
+        .then(|| path.get(..base.len()).filter(|start| start.eq_ignore_ascii_case(base)))
+        .flatten()
         .and_then(|_| path[base.len()..].strip_prefix('/'))
-        .unwrap_or(path.trim_start_matches("./"));
-    (crate::relative_path(inside) && root.join(inside).is_file()).then(|| inside.to_owned())
+        .unwrap_or_else(|| {
+            let mut s = path.as_str();
+            while let Some(rest) = s.strip_prefix("./") {
+                s = rest;
+            }
+            s
+        });
+    if inside.is_empty() || inside.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    let normalized = inside.split('/').filter(|seg| !seg.is_empty() && *seg != ".").collect::<Vec<_>>().join("/");
+    (crate::relative_path(&normalized) && root.join(&normalized).is_file()).then_some(normalized)
+}
+
+fn is_windows_root(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+        || (b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\'))
+}
+
+/// Finds the byte index immediately after the first `.exe` suffix (ASCII case-insensitive) that
+/// ends on whitespace or end-of-string at or after `start`.
+fn find_exe_end(command: &str, start: usize) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let last = bytes.len().checked_sub(4)?;
+    for i in start.saturating_sub(4)..=last {
+        if bytes[i..i + 4].eq_ignore_ascii_case(b".exe") {
+            let end = i + 4;
+            if end == bytes.len() || bytes[end].is_ascii_whitespace() {
+                return Some(end);
+            }
+        }
+    }
+    None
 }
 
 /// The program at the start of `command` and the rest. A path with spaces in it, as in
 /// `C:\Program Files\nodejs\node.exe a.js`, ends at its `.exe`.
 fn split(command: &str) -> (&str, &str) {
     let command = command.trim();
-    if let Some(quoted) = command.strip_prefix('"')
-        && let Some((program, rest)) = quoted.split_once('"')
+    if let Some(q) = command.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'')
+        && let Some(end) = command[1..].find(q as char)
     {
-        return (program, rest);
+        return (&command[1..end + 1], &command[end + 2..]);
     }
-    let lower = command.to_ascii_lowercase();
     let word = command.find(char::is_whitespace).unwrap_or(command.len());
-    let end = match lower.find(".exe") {
-        Some(at) if command[..word].contains(['/', '\\']) && at + 4 > word => at + 4,
-        _ => word,
+    let end = if is_windows_root(command) && command[..word].contains(['/', '\\']) {
+        find_exe_end(command, word).unwrap_or(word)
+    } else {
+        word
     };
     // Lowercase ASCII letters are as long as capital ones, so a place in one is a place in the other.
     command.split_at_checked(end).unwrap_or((command, ""))
@@ -98,22 +154,278 @@ fn shell(rest: &str, root: &Path) -> Option<String> {
         let (word, more) = left.split_once(char::is_whitespace).unwrap_or((left, ""));
         if word.eq_ignore_ascii_case("/c") || (word.starts_with('-') && !word.starts_with("--") && word.ends_with('c'))
         {
-            break more.trim().trim_matches('"');
+            break more.trim();
         }
         if !word.starts_with(['/', '-']) || more.is_empty() {
             return file(word, root);
         }
         left = more.trim_start();
     };
-    let parts: Vec<&str> =
-        line.split(['&', '|', ';']).map(str::trim).filter(|part| !part.is_empty()).take(CHAIN).collect();
-    let names: Vec<String> = parts.iter().filter_map(|part| label(part, root)).collect();
-    (!names.is_empty()).then(|| names.join(" && "))
+    let names = shell_commands(line, root, 0);
+    (!names.is_empty()).then(|| names.into_iter().take(CHAIN).collect::<Vec<_>>().join(" && "))
+}
+
+/// Splits `line` on unquoted shell command operators (`&&`, `||`, `;`, `|`, `&`) while keeping
+/// quoted text and fd redirections (`2>&1`, `<&0`, `&>log`, `&>>log`) intact.
+fn split_unquoted_segments(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                // Keep fd duplication (`>&1`, `<&0`, `2>&-`) and `&>` / `&>>` redirections in-segment.
+                if matches!(b, b'>' | b'<') && bytes.get(i + 1) == Some(&b'&') {
+                    i += 2;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b == b'&' && bytes.get(i + 1) == Some(&b'>') {
+                    i += if bytes.get(i + 2) == Some(&b'>') { 3 } else { 2 };
+                    continue;
+                }
+                if matches!(b, b';' | b'|' | b'&') {
+                    let seg = line[start..i].trim();
+                    if !seg.is_empty() {
+                        segments.push(seg);
+                        if segments.len() == CHAIN {
+                            return segments;
+                        }
+                    }
+                    i += if matches!(b, b'&' | b'|') && bytes.get(i + 1) == Some(&b) { 2 } else { 1 };
+                    start = i;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
+fn skip_shell_word(bytes: &[u8], i: &mut usize) {
+    let mut quote: Option<u8> = None;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+                *i += 1;
+            }
+            Some(b'"') => {
+                if b == b'\\' {
+                    *i = (*i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+                *i += 1;
+            }
+            _ => {
+                if b == b'\\' {
+                    *i = (*i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    *i += 1;
+                    continue;
+                }
+                if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'<' | b'>') {
+                    break;
+                }
+                *i += 1;
+            }
+        }
+    }
+}
+
+/// Removes unquoted shell redirections (`2>&1`, `>&2`, `<&0`, `&>/dev/null`, `> out.log`, `2>err`)
+/// from one command segment while leaving quoted text untouched.
+fn strip_redirections(segment: &str) -> String {
+    let bytes = segment.as_bytes();
+    let mut out = String::with_capacity(segment.len());
+    let mut copied = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                    i += 1;
+                    continue;
+                }
+                let op_start = {
+                    let mut d = i;
+                    while d < bytes.len() && bytes[d].is_ascii_digit() {
+                        d += 1;
+                    }
+                    d
+                };
+                let redir_end = if matches!(bytes.get(op_start), Some(b'>' | b'<')) {
+                    let mut r = op_start + 1;
+                    if bytes.get(r) == Some(&b'&') {
+                        r += 1;
+                        while r < bytes.len() && (bytes[r].is_ascii_digit() || bytes[r] == b'-') {
+                            r += 1;
+                        }
+                        Some(r)
+                    } else {
+                        while r < bytes.len() && matches!(bytes[r], b'>' | b'<') {
+                            r += 1;
+                        }
+                        if matches!(bytes.get(op_start), Some(b'>')) && bytes.get(r) == Some(&b'|') {
+                            r += 1;
+                        }
+                        if matches!(bytes.get(op_start), Some(b'<'))
+                            && bytes.get(r) == Some(&b'<')
+                            && bytes.get(r) == Some(&b'-')
+                        {
+                            r += 1;
+                        }
+                        while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                            r += 1;
+                        }
+                        skip_shell_word(bytes, &mut r);
+                        Some(r)
+                    }
+                } else if op_start == i && bytes[i..].starts_with(b"&>") {
+                    let mut r = i + 2;
+                    if bytes.get(r) == Some(&b'>') {
+                        r += 1;
+                    }
+                    while r < bytes.len() && bytes[r].is_ascii_whitespace() {
+                        r += 1;
+                    }
+                    skip_shell_word(bytes, &mut r);
+                    Some(r)
+                } else {
+                    None
+                };
+                if let Some(end) = redir_end {
+                    out.push_str(&segment[copied..i]);
+                    i = end;
+                    copied = end;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    out.push_str(&segment[copied..]);
+    out.trim().to_owned()
+}
+
+fn shell_commands(line: &str, root: &Path, depth: u8) -> Vec<String> {
+    if depth >= 4 || line.is_empty() {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for seg in split_unquoted_segments(line) {
+        let cleaned = strip_redirections(seg);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if let Some(inner) = unquote(&cleaned) {
+            for name in shell_commands(inner, root, depth + 1) {
+                names.push(name);
+                if names.len() == CHAIN {
+                    return names;
+                }
+            }
+        } else if let Some(name) = label(&cleaned, root) {
+            names.push(name);
+            if names.len() == CHAIN {
+                return names;
+            }
+        }
+    }
+    names
 }
 
 /// The programs that reported on themselves, by the same names.
 pub fn seen<'a>(argvs: impl Iterator<Item = &'a [String]>, root: &Path) -> BTreeSet<String> {
-    argvs.filter_map(|argv| label(&argv.join(" "), root)).collect()
+    argvs
+        .filter_map(|argv| {
+            let joined = argv
+                .iter()
+                .map(|arg| {
+                    if arg.contains(char::is_whitespace)
+                        && !arg.contains('"')
+                        && !arg.ends_with('\\')
+                        && unquote(arg).is_none()
+                    {
+                        format!("\"{arg}\"")
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            label(&joined, root)
+        })
+        .collect()
 }
 
 /// Everything a scan knows about the programs a workload started.
@@ -534,5 +846,81 @@ mod tests {
         assert_eq!(waits(&frame("C:\\py\\Lib\\subprocess.py", "Popen.wait")), Some(Waits::Program));
         assert_eq!(waits(&frame("/usr/lib/python3/threading.py", "Condition.wait")), Some(Waits::Thread));
         assert_eq!(waits(&frame("/usr/lib/python3/json/decoder.py", "decode")), None);
+    }
+
+    #[test]
+    fn shell_parsing_handles_quotes_redirections_and_later_exe_arguments() {
+        let dir = project();
+        let hidden_dir = dir.path().join(".hidden");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        std::fs::write(hidden_dir.join("run.sh"), "").unwrap();
+        let name = |command: &str| label(command, dir.path());
+
+        for (command, want) in [
+            // .exe in a later argument must not swallow earlier command tokens
+            (r"tools/myrunner build.mjs C:\other\tool.exe", "myrunner build.mjs"),
+            (r"tools/myrunner.exe.bak build.mjs C:\other\tool.exe", "myrunner.exe.bak build.mjs"),
+            (r"C:\Program Files\nodejs\node.exe C:\other\tool.exe", "node"),
+            ("'/usr/local/my node/node' build.mjs", "node build.mjs"),
+            // Single-quoted and multi-quoted shell commands
+            ("/bin/sh -c 'node build.mjs && python tools/gen.py'", "node build.mjs && python tools/gen.py"),
+            (r#"cmd /c "node build.mjs" && "python tools/gen.py""#, "node build.mjs && python tools/gen.py"),
+            (r#"cmd /c "C:\Program Files\nodejs\node.exe" build.mjs"#, "node build.mjs"),
+            // Redirections containing & must not split into phantom commands
+            (r#"/bin/sh -c "node build.mjs 2>&1""#, "node build.mjs"),
+            (r#"/bin/sh -c "node build.mjs" 2>&1"#, "node build.mjs"),
+            (r#"/bin/sh -c "python tools/gen.py 2>&1 | tee out.log""#, "python tools/gen.py && tee"),
+            (
+                r#"/bin/sh -c "node build.mjs &>/dev/null || python tools/gen.py""#,
+                "node build.mjs && python tools/gen.py",
+            ),
+            (r#"/bin/sh -c "node build.mjs >/dev/null 2>&1 &""#, "node build.mjs"),
+            // Operators inside quotes must not split commands
+            (r#"/bin/sh -c 'echo "a && b | c; d" && node build.mjs 2>&1'"#, "echo && node build.mjs"),
+            // Paths outside root stay rejected; hidden dotfiles inside root stay intact
+            ("node /etc/passwd", "node"),
+            ("node .hidden/run.sh", "node .hidden/run.sh"),
+        ] {
+            assert_eq!(name(command).as_deref(), Some(want), "{command}");
+        }
+
+        // Root with a trailing separator and interior `.` segments normalize cleanly
+        let trailing_root = std::path::PathBuf::from(format!("{}/", dir.path().display()));
+        let abs_build = dir.path().join("build.mjs").to_string_lossy().into_owned();
+        assert_eq!(label(&format!("node {abs_build}"), &trailing_root).as_deref(), Some("node build.mjs"));
+        assert_eq!(label("node ./tools/./gen.py", dir.path()).as_deref(), Some("node tools/gen.py"));
+        assert_eq!(label("python tools/../tools/gen.py", dir.path()).as_deref(), Some("python"));
+
+        // Malformed/truncated inputs and secret arguments never panic or leak secrets
+        for tricky in [
+            r"C:\\",
+            r"C:\a",
+            r"/bin/sh -c 'node > foo\",
+            r#"/bin/sh -c "node \"#,
+            r"/bin/sh -c 'echo '\''héllo'\'' > out.log 2>&1'",
+            r#"/bin/sh -c "curl -u me:SECRET https://example.com 2>&1""#,
+            r#"/bin/sh -c "node build.mjs > SECRET_FILE.txt 2>&1""#,
+        ] {
+            let got = name(tricky);
+            if let Some(ref s) = got {
+                assert!(!s.contains("SECRET"), "leaked secret for {tricky}: {s}");
+            }
+        }
+        assert_eq!(name(r#"/bin/sh -c 'echo "héllo" > out.log 2>&1'"#).as_deref(), Some("echo"));
+        assert_eq!(name(r"/bin/sh -c 'echo '\''héllo'\'' > out.log 2>&1'").as_deref(), Some("sh"));
+
+        // `seen` preserves arguments containing spaces (e.g. project paths with spaces or shell `-c`)
+        let spaced_dir = dir.path().join("sub dir");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        std::fs::write(spaced_dir.join("build.mjs"), "").unwrap();
+        let spaced_path = spaced_dir.join("build.mjs").to_string_lossy().into_owned();
+        let argv = ["/usr/bin/node".to_owned(), spaced_path.clone()];
+        assert_eq!(
+            label(&format!("/usr/bin/node \"{spaced_path}\""), dir.path()),
+            seen([argv.as_slice()].into_iter(), dir.path()).into_iter().next().map(Into::into)
+        );
+        let sh_argv = ["/bin/sh".to_owned(), "-c".to_owned(), "node build.mjs && python tools/gen.py".to_owned()];
+        let seen_set = seen([sh_argv.as_slice()].into_iter(), dir.path());
+        assert!(seen_set.contains("node build.mjs && python tools/gen.py"), "{seen_set:?}");
     }
 }
