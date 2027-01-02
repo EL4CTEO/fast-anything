@@ -8,7 +8,131 @@ use fa_core::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word =
+                u64::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]);
+            self.add(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.add(u64::from(word));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let word = u16::from_ne_bytes([bytes[0], bytes[1]]);
+            self.add(u64::from(word));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+const BIT_IO: u8 = 1 << 0;
+const BIT_NONDET: u8 = 1 << 1;
+const BIT_WRITES_GLOBAL: u8 = 1 << 2;
+const BIT_READS_GLOBAL: u8 = 1 << 3;
+const GLOBAL_ALL: u8 = BIT_IO | BIT_NONDET | BIT_WRITES_GLOBAL | BIT_READS_GLOBAL;
+const REACH_UNKNOWN: u8 = 0xFF;
+
+#[inline]
+fn global_mask(e: &Effects) -> u8 {
+    let mut mask = 0u8;
+    if !e.io.is_empty() {
+        mask |= BIT_IO;
+    }
+    if !e.nondeterministic.is_empty() {
+        mask |= BIT_NONDET;
+    }
+    if !e.writes_global.is_empty() {
+        mask |= BIT_WRITES_GLOBAL;
+    }
+    if !e.reads_global.is_empty() {
+        mask |= BIT_READS_GLOBAL;
+    }
+    mask
+}
+
+#[inline]
+fn labels_from_mask(e: &Effects, reach: u8) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if reach & BIT_IO != 0 {
+        out.push("io");
+    }
+    if reach & BIT_NONDET != 0 {
+        out.push("nondeterministic");
+    }
+    if reach & BIT_WRITES_GLOBAL != 0 {
+        out.push("writes-global");
+    }
+    if reach & BIT_READS_GLOBAL != 0 {
+        out.push("reads-global");
+    }
+    if !e.mutates_params.is_empty() {
+        out.push("mutates-input");
+    }
+    if !e.reads_self.is_empty() {
+        out.push("reads-instance");
+    }
+    if !e.writes_self.is_empty() {
+        out.push("writes-instance");
+    }
+    out
+}
 
 pub fn checks(config: &Config) -> Vec<String> {
     let c = &config.checks;
@@ -21,6 +145,7 @@ pub fn checks(config: &Config) -> Vec<String> {
     names
 }
 
+#[cfg(test)]
 fn effects(e: &Effects, direct: bool) -> [(&'static str, bool); 7] {
     [
         ("io", !e.io.is_empty()),
@@ -34,53 +159,204 @@ fn effects(e: &Effects, direct: bool) -> [(&'static str, bool); 7] {
 }
 
 /// Build one path table per scan. Index a file's symbols only when a hot
-/// function reaches it. First match wins, as in Graph::find.
+/// function reaches it, assign dense integer node ids, and memoize transitive
+/// global effect bitmasks via lazy iterative Tarjan SCCs. First match wins, as
+/// in Graph::find.
 struct Lookup<'g> {
-    files: HashMap<&'g str, &'g FileIndex>,
-    symbols: HashMap<&'g str, HashMap<&'g str, &'g Symbol>>,
+    files: FastMap<&'g str, usize>,
+    file_list: Vec<&'g FileIndex>,
+    file_loaded: Vec<bool>,
+    symbols: FastMap<(usize, &'g str), usize>,
+    nodes: Vec<&'g Symbol>,
+    self_mask: Vec<u8>,
+    reach_mask: Vec<u8>,
+    t_gen: u32,
+    t_seen_gen: Vec<u32>,
+    t_index: Vec<usize>,
+    t_low: Vec<usize>,
+    t_on_stack: Vec<bool>,
+    t_stack: Vec<usize>,
+    dfs_stack: Vec<(usize, usize)>,
+    scc_buf: Vec<usize>,
 }
 
 impl<'g> Lookup<'g> {
     fn new(graph: &'g Graph) -> Self {
-        let mut files = HashMap::with_capacity(graph.files.len());
-        for file in &graph.files {
-            files.entry(file.path.as_str()).or_insert(file);
+        let mut files = FastMap::with_capacity_and_hasher(graph.files.len(), BuildHasherDefault::default());
+        let mut file_list = Vec::with_capacity(graph.files.len());
+        for (idx, file) in graph.files.iter().enumerate() {
+            files.entry(file.path.as_str()).or_insert(idx);
+            file_list.push(file);
         }
-        Self { files, symbols: HashMap::new() }
+        let file_loaded = vec![false; file_list.len()];
+        Self {
+            files,
+            file_list,
+            file_loaded,
+            symbols: FastMap::default(),
+            nodes: Vec::new(),
+            self_mask: Vec::new(),
+            reach_mask: Vec::new(),
+            t_gen: 0,
+            t_seen_gen: Vec::new(),
+            t_index: Vec::new(),
+            t_low: Vec::new(),
+            t_on_stack: Vec::new(),
+            t_stack: Vec::new(),
+            dfs_stack: Vec::new(),
+            scc_buf: Vec::new(),
+        }
+    }
+
+    fn push_node(&mut self, sym: &'g Symbol) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(sym);
+        self.self_mask.push(global_mask(&sym.effects));
+        self.reach_mask.push(REACH_UNKNOWN);
+        self.t_seen_gen.push(0);
+        self.t_index.push(0);
+        self.t_low.push(0);
+        self.t_on_stack.push(false);
+        id
+    }
+
+    fn load_file(&mut self, file_idx: usize) {
+        if self.file_loaded[file_idx] {
+            return;
+        }
+        self.file_loaded[file_idx] = true;
+        let file = self.file_list[file_idx];
+        self.symbols.reserve(file.symbols.len());
+        for s in &file.symbols {
+            let key = (file_idx, s.name.as_str());
+            if !self.symbols.contains_key(&key) {
+                let id = self.push_node(s);
+                self.symbols.insert(key, id);
+            }
+        }
+    }
+
+    fn find_with_id(&mut self, id: &str) -> Option<(usize, &'g FileIndex, &'g Symbol)> {
+        let (path, name) = id.split_once("::")?;
+        let file_idx = *self.files.get(path)?;
+        self.load_file(file_idx);
+        let sym_id = *self.symbols.get(&(file_idx, name))?;
+        Some((sym_id, self.file_list[file_idx], self.nodes[sym_id]))
     }
 
     fn find(&mut self, id: &str) -> Option<(&'g FileIndex, &'g Symbol)> {
+        self.find_with_id(id).map(|(_, file, sym)| (file, sym))
+    }
+
+    fn find_dense(&mut self, id: &str) -> Option<usize> {
         let (path, name) = id.split_once("::")?;
-        let file = *self.files.get(path)?;
-        let symbols = self.symbols.entry(&file.path).or_insert_with(|| {
-            let mut names = HashMap::with_capacity(file.symbols.len());
-            for s in &file.symbols {
-                names.entry(s.name.as_str()).or_insert(s);
+        let file_idx = *self.files.get(path)?;
+        self.load_file(file_idx);
+        self.symbols.get(&(file_idx, name)).copied()
+    }
+
+    fn ensure_reach(&mut self, root_id: usize) {
+        if self.reach_mask[root_id] != REACH_UNKNOWN {
+            return;
+        }
+        let own = self.self_mask[root_id];
+        if own == GLOBAL_ALL || !self.nodes[root_id].calls.iter().any(|c| c.resolved.is_some()) {
+            self.reach_mask[root_id] = own;
+            return;
+        }
+
+        self.t_gen = self.t_gen.wrapping_add(1);
+        if self.t_gen == 0 {
+            self.t_seen_gen.fill(0);
+            self.t_gen = 1;
+        }
+        let stamp = self.t_gen;
+        self.t_stack.clear();
+        self.dfs_stack.clear();
+
+        self.t_seen_gen[root_id] = stamp;
+        self.t_index[root_id] = 0;
+        self.t_low[root_id] = 0;
+        self.t_on_stack[root_id] = true;
+        self.t_stack.push(root_id);
+        self.dfs_stack.push((root_id, 0));
+        let mut next_index: usize = 1;
+
+        while let Some(&(u, _)) = self.dfs_stack.last() {
+            let sym: &'g Symbol = self.nodes[u];
+            let edge_idx = self.dfs_stack.last_mut().map_or(0, |&mut (_, idx)| idx);
+            let mut found_next = None;
+            let mut next_edge = edge_idx;
+            while next_edge < sym.calls.len() {
+                next_edge += 1;
+                if let Some(target) = sym.calls[next_edge - 1].resolved.as_deref()
+                    && let Some(v) = self.find_dense(target)
+                {
+                    found_next = Some(v);
+                    break;
+                }
             }
-            names
-        });
-        Some((file, *symbols.get(name)?))
+            if let Some((_, slot)) = self.dfs_stack.last_mut() {
+                *slot = next_edge;
+            }
+
+            if let Some(v) = found_next {
+                if self.t_seen_gen[v] != stamp {
+                    if self.reach_mask[v] == REACH_UNKNOWN {
+                        self.t_seen_gen[v] = stamp;
+                        self.t_index[v] = next_index;
+                        self.t_low[v] = next_index;
+                        self.t_on_stack[v] = true;
+                        next_index += 1;
+                        self.t_stack.push(v);
+                        self.dfs_stack.push((v, 0));
+                    }
+                } else if self.t_on_stack[v] {
+                    self.t_low[u] = self.t_low[u].min(self.t_index[v]);
+                }
+                continue;
+            }
+
+            self.dfs_stack.pop();
+            if let Some(&(parent, _)) = self.dfs_stack.last() {
+                self.t_low[parent] = self.t_low[parent].min(self.t_low[u]);
+            }
+            if self.t_low[u] == self.t_index[u] {
+                self.scc_buf.clear();
+                let mut combined: u8 = 0;
+                while let Some(w) = self.t_stack.pop() {
+                    self.t_on_stack[w] = false;
+                    combined |= self.self_mask[w];
+                    self.scc_buf.push(w);
+                    if w == u {
+                        break;
+                    }
+                }
+                for idx in 0..self.scc_buf.len() {
+                    let wsym: &'g Symbol = self.nodes[self.scc_buf[idx]];
+                    for call in &wsym.calls {
+                        if let Some(target) = call.resolved.as_deref()
+                            && let Some(v) = self.find_dense(target)
+                        {
+                            let vm = self.reach_mask[v];
+                            if vm != REACH_UNKNOWN {
+                                combined |= vm;
+                            }
+                        }
+                    }
+                }
+                for idx in 0..self.scc_buf.len() {
+                    self.reach_mask[self.scc_buf[idx]] = combined;
+                }
+            }
+        }
     }
 
     /// Graph::deep_effects projected to labels. Only the root's parameter
     /// and receiver effects apply. Never copy or sort the evidence strings.
-    fn labels(&mut self, id: &str, root: &'g Symbol) -> Vec<&'static str> {
-        let mut flags = effects(&root.effects, true);
-        let mut seen = HashSet::from([id]);
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            for target in node.calls.iter().filter_map(|c| c.resolved.as_deref()) {
-                if seen.insert(target)
-                    && let Some((_, child)) = self.find(target)
-                {
-                    for ((_, present), (_, inherited)) in flags.iter_mut().zip(effects(&child.effects, false)) {
-                        *present |= inherited;
-                    }
-                    pending.push(child);
-                }
-            }
-        }
-        flags.into_iter().filter_map(|(name, present)| present.then_some(name)).collect()
+    fn labels(&mut self, root_id: usize, root: &'g Symbol) -> Vec<&'static str> {
+        self.ensure_reach(root_id);
+        labels_from_mask(&root.effects, self.reach_mask[root_id])
     }
 }
 
@@ -88,11 +364,34 @@ fn label(name: &str) -> bool {
     !name.is_empty() && name.len() <= 120 && name.chars().all(|c| c.is_alphanumeric() || "_$.".contains(c))
 }
 
+/// Equivalent to `label(&callee.replace("::", "."))` without allocating.
+fn valid_callee_label(callee: &str) -> bool {
+    let mut bytes = 0usize;
+    let mut chars = callee.chars();
+    while let Some(ch) = chars.next() {
+        if ch == ':' {
+            if chars.next() != Some(':') {
+                return false;
+            }
+            bytes += 1;
+        } else {
+            if !(ch.is_alphanumeric() || "_$.".contains(ch)) {
+                return false;
+            }
+            bytes += ch.len_utf8();
+        }
+        if bytes > 120 {
+            return false;
+        }
+    }
+    bytes > 0
+}
+
 /// The calls of a function a report reads: the first eight for what they say about its shape, and those
 /// on the lines its time goes to, which the advice about such a line names.
 fn sites(s: &Symbol, lines: &[Value]) -> Vec<Value> {
     let hot = |line: u32| lines.iter().any(|row| row[0] == line);
-    let mut calls: Vec<_> = s.calls.iter().filter(|c| label(&c.callee.replace("::", "."))).collect();
+    let mut calls: Vec<_> = s.calls.iter().filter(|c| valid_callee_label(&c.callee)).collect();
     calls.sort_by_key(|c| (c.resolved.is_none(), c.loop_depth == 0, !c.awaited));
     let mut more = 0;
     calls
@@ -122,18 +421,37 @@ struct Neighbors {
 /// The lines most of a function's time goes to, heaviest first, as `[line, share of the run]`. Node
 /// only knows the lines of a function's own work: the calls it waits for are added where the code
 /// map has a single place for them.
-fn lines(p: &Profile, f: &FunctionStat, symbol: Option<&Symbol>, callees: &[(f64, usize)]) -> Vec<Value> {
+fn lines(
+    p: &Profile,
+    f: &FunctionStat,
+    symbol: Option<&Symbol>,
+    callees: &[(f64, usize)],
+    func_ids: &mut [Option<String>],
+) -> Vec<Value> {
     let mut spent = f.lines.clone();
     let unplaced = spent.is_empty();
     let script = matches!(
         fa_core::Language::from_path(&f.symbol.file),
         Some(fa_core::Language::JavaScript | fa_core::Language::TypeScript)
     );
-    for (seconds, callee) in callees.iter().filter(|_| script) {
-        let id = p.functions[*callee].symbol.id();
-        let mut at = symbol.into_iter().flat_map(|s| &s.calls).filter(|c| c.resolved.as_deref() == Some(id.as_str()));
-        if let (Some(call), None) = (at.next(), at.next()) {
-            *spent.entry(call.line).or_default() += seconds;
+    if script && !callees.is_empty() {
+        let mut unique_lines: FastMap<&str, Option<u32>> = FastMap::default();
+        if let Some(s) = symbol {
+            unique_lines.reserve(s.calls.len());
+            for c in &s.calls {
+                if let Some(res) = c.resolved.as_deref() {
+                    unique_lines.entry(res).and_modify(|slot| *slot = None).or_insert(Some(c.line));
+                }
+            }
+        }
+        if !unique_lines.is_empty() {
+            for (seconds, callee) in callees {
+                let idx = *callee;
+                let id = func_ids[idx].get_or_insert_with(|| p.functions[idx].symbol.id());
+                if let Some(Some(line)) = unique_lines.get(id.as_str()) {
+                    *spent.entry(*line).or_default() += seconds;
+                }
+            }
         }
     }
     let total = f.total_s.max(f.self_s);
@@ -158,29 +476,54 @@ fn lines(p: &Profile, f: &FunctionStat, symbol: Option<&Symbol>, callees: &[(f64
 ///
 /// The same holds for waiting. A function that waits for another thread, or for a program whose own
 /// functions are in this profile, does nothing meanwhile: that time is told where it is spent.
-fn charged(p: &Profile, started: &Children) -> HashMap<String, f64> {
-    let mut seconds = HashMap::<String, f64>::new();
-    let mut waited = HashMap::<usize, f64>::new();
+fn charged(p: &Profile, started: &Children, func_ids: &mut [Option<String>]) -> FastMap<String, f64> {
+    let mut by_idx = vec![0.0f64; p.functions.len()];
+    let mut waited_by_idx = vec![0.0f64; p.functions.len()];
+    let mut wait_cache: Vec<Option<Option<Waits>>> = vec![None; p.functions.len()];
+    let mut waited_seen = vec![false; p.functions.len()];
+    let mut waited_indices = Vec::new();
     for stack in &p.stacks {
         let mut wait = None;
-        let owner = stack.frames.iter().rev().filter_map(|&i| Some((i as usize, p.functions.get(i as usize)?))).find(
-            |(_, f)| {
-                wait = wait.or(children::waits(f));
-                f.origin == Origin::Project
-            },
-        );
-        let Some((i, f)) = owner else { continue };
+        let mut owner = None;
+        for &idx in stack.frames.iter().rev() {
+            let i = idx as usize;
+            let Some(f) = p.functions.get(i) else { continue };
+            if f.origin == Origin::Project {
+                owner = Some(i);
+                break;
+            }
+            if wait.is_none() {
+                wait = *wait_cache[i].get_or_insert_with(|| children::waits(f));
+                if wait == Some(Waits::Thread) {
+                    break;
+                }
+            }
+        }
+        let Some(i) = owner else { continue };
         if wait == Some(Waits::Thread) {
             continue;
         }
-        *seconds.entry(f.symbol.id()).or_default() += stack.self_s;
+        by_idx[i] += stack.self_s;
         if wait == Some(Waits::Program) {
-            *waited.entry(i).or_default() += stack.self_s;
+            waited_by_idx[i] += stack.self_s;
+            if !waited_seen[i] {
+                waited_seen[i] = true;
+                waited_indices.push(i);
+            }
         }
     }
-    for (i, wait) in waited {
+    let mut seconds: FastMap<String, f64> =
+        FastMap::with_capacity_and_hasher(waited_indices.len().max(16), BuildHasherDefault::default());
+    for (i, &s) in by_idx.iter().enumerate() {
+        if s != 0.0 {
+            let id = func_ids[i].get_or_insert_with(|| p.functions[i].symbol.id()).clone();
+            *seconds.entry(id).or_default() += s;
+        }
+    }
+    for i in waited_indices {
         let f = &p.functions[i];
-        *seconds.entry(f.symbol.id()).or_default() -= started.accounted(f, wait);
+        let id = func_ids[i].get_or_insert_with(|| f.symbol.id()).clone();
+        *seconds.entry(id).or_default() -= started.accounted(f, waited_by_idx[i]);
     }
     seconds
 }
@@ -194,7 +537,11 @@ pub fn describe(
     root: &Path,
 ) -> (Vec<Value>, BTreeMap<String, Value>) {
     let mut lookup = Lookup::new(graph);
-    let mut neighbors = HashMap::<String, Neighbors>::new();
+    let n_funcs = p.functions.len();
+    let mut func_ids: Vec<Option<String>> = vec![None; n_funcs];
+    let mut neighbor_slot: Vec<Option<usize>> = vec![None; n_funcs];
+    let mut id_to_slot: FastMap<String, usize> = FastMap::default();
+    let mut neighbor_data: Vec<Neighbors> = Vec::new();
     for edge in &p.edges {
         let i = edge.caller as usize;
         let j = edge.callee as usize;
@@ -202,8 +549,24 @@ pub fn describe(
         if a.origin != Origin::Project || b.origin != Origin::Project || edge.total_s <= 0.0 {
             continue;
         }
-        neighbors.entry(a.symbol.id()).or_default().callees.push((edge.total_s, j));
-        neighbors.entry(b.symbol.id()).or_default().callers.push((edge.total_s, i));
+        let slot_a = *neighbor_slot[i].get_or_insert_with(|| {
+            let id = func_ids[i].get_or_insert_with(|| a.symbol.id()).clone();
+            *id_to_slot.entry(id).or_insert_with(|| {
+                let slot = neighbor_data.len();
+                neighbor_data.push(Neighbors::default());
+                slot
+            })
+        });
+        let slot_b = *neighbor_slot[j].get_or_insert_with(|| {
+            let id = func_ids[j].get_or_insert_with(|| b.symbol.id()).clone();
+            *id_to_slot.entry(id).or_insert_with(|| {
+                let slot = neighbor_data.len();
+                neighbor_data.push(Neighbors::default());
+                slot
+            })
+        });
+        neighbor_data[slot_a].callees.push((edge.total_s, j));
+        neighbor_data[slot_b].callers.push((edge.total_s, i));
     }
     let top = |mut edges: Vec<(f64, usize)>| {
         edges.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -213,48 +576,104 @@ pub fn describe(
             .map(|(seconds, i)| json!({"symbol":p.functions[i].symbol,"seconds":seconds}))
             .collect::<Vec<_>>()
     };
-    let charged = charged(p, started);
-    let mut hot = p.project_functions();
-    hot.sort_by(|a, b| b.self_s.total_cmp(&a.self_s));
+    let charged = charged(p, started, &mut func_ids);
+    let mut io_by_sym: FastMap<(&str, &str), Vec<usize>> = FastMap::default();
+    if !p.io.is_empty() {
+        io_by_sym.reserve(p.io.len());
+        for (idx, op) in p.io.iter().enumerate() {
+            if let Some(site) = &op.site {
+                io_by_sym.entry((site.file.as_str(), site.name.as_str())).or_default().push(idx);
+            }
+        }
+    }
+    let mut allocs_by_sym: FastMap<(&str, &str), (u64, u64)> = FastMap::default();
+    if !p.allocs.is_empty() {
+        allocs_by_sym.reserve(p.allocs.len());
+        for a in &p.allocs {
+            let entry = allocs_by_sym.entry((a.symbol.file.as_str(), a.symbol.name.as_str())).or_default();
+            entry.0 = entry.0.saturating_add(a.bytes);
+            entry.1 = entry.1.saturating_add(a.count);
+        }
+    }
+
+    let mut hot: Vec<(&FunctionStat, Option<usize>)> = p
+        .functions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, f)| (f.origin == Origin::Project).then_some((f, Some(idx))))
+        .collect();
+    hot.sort_by(|a, b| b.0.self_s.total_cmp(&a.0.self_s));
     hot.truncate(160);
     // Waiting functions can have no CPU samples at all. Preserve a diagnosed
     // site even when it falls below the CPU list or was never on a sampled stack.
-    let mut seen: HashSet<_> = hot.iter().map(|f| f.symbol.id()).collect();
     let mut waiting = Vec::new();
-    let starts: Vec<SymbolRef> = started.sites(p.wall()).map(|(file, name)| SymbolRef::new(file, name, 0)).collect();
-    for site in wait_sites.iter().chain(&starts) {
-        let id = site.id();
-        if !seen.insert(id.clone()) {
-            continue;
+    let starts: Vec<SymbolRef> = if wait_sites.is_empty() {
+        Vec::new()
+    } else {
+        started.sites(p.wall()).map(|(file, name)| SymbolRef::new(file, name, 0)).collect()
+    };
+    if !wait_sites.is_empty() || !starts.is_empty() {
+        let mut seen: HashSet<String> = HashSet::with_capacity(hot.len() + wait_sites.len() + starts.len());
+        let mut project_by_id: FastMap<String, usize> =
+            FastMap::with_capacity_and_hasher(p.functions.len(), BuildHasherDefault::default());
+        for (idx, f) in p.functions.iter().enumerate() {
+            if f.origin == Origin::Project {
+                let id = func_ids[idx].get_or_insert_with(|| f.symbol.id()).clone();
+                project_by_id.entry(id).or_insert(idx);
+            }
         }
-        if let Some(f) = p.function(&id).filter(|f| f.origin == Origin::Project) {
-            hot.push(f);
-        } else if let Some((_, method)) = lookup.find(&id).filter(|(_, s)| s.is_callable()) {
-            waiting.push(FunctionStat {
-                symbol: SymbolRef::new(&site.file, &site.name, method.line),
-                ..Default::default()
-            });
+        for (f, idx) in &hot {
+            if let Some(i) = *idx {
+                seen.insert(func_ids[i].get_or_insert_with(|| f.symbol.id()).clone());
+            }
         }
-        if hot.len() + waiting.len() >= 184 {
-            break;
+        for site in wait_sites.iter().chain(&starts) {
+            let id = site.id();
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(&idx) = project_by_id.get(&id) {
+                hot.push((&p.functions[idx], Some(idx)));
+            } else if let Some((_, method)) = lookup.find(&id).filter(|(_, s)| s.is_callable()) {
+                waiting.push(FunctionStat {
+                    symbol: SymbolRef::new(&site.file, &site.name, method.line),
+                    ..Default::default()
+                });
+            }
+            if hot.len() + waiting.len() >= 184 {
+                break;
+            }
         }
     }
     let mut links = BTreeMap::new();
     let mut rows = Vec::new();
-    for (f, sampled) in hot.into_iter().map(|f| (f, true)).chain(waiting.iter().map(|f| (f, false))) {
+    for (f, func_idx, sampled) in
+        hot.into_iter().map(|(f, idx)| (f, idx, true)).chain(waiting.iter().map(|f| (f, None, false)))
+    {
         // A census confirms execution, not CPU time or purity.
         let sampled = sampled && (f.self_s > 0.0 || f.total_s > 0.0 || f.calls.unwrap_or(0) == 0);
-        let id = f.symbol.id();
+        let fallback_id;
+        if let Some(idx) = func_idx {
+            func_ids[idx].get_or_insert_with(|| f.symbol.id());
+        }
+        let id_str: &str = match func_idx {
+            Some(idx) => func_ids[idx].as_deref().unwrap_or(""),
+            None => {
+                fallback_id = f.symbol.id();
+                &fallback_id
+            }
+        };
         // Never less than its own time: the stacks are a capped list and can miss a light one.
-        let own = charged.get(&id).copied().unwrap_or(0.0).max(f.self_s).min(f.total_s.max(f.self_s));
-        let symbol = lookup.find(&id).filter(|(_, s)| s.is_callable());
+        let own = charged.get(id_str).copied().unwrap_or(0.0).max(f.self_s).min(f.total_s.max(f.self_s));
+        let symbol = lookup.find_with_id(id_str).filter(|(_, _, s)| s.is_callable());
         let mut pure = false;
-        let callees = neighbors.get(&id).map_or(&[][..], |n| &n.callees);
-        let lines = lines(p, f, symbol.map(|(_, s)| s), callees);
-        if let Some((file, s)) = symbol {
-            let labels = lookup.labels(&id, s);
+        let slot = func_idx.and_then(|idx| neighbor_slot[idx]);
+        let callees = slot.map_or(&[][..], |s| &neighbor_data[s].callees);
+        let lines = lines(p, f, symbol.map(|(_, _, s)| s), callees, &mut func_ids);
+        if let Some((sym_id, file, s)) = symbol {
+            let labels = lookup.labels(sym_id, s);
             pure = sampled && !quick && labels.is_empty();
-            let nearby = neighbors.remove(&id).unwrap_or_default();
+            let nearby = slot.map_or_else(Neighbors::default, |s| std::mem::take(&mut neighbor_data[s]));
             let patterns: Vec<_> =
                 s.smells.iter().take(10).map(|smell| json!({"kind":smell.kind,"line":smell.line})).collect();
             let params: Vec<_> = s.params.iter().map(|param| &param.name).filter(|name| label(name)).take(16).collect();
@@ -275,12 +694,10 @@ pub fn describe(
                 .take(10)
                 .map(|import| json!({"module":import.module,"file":import.resolved}))
                 .collect();
-            let mut io: Vec<_> =
-                p.io.iter()
-                    .filter(|op| {
-                        op.site.as_ref().is_some_and(|site| site.file == f.symbol.file && site.name == f.symbol.name)
-                    })
-                    .collect();
+            let mut io: Vec<_> = io_by_sym
+                .get(&(f.symbol.file.as_str(), f.symbol.name.as_str()))
+                .map(|indices| indices.iter().map(|&idx| &p.io[idx]).collect())
+                .unwrap_or_default();
             io.sort_by(|a, b| b.total_s.total_cmp(&a.total_s));
             let io: Vec<_> = io
                 .into_iter()
@@ -294,16 +711,14 @@ pub fn describe(
                     row
                 })
                 .collect();
-            let mut bytes = 0u64;
-            let mut count = 0u64;
-            for a in &p.allocs {
-                if a.symbol.file == f.symbol.file && a.symbol.name == f.symbol.name {
-                    bytes = bytes.saturating_add(a.bytes);
-                    count = count.saturating_add(a.count);
-                }
-            }
+            let (bytes, count) =
+                allocs_by_sym.get(&(f.symbol.file.as_str(), f.symbol.name.as_str())).copied().unwrap_or((0, 0));
+            let key = match func_idx {
+                Some(idx) => func_ids[idx].get_or_insert_with(|| f.symbol.id()).clone(),
+                None => f.symbol.id(),
+            };
             links.insert(
-                id,
+                key,
                 json!({
                     "endLine":s.end_line,"parameters":params,"async":s.is_async,"generator":s.is_generator,
                     "effects":labels,"patterns":patterns,"imports":imports,"sites":sites(s, &lines),
@@ -415,8 +830,8 @@ mod tests {
         let mut lookup = Lookup::new(&graph);
         for file in &graph.files {
             let id = format!("{}::step", file.path);
-            let (_, root) = lookup.find(&id).expect("step");
-            let labels = lookup.labels(&id, root);
+            let (root_id, _, root) = lookup.find_with_id(&id).expect("step");
+            let labels = lookup.labels(root_id, root);
             assert_eq!(labels, reference_labels(&graph, &id));
             if file.path == "m3.py" {
                 assert_eq!(labels, ["io", "nondeterministic", "writes-global", "reads-global"]);
@@ -437,8 +852,8 @@ mod tests {
         let indexed: Vec<_> = ids
             .iter()
             .map(|id| {
-                let (_, root) = lookup.find(id).expect("step");
-                lookup.labels(id, root)
+                let (root_id, _, root) = lookup.find_with_id(id).expect("step");
+                lookup.labels(root_id, root)
             })
             .collect();
         let after = start.elapsed();
@@ -651,5 +1066,152 @@ mod tests {
         assert_eq!(rows[0]["sampled"], false);
         assert_eq!(rows[0]["pure"], false);
         assert_eq!(links[&b.id()]["io"][0]["count"], 7);
+    }
+
+    #[test]
+    fn lookup_labels_match_reference_across_random_sccs_cross_edges_and_direct_effects() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..80usize {
+            let n_files = 12 + (case % 18);
+            let mut files = Vec::with_capacity(n_files);
+            for i in 0..n_files {
+                let mut calls = Vec::new();
+                let edges = 1 + usize::try_from(next_u64() % 4).unwrap_or(0);
+                for _ in 0..edges {
+                    let pick = next_u64() % 10;
+                    let resolved = if pick == 0 {
+                        Some("missing.py::ghost".to_string())
+                    } else if pick == 1 {
+                        Some(format!("m{i}.py::step"))
+                    } else {
+                        let target = usize::try_from(next_u64()).unwrap_or(0) % (n_files + 2);
+                        Some(format!("m{target}.py::step"))
+                    };
+                    calls.push(CallSite { resolved, ..Default::default() });
+                }
+                let mut e = Effects::default();
+                if next_u64().is_multiple_of(5) {
+                    e.io.push("read".into());
+                }
+                if next_u64().is_multiple_of(5) {
+                    e.nondeterministic.push("clock".into());
+                }
+                if next_u64().is_multiple_of(5) {
+                    e.writes_global.push("g".into());
+                }
+                if next_u64().is_multiple_of(5) {
+                    e.reads_global.push("r".into());
+                }
+                if next_u64().is_multiple_of(3) {
+                    e.mutates_params.push("p".into());
+                }
+                if next_u64().is_multiple_of(3) {
+                    e.reads_self.push("self.a".into());
+                }
+                if next_u64().is_multiple_of(3) {
+                    e.writes_self.push("self.b".into());
+                }
+                let mut symbols = vec![Symbol { name: "step".into(), calls, effects: e, ..Default::default() }];
+                if i % 4 == 0 {
+                    // Duplicate symbol name in the same file: first match must win.
+                    symbols.push(Symbol {
+                        name: "step".into(),
+                        effects: Effects {
+                            io: vec!["shadowed".into()],
+                            writes_global: vec!["shadowed".into()],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+                }
+                files.push(FileIndex {
+                    path: format!("m{i}.py"),
+                    language: fa_core::Language::Python,
+                    hash: String::new(),
+                    lines: 10,
+                    parse_errors: 0,
+                    imports: vec![],
+                    symbols,
+                });
+            }
+            let graph = Graph { files };
+            let mut lookup = Lookup::new(&graph);
+            for i in 0..n_files {
+                let id = format!("m{i}.py::step");
+                let (root_id, _, root) = lookup.find_with_id(&id).expect("step");
+                let got = lookup.labels(root_id, root);
+                let expected = reference_labels(&graph, &id);
+                assert_eq!(got, expected, "case {case} node m{i}.py::step");
+            }
+        }
+    }
+
+    #[test]
+    fn valid_callee_label_matches_replace_for_edge_cases() {
+        let long119 = "a".repeat(119);
+        let long120 = "a".repeat(120);
+        let unicode60 = "é".repeat(60); // 60 chars, 120 bytes
+        let unicode61 = "é".repeat(61); // 61 chars, 122 bytes
+        for s in [
+            "",
+            ":",
+            "::",
+            ":::",
+            "a::",
+            "a:::",
+            "a::b::c",
+            "a b",
+            "foo.bar",
+            &long119,
+            &long120,
+            &format!("{long119}::"),
+            &format!("{long120}::"),
+            &format!("{long119}:"),
+            &unicode60,
+            &unicode61,
+        ] {
+            assert_eq!(valid_callee_label(s), label(&s.replace("::", ".")), "callee={s:?}");
+        }
+    }
+
+    #[test]
+    fn charged_skips_thread_waits_and_tracks_program_waits_across_many_stacks() {
+        let profile = Profile {
+            functions: vec![
+                FunctionStat {
+                    symbol: SymbolRef::new("a.py", "caller", 1),
+                    origin: Origin::Project,
+                    self_s: 0.0,
+                    total_s: 1.0,
+                    ..Default::default()
+                },
+                FunctionStat {
+                    origin: Origin::Runtime,
+                    symbol: SymbolRef::new("/usr/lib/python3/threading.py", "wait", 1),
+                    ..Default::default()
+                },
+                FunctionStat {
+                    origin: Origin::Runtime,
+                    symbol: SymbolRef::new("node:child_process", "spawn", 1),
+                    ..Default::default()
+                },
+            ],
+            stacks: vec![
+                Stack { frames: vec![0, 1], self_s: 0.4 },
+                Stack { frames: vec![0, 2], self_s: 0.3 },
+                Stack { frames: vec![0, 2], self_s: 0.2 },
+                Stack { frames: vec![99], self_s: 0.1 },
+            ],
+            ..Default::default()
+        };
+        let mut ids = vec![None; profile.functions.len()];
+        let totals = charged(&profile, &Children::default(), &mut ids);
+        assert!((totals["a.py::caller"] - 0.5).abs() < 1e-9, "{totals:?}");
     }
 }
