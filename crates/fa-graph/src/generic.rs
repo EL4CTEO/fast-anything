@@ -7,14 +7,77 @@
 //! in C++ and C#.
 
 use crate::facts::Facts;
+use crate::heavy::{FastMap, FastSet, field_child, for_each_child};
 use crate::model::{
     Arg, AwaitFact, CallFact, ConcatFact, Container, FnSpan, IoKind, LoopFact, LoopKind, Scan, SearchFact,
 };
 use crate::smells::{SymCtx, evaluate};
-use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt};
+use crate::text::{body_hash, end_line_of, line_of, one_line, push_unique, txt, u32_of};
 use fa_core::graph::{CallSite, Effects, Import, LoopInfo, Param, Symbol, SymbolKind};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use tree_sitter::Node;
+use std::num::NonZeroU16;
+use tree_sitter::{LanguageRef, Node, TreeCursor};
+
+#[derive(Clone, Copy)]
+struct GenericFields {
+    name: Option<NonZeroU16>,
+    body: Option<NonZeroU16>,
+    kind_type: Option<NonZeroU16>,
+    value: Option<NonZeroU16>,
+    argument: Option<NonZeroU16>,
+    field: Option<NonZeroU16>,
+    expression: Option<NonZeroU16>,
+    operand: Option<NonZeroU16>,
+    object: Option<NonZeroU16>,
+    function: Option<NonZeroU16>,
+    arguments: Option<NonZeroU16>,
+    left: Option<NonZeroU16>,
+    right: Option<NonZeroU16>,
+    operator: Option<NonZeroU16>,
+    condition: Option<NonZeroU16>,
+    parameters: Option<NonZeroU16>,
+    return_type: Option<NonZeroU16>,
+    returns: Option<NonZeroU16>,
+    receiver: Option<NonZeroU16>,
+    result: Option<NonZeroU16>,
+    declarator: Option<NonZeroU16>,
+    pattern: Option<NonZeroU16>,
+    macro_name: Option<NonZeroU16>,
+    path: Option<NonZeroU16>,
+}
+
+impl GenericFields {
+    fn new(lang: LanguageRef<'_>) -> Self {
+        let f = |s: &str| lang.field_id_for_name(s);
+        Self {
+            name: f("name"),
+            body: f("body"),
+            kind_type: f("type"),
+            value: f("value"),
+            argument: f("argument"),
+            field: f("field"),
+            expression: f("expression"),
+            operand: f("operand"),
+            object: f("object"),
+            function: f("function"),
+            arguments: f("arguments"),
+            left: f("left"),
+            right: f("right"),
+            operator: f("operator"),
+            condition: f("condition"),
+            parameters: f("parameters"),
+            return_type: f("return_type"),
+            returns: f("returns"),
+            receiver: f("receiver"),
+            result: f("result"),
+            declarator: f("declarator"),
+            pattern: f("pattern"),
+            macro_name: f("macro"),
+            path: f("path"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dialect {
@@ -27,193 +90,46 @@ pub(crate) enum Dialect {
 }
 use Dialect::{C, CSharp, Cpp, Go, Java, Rust};
 
-/// Methods that change the value they are called on.
-const MUTATING: &[&str] = &[
-    // Rust
-    "push",
-    "push_str",
-    "push_front",
-    "pop",
-    "pop_front",
-    "insert",
-    "remove",
-    "swap_remove",
-    "extend",
-    "extend_from_slice",
-    "append",
-    "clear",
-    "truncate",
-    "resize",
-    "retain",
-    "dedup",
-    "drain",
-    "sort",
-    "sort_by",
-    "sort_by_key",
-    "sort_unstable",
-    "sort_unstable_by",
-    "sort_unstable_by_key",
-    "reverse",
-    "fill",
-    "swap",
-    "copy_from_slice",
-    "clone_from",
-    "entry",
-    "get_mut",
-    "iter_mut",
-    "as_mut",
-    "take",
-    "replace",
-    "set",
-    // C++
-    "push_back",
-    "emplace_back",
-    "emplace",
-    "pop_back",
-    "erase",
-    "assign",
-    // Java
-    "add",
-    "addAll",
-    "put",
-    "putAll",
-    "removeIf",
-    "offer",
-    "poll",
-    // C#
-    "Add",
-    "AddRange",
-    "Remove",
-    "RemoveAt",
-    "RemoveAll",
-    "Clear",
-    "Insert",
-    "Sort",
-    "Reverse",
-    "Enqueue",
-    "Dequeue",
-    "Push",
-    "Pop",
-    "Append",
-];
-
 /// Adapters between a collection and the loop over it: `items.iter().enumerate()` walks `items`.
-const VIEWS: &[&str] = &[
-    "iter",
-    "iter_mut",
-    "into_iter",
-    "enumerate",
-    "rev",
-    "chars",
-    "bytes",
-    "lines",
-    "keys",
-    "values",
-    "values_mut",
-    "copied",
-    "cloned",
-    "skip",
-    "step_by",
-    "windows",
-    "chunks",
-    "chunks_exact",
-    "par_iter",
-    "as_slice",
-    "as_ref",
-    "drain",
-    "peekable",
-    "zip",
-    "chain",
-    "stream",
-    "parallelStream",
-    "keySet",
-    "entrySet",
-    "ToList",
-    "ToArray",
-    "AsEnumerable",
-    "Skip",
-    "Reverse",
-];
-
-/// Methods that run the function they are given once per item.
-const CALLBACKS: &[&str] = &[
-    "for_each",
-    "map",
-    "filter",
-    "filter_map",
-    "flat_map",
-    "fold",
-    "any",
-    "all",
-    "find",
-    "find_map",
-    "position",
-    "take_while",
-    "skip_while",
-    "inspect",
-    "retain",
-    "sort_by",
-    "sort_by_key",
-    "max_by_key",
-    "min_by_key",
-    "try_for_each",
-    "forEach",
-    "anyMatch",
-    "allMatch",
-    "noneMatch",
-    "removeIf",
-    "Select",
-    "SelectMany",
-    "Where",
-    "Any",
-    "All",
-    "First",
-    "FirstOrDefault",
-    "Single",
-    "SingleOrDefault",
-    "Count",
-    "Sum",
-    "Max",
-    "Min",
-    "OrderBy",
-    "OrderByDescending",
-    "GroupBy",
-    "ForEach",
-    "Aggregate",
-    "RemoveAll",
-    "FindAll",
-    "Find",
-    "Exists",
-];
-
-/// Calls that sort, as the smell rules spell one.
-const SORTS: &[&str] = &[
-    "sort_by",
-    "sort_by_key",
-    "sort_unstable",
-    "sort_unstable_by",
-    "sort_unstable_by_key",
-    "Sort",
-    "OrderBy",
-    "OrderByDescending",
-    "std.sort",
-    "std.stable_sort",
-    "qsort",
-    "Array.Sort",
-    "Collections.sort",
-    "Arrays.sort",
-    "sorted",
-    "sort.Slice",
-    "sort.SliceStable",
-    "sort.Ints",
-    "sort.Strings",
-    "sort.Float64s",
-    "sort.Sort",
-    "sort.Stable",
-    "slices.Sort",
-    "slices.SortFunc",
-    "slices.SortStableFunc",
-];
+fn is_view(name: &str) -> bool {
+    matches!(
+        name,
+        "iter"
+            | "iter_mut"
+            | "into_iter"
+            | "enumerate"
+            | "rev"
+            | "chars"
+            | "bytes"
+            | "lines"
+            | "keys"
+            | "values"
+            | "values_mut"
+            | "copied"
+            | "cloned"
+            | "skip"
+            | "step_by"
+            | "windows"
+            | "chunks"
+            | "chunks_exact"
+            | "par_iter"
+            | "as_slice"
+            | "as_ref"
+            | "drain"
+            | "peekable"
+            | "zip"
+            | "chain"
+            | "stream"
+            | "parallelStream"
+            | "keySet"
+            | "entrySet"
+            | "ToList"
+            | "ToArray"
+            | "AsEnumerable"
+            | "Skip"
+            | "Reverse"
+    )
+}
 
 fn is_function(d: Dialect, kind: &str) -> bool {
     match d {
@@ -248,29 +164,33 @@ fn type_name(text: &str) -> String {
     text[..end].rsplit("::").next().unwrap_or_default().to_string()
 }
 
-fn squeeze(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace()).collect()
+fn squeeze(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| b.is_ascii_whitespace() || b >= 0x80) {
+        Cow::Owned(text.chars().filter(|c| !c.is_whitespace()).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// A block that holds members, with the name it adds to theirs and whether they are methods.
-fn container<'t>(d: Dialect, n: Node<'t>, src: &str) -> Option<(Option<String>, Node<'t>, bool)> {
-    let named = |field: &str| n.child_by_field_name(field).map(|t| squeeze(txt(t, src)));
+fn container<'t>(d: Dialect, n: Node<'t>, src: &str, f: &GenericFields) -> Option<(Option<String>, Node<'t>, bool)> {
+    let named = |id: Option<NonZeroU16>| field_child(n, id).map(|t| squeeze(txt(t, src)).into_owned());
     let (label, methods) = match (d, n.kind()) {
-        (Rust, "impl_item") => (n.child_by_field_name("type").map(|t| type_name(txt(t, src))), true),
-        (Rust, "trait_item") => (named("name"), true),
-        (Rust, "mod_item") => (named("name"), false),
-        (Cpp, "class_specifier" | "struct_specifier") => (named("name"), true),
-        (Cpp, "namespace_definition") => (named("name").map(|n| n.replace("::", ".")), false),
+        (Rust, "impl_item") => (field_child(n, f.kind_type).map(|t| type_name(txt(t, src))), true),
+        (Rust, "trait_item") => (named(f.name), true),
+        (Rust, "mod_item") => (named(f.name), false),
+        (Cpp, "class_specifier" | "struct_specifier") => (named(f.name), true),
+        (Cpp, "namespace_definition") => (named(f.name).map(|n| n.replace("::", ".")), false),
         (CSharp, "class_declaration" | "struct_declaration" | "record_declaration" | "interface_declaration") => {
-            (named("name"), true)
+            (named(f.name), true)
         }
-        (CSharp, "namespace_declaration") => (named("name"), false),
+        (CSharp, "namespace_declaration") => (named(f.name), false),
         (Java, "class_declaration" | "interface_declaration" | "enum_declaration" | "record_declaration") => {
-            (named("name"), true)
+            (named(f.name), true)
         }
         _ => return None,
     };
-    Some((label.filter(|l| !l.is_empty()), n.child_by_field_name("body")?, methods))
+    Some((label.filter(|l| !l.is_empty()), field_child(n, f.body)?, methods))
 }
 
 /// Nodes that never hold code of the project worth walking.
@@ -289,9 +209,10 @@ fn identifiers(n: Node<'_>, src: &str, out: &mut Vec<String>) {
     if n.kind() == "identifier" {
         push_unique(out, txt(n, src).to_string());
     }
-    let mut c = n.walk();
-    for child in n.named_children(&mut c) {
-        identifiers(child, src, out);
+    for i in 0..n.named_child_count() {
+        if let Some(child) = n.named_child(u32_of(i)) {
+            identifiers(child, src, out);
+        }
     }
 }
 
@@ -306,20 +227,26 @@ fn plain_path(text: &str) -> bool {
 }
 
 fn int_literal(text: &str) -> Option<i64> {
-    let digits: String = text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect();
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if ch != '_' {
+            break;
+        }
+    }
     (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
 }
 
 /// The receiver and the member of `a.b`, `a->b`, `a.b` in each grammar.
-fn member<'t>(n: Node<'t>) -> Option<(Node<'t>, Node<'t>)> {
+fn member<'t>(n: Node<'t>, f: &GenericFields) -> Option<(Node<'t>, Node<'t>)> {
     match n.kind() {
-        "field_expression" => Some((
-            n.child_by_field_name("value").or_else(|| n.child_by_field_name("argument"))?,
-            n.child_by_field_name("field")?,
-        )),
-        "member_access_expression" => Some((n.child_by_field_name("expression")?, n.child_by_field_name("name")?)),
-        "selector_expression" => Some((n.child_by_field_name("operand")?, n.child_by_field_name("field")?)),
-        "field_access" => Some((n.child_by_field_name("object")?, n.child_by_field_name("field")?)),
+        "field_expression" => {
+            Some((field_child(n, f.value).or_else(|| field_child(n, f.argument))?, field_child(n, f.field)?))
+        }
+        "member_access_expression" => Some((field_child(n, f.expression)?, field_child(n, f.name)?)),
+        "selector_expression" => Some((field_child(n, f.operand)?, field_child(n, f.field)?)),
+        "field_access" => Some((field_child(n, f.object)?, field_child(n, f.field)?)),
         _ => None,
     }
 }
@@ -333,13 +260,13 @@ struct Iterated {
     small: bool,
 }
 
-fn iterated(mut n: Node<'_>, src: &str) -> Iterated {
+fn iterated(mut n: Node<'_>, src: &str, f: &GenericFields) -> Iterated {
     let mut out = Iterated::default();
     identifiers(n, src, &mut out.roots);
     loop {
         match n.kind() {
             "reference_expression" | "pointer_expression" => {
-                match n.child_by_field_name("value").or_else(|| n.child_by_field_name("argument")) {
+                match field_child(n, f.value).or_else(|| field_child(n, f.argument)) {
                     Some(v) => n = v,
                     None => return out,
                 }
@@ -349,31 +276,36 @@ fn iterated(mut n: Node<'_>, src: &str) -> Iterated {
                 None => return out,
             },
             "call_expression" | "invocation_expression" => {
-                let Some((receiver, name)) = n.child_by_field_name("function").and_then(member) else { return out };
-                if !VIEWS.contains(&txt(name, src)) {
+                let Some((receiver, name)) = field_child(n, f.function).and_then(|fn_node| member(fn_node, f)) else {
+                    return out;
+                };
+                if !is_view(txt(name, src)) {
                     return out;
                 }
                 n = receiver;
             }
             // Java: `rows.stream()`, `byId.values()`.
             "method_invocation" => {
-                let name = n.child_by_field_name("name").map(|m| txt(m, src)).unwrap_or_default();
-                match n.child_by_field_name("object") {
-                    Some(object) if VIEWS.contains(&name) => n = object,
+                let name = field_child(n, f.name).map(|m| txt(m, src)).unwrap_or_default();
+                match field_child(n, f.object) {
+                    Some(object) if is_view(name) => n = object,
                     _ => return out,
                 }
             }
             "range_expression" => {
                 out.is_range = true;
-                let mut c = n.walk();
-                let bounds: Vec<Node<'_>> = n.named_children(&mut c).collect();
-                out.small = bounds.len() == 2
-                    && bounds.iter().all(|b| b.kind() == "integer_literal")
-                    && bounds.last().and_then(|b| int_literal(txt(*b, src))).is_some_and(|v| v <= 16);
+                let count = n.named_child_count();
+                out.small = count == 2
+                    && n.named_child(0).is_some_and(|b| b.kind() == "integer_literal")
+                    && n.named_child(1)
+                        .filter(|b| b.kind() == "integer_literal")
+                        .and_then(|b| int_literal(txt(b, src)))
+                        .is_some_and(|v| v <= 16);
                 return out;
             }
             _ => {
-                let text = squeeze(txt(n, src)).replace("->", ".");
+                let raw = txt(n, src);
+                let text = if raw.contains("->") { squeeze(raw).replace("->", ".") } else { squeeze(raw).into_owned() };
                 if plain_path(&text) {
                     out.over = Some(text);
                 }
@@ -384,11 +316,11 @@ fn iterated(mut n: Node<'_>, src: &str) -> Iterated {
 }
 
 /// A counting loop: `for (int i = 0; i < n; i++)`.
-fn counted(node: Node<'_>, src: &str) -> Iterated {
+fn counted(node: Node<'_>, src: &str, f: &GenericFields) -> Iterated {
     let mut out = Iterated { is_range: true, ..Iterated::default() };
-    if let Some(condition) = node.child_by_field_name("condition") {
+    if let Some(condition) = field_child(node, f.condition) {
         // What the count runs up to: `n` in `i < n`. The counter itself is the loop's own.
-        let bound = condition.child_by_field_name("right");
+        let bound = field_child(condition, f.right);
         identifiers(bound.unwrap_or(condition), src, &mut out.roots);
         out.small = bound
             .filter(|b| b.kind().ends_with("_literal"))
@@ -399,20 +331,25 @@ fn counted(node: Node<'_>, src: &str) -> Iterated {
 }
 
 /// The callee as written, the name at its root and the method name of a method call.
-fn callee(d: Dialect, call: Node<'_>, src: &str) -> Option<(String, Option<String>, Option<String>)> {
+fn callee(
+    d: Dialect,
+    call: Node<'_>,
+    src: &str,
+    f: &GenericFields,
+) -> Option<(String, Option<String>, Option<String>)> {
     if call.kind() == "macro_invocation" {
-        let name = call.child_by_field_name("macro")?;
+        let name = field_child(call, f.macro_name)?;
         return Some((format!("{}!", txt(name, src)), None, None));
     }
     if call.kind() == "object_creation_expression" || call.kind() == "new_expression" {
-        let name = squeeze(txt(call.child_by_field_name("type")?, src));
-        let name = name.split('<').next().unwrap_or(&name).to_string();
+        let raw = squeeze(txt(field_child(call, f.kind_type)?, src));
+        let name = raw.split('<').next().unwrap_or(&raw).to_string();
         return Some((name.clone(), Some(name), None));
     }
     // Java: `orders.add(x)` and `helper(x)` are one kind of node.
     if call.kind() == "method_invocation" {
-        let method = txt(call.child_by_field_name("name")?, src).to_string();
-        let Some(object) = call.child_by_field_name("object") else {
+        let method = txt(field_child(call, f.name)?, src).to_string();
+        let Some(object) = field_child(call, f.object) else {
             return Some((method.clone(), Some(method), None));
         };
         let receiver = squeeze(txt(object, src));
@@ -420,23 +357,24 @@ fn callee(d: Dialect, call: Node<'_>, src: &str) -> Option<(String, Option<Strin
         let written = if plain_path(&receiver) { format!("{receiver}.{method}") } else { format!(".{method}") };
         return Some((written, root, Some(method)));
     }
-    let f = call.child_by_field_name("function")?;
-    if let Some((value, field)) = member(f) {
-        let method = squeeze(txt(field, src));
-        let method = method.split('<').next().unwrap_or(&method).to_string();
-        let receiver = squeeze(txt(value, src)).replace("->", ".");
+    let fn_node = field_child(call, f.function)?;
+    if let Some((value, field)) = member(fn_node, f) {
+        let raw_method = squeeze(txt(field, src));
+        let method = raw_method.split('<').next().unwrap_or(&raw_method).to_string();
+        let raw_recv = squeeze(txt(value, src));
+        let receiver = if raw_recv.contains("->") { raw_recv.replace("->", ".") } else { raw_recv.into_owned() };
         let root = receiver.split('.').next().filter(|_| plain_path(&receiver)).map(str::to_string);
         // A chain keeps only its last step: `rows.iter().map` reads `.map`.
         let written = if plain_path(&receiver) { format!("{receiver}.{method}") } else { format!(".{method}") };
         return Some((written, root, Some(method)));
     }
-    let text = squeeze(txt(f, src));
+    let raw_text = squeeze(txt(fn_node, src));
     let text = match d {
-        Rust => text.split("::<").next().unwrap_or(&text).to_string(),
-        _ => text.split('<').next().unwrap_or(&text).to_string(),
+        Rust => raw_text.split("::<").next().unwrap_or(&raw_text),
+        _ => raw_text.split('<').next().unwrap_or(&raw_text),
     };
     let root = text.split("::").next().filter(|r| !r.is_empty()).map(str::to_string);
-    (text.len() <= 120).then_some((text, root, None))
+    (text.len() <= 120).then(|| (text.to_string(), root, None))
 }
 
 fn is_call(d: Dialect, kind: &str) -> bool {
@@ -707,78 +645,78 @@ struct Parts<'t> {
     returns: Option<String>,
 }
 
-fn parts<'t>(d: Dialect, node: Node<'t>, src: &str) -> Option<Parts<'t>> {
+fn parts<'t>(d: Dialect, node: Node<'t>, src: &str, f: &GenericFields) -> Option<Parts<'t>> {
     match d {
         Rust | CSharp | Java => {
-            let body = node.child_by_field_name("body").or_else(|| {
-                let mut c = node.walk();
-                node.named_children(&mut c).find(|n| n.kind() == "arrow_expression_clause")
+            let body = field_child(node, f.body).or_else(|| {
+                (0..node.named_child_count())
+                    .find_map(|i| node.named_child(u32_of(i)).filter(|n| n.kind() == "arrow_expression_clause"))
             })?;
-            let returns = ["return_type", "returns", "type"]
-                .iter()
-                .find_map(|f| node.child_by_field_name(f))
+            let returns = [f.return_type, f.returns, f.kind_type]
+                .into_iter()
+                .find_map(|id| field_child(node, id))
                 .map(|t| one_line(txt(t, src), 120))
                 .filter(|t| t != "void");
             Some(Parts {
-                name: txt(node.child_by_field_name("name")?, src).to_string(),
+                name: txt(field_child(node, f.name)?, src).to_string(),
                 owner: Vec::new(),
                 body,
-                parameters: node.child_by_field_name("parameters"),
+                parameters: field_child(node, f.parameters),
                 returns,
             })
         }
         Go => {
             // A method names its type in front: `func (s *Shop) Total()` is `Shop.Total`.
-            let owner = node
-                .child_by_field_name("receiver")
+            let owner = field_child(node, f.receiver)
                 .and_then(|list| {
-                    let mut c = list.walk();
-                    list.named_children(&mut c).find_map(|p| p.child_by_field_name("type"))
+                    (0..list.named_child_count())
+                        .find_map(|i| list.named_child(u32_of(i)).and_then(|p| field_child(p, f.kind_type)))
                 })
                 .map(|t| squeeze(txt(t, src)).trim_start_matches('*').split('[').next().unwrap_or_default().to_string())
                 .filter(|t| !t.is_empty());
             Some(Parts {
-                name: txt(node.child_by_field_name("name")?, src).to_string(),
+                name: txt(field_child(node, f.name)?, src).to_string(),
                 owner: owner.into_iter().collect(),
-                body: node.child_by_field_name("body")?,
-                parameters: node.child_by_field_name("parameters"),
-                returns: node.child_by_field_name("result").map(|t| one_line(txt(t, src), 120)),
+                body: field_child(node, f.body)?,
+                parameters: field_child(node, f.parameters),
+                returns: field_child(node, f.result).map(|t| one_line(txt(t, src), 120)),
             })
         }
         C | Cpp => {
-            let body = node.child_by_field_name("body")?;
-            let mut at = node.child_by_field_name("declarator")?;
+            let body = field_child(node, f.body)?;
+            let mut at = field_child(node, f.declarator)?;
             while at.kind() != "function_declarator" {
-                at = at.child_by_field_name("declarator").or_else(|| at.named_child(0))?;
+                at = field_child(at, f.declarator).or_else(|| at.named_child(0))?;
             }
-            let written = squeeze(txt(at.child_by_field_name("declarator")?, src));
+            let written = squeeze(txt(field_child(at, f.declarator)?, src));
             let mut path: Vec<String> =
                 written.split("::").map(|p| p.split('<').next().unwrap_or(p).to_string()).collect();
             let name = path.pop().filter(|n| !n.is_empty())?;
-            let returns = node.child_by_field_name("type").map(|t| one_line(txt(t, src), 120)).filter(|t| t != "void");
-            Some(Parts { name, owner: path, body, parameters: at.child_by_field_name("parameters"), returns })
+            let returns = field_child(node, f.kind_type).map(|t| one_line(txt(t, src), 120)).filter(|t| t != "void");
+            Some(Parts { name, owner: path, body, parameters: field_child(at, f.parameters), returns })
         }
     }
 }
 
 /// True when one of the words in front of the definition is `word` (`static`, `public`, `async`).
 fn modifier(node: Node<'_>, src: &str, word: &str) -> bool {
-    let mut c = node.walk();
-    node.children(&mut c).any(|n| {
-        matches!(
-            n.kind(),
-            "modifier" | "modifiers" | "storage_class_specifier" | "function_modifiers" | "visibility_modifier"
-        ) && txt(n, src).split_whitespace().any(|w| w == word || (word == "pub" && w.starts_with("pub")))
+    (0..node.child_count()).any(|i| {
+        node.child(i).is_some_and(|n| {
+            matches!(
+                n.kind(),
+                "modifier" | "modifiers" | "storage_class_specifier" | "function_modifiers" | "visibility_modifier"
+            ) && txt(n, src).split_whitespace().any(|w| w == word || (word == "pub" && w.starts_with("pub")))
+        })
     })
 }
 
-struct State {
+struct State<'t> {
     /// The counter of each counting loop, by loop index.
-    counters: HashMap<usize, String>,
+    counters: FastMap<usize, String>,
     scan: Scan,
     stack: Vec<usize>,
     effects: Effects,
-    nested: Vec<(usize, usize)>,
+    nested: Vec<Node<'t>>,
     params: Vec<String>,
     has_self: bool,
     /// The callee of each call as written, in the order of `scan.calls`.
@@ -788,32 +726,32 @@ struct State {
 struct Walker<'a> {
     src: &'a str,
     d: Dialect,
+    f: GenericFields,
     symbols: Vec<Symbol>,
     spans: Vec<FnSpan>,
 }
 
 impl<'a> Walker<'a> {
-    fn collect(&mut self, node: Node<'_>, scope: &[String], member: bool) {
-        let mut cursor = node.walk();
-        let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-        let mut attributes: Vec<Node<'_>> = Vec::new();
-        for child in children {
+    fn collect<'t>(&mut self, _node: Node<'t>, scope: &[String], member: bool, walk: &mut TreeCursor<'t>) {
+        let mut attributes: Vec<Node<'t>> = Vec::new();
+        for_each_child(walk, true, |child, walk| {
             let kind = child.kind();
             if kind == "attribute_item" {
                 attributes.push(child);
-                continue;
+                return;
             }
             if is_function(self.d, kind) {
                 self.function(child, scope, member, &attributes);
-            } else if let Some((label, body, methods)) = container(self.d, child, self.src) {
+            } else if let Some((label, body, methods)) = container(self.d, child, self.src, &self.f) {
                 let mut inner = scope.to_vec();
                 inner.extend(label);
-                self.collect(body, &inner, methods);
+                let mut body_walk = body.walk();
+                self.collect(body, &inner, methods, &mut body_walk);
             } else if !opaque(kind) {
-                self.collect(child, scope, member);
+                self.collect(child, scope, member, walk);
             }
             attributes.clear();
-        }
+        });
     }
 
     fn params(&self, list: Option<Node<'_>>) -> (Vec<Param>, bool) {
@@ -821,16 +759,17 @@ impl<'a> Walker<'a> {
         let mut has_self = false;
         let Some(list) = list else { return (out, false) };
         let src = self.src;
-        let mut c = list.walk();
-        for p in list.named_children(&mut c) {
+        let f = &self.f;
+        for i in 0..list.named_child_count() {
+            let Some(p) = list.named_child(u32_of(i)) else { continue };
             match p.kind() {
                 "self_parameter" => has_self = true,
                 // Rust, C# and Java.
                 "parameter" | "formal_parameter" | "spread_parameter" => {
-                    let name = p.child_by_field_name("pattern").or_else(|| p.child_by_field_name("name"));
+                    let name = field_child(p, f.pattern).or_else(|| field_child(p, f.name));
                     let name = name.map(|n| txt(n, src)).unwrap_or_default();
                     let name = name.trim_start_matches("mut ").trim().to_string();
-                    let type_hint = p.child_by_field_name("type").map(|t| one_line(txt(t, src), 120));
+                    let type_hint = field_child(p, f.kind_type).map(|t| one_line(txt(t, src), 120));
                     if name == "self" {
                         has_self = true;
                     } else if !name.is_empty() {
@@ -839,7 +778,7 @@ impl<'a> Walker<'a> {
                 }
                 // Go: `a, b []Order` gives one type to several names.
                 "parameter_declaration" | "variadic_parameter_declaration" if self.d == Go => {
-                    let type_hint = p.child_by_field_name("type").map(|t| one_line(txt(t, src), 120));
+                    let type_hint = field_child(p, f.kind_type).map(|t| one_line(txt(t, src), 120));
                     let mut names = p.walk();
                     for name in p.children_by_field_name("name", &mut names) {
                         let name = txt(name, src).to_string();
@@ -851,7 +790,7 @@ impl<'a> Walker<'a> {
                 // C and C++: the name is the innermost identifier of the declarator.
                 "parameter_declaration" | "optional_parameter_declaration" => {
                     let mut names = Vec::new();
-                    if let Some(declarator) = p.child_by_field_name("declarator") {
+                    if let Some(declarator) = field_child(p, f.declarator) {
                         identifiers(declarator, src, &mut names);
                     }
                     let Some(name) = names.pop() else { continue };
@@ -865,9 +804,9 @@ impl<'a> Walker<'a> {
         (out, has_self)
     }
 
-    fn function(&mut self, node: Node<'_>, scope: &[String], member: bool, attributes: &[Node<'_>]) {
+    fn function<'t>(&mut self, node: Node<'t>, scope: &[String], member: bool, attributes: &[Node<'t>]) {
         let src = self.src;
-        let Some(found) = parts(self.d, node, src) else { return };
+        let Some(found) = parts(self.d, node, src, &self.f) else { return };
         let simple = found.name.clone();
         let mut path = scope.to_vec();
         path.extend(found.owner.iter().cloned());
@@ -889,10 +828,13 @@ impl<'a> Walker<'a> {
             Go => simple.starts_with(char::is_uppercase),
         };
         let mut decorators: Vec<String> = attributes.iter().map(|a| one_line(txt(*a, src), 120)).collect();
-        let mut c = node.walk();
-        decorators.extend(
-            node.named_children(&mut c).filter(|n| n.kind() == "attribute_list").map(|a| one_line(txt(a, src), 120)),
-        );
+        for i in 0..node.named_child_count() {
+            if let Some(a) = node.named_child(u32_of(i))
+                && a.kind() == "attribute_list"
+            {
+                decorators.push(one_line(txt(a, src), 120));
+            }
+        }
         let outer_start = attributes.first().map_or(node.start_byte(), |a| a.start_byte());
 
         let mut st = State {
@@ -903,7 +845,7 @@ impl<'a> Walker<'a> {
             params: params.iter().map(|p| p.name.clone()).collect(),
             has_self,
             written: Vec::new(),
-            counters: HashMap::new(),
+            counters: FastMap::default(),
         };
         for p in &params {
             if let Some(kind) = p.type_hint.as_deref().and_then(container_of) {
@@ -913,7 +855,8 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        self.scan(found.body, &mut st);
+        let mut fn_walk = found.body.walk();
+        self.scan(found.body, &mut fn_walk, &mut st);
         st.scan.has_return_value = found.returns.is_some();
 
         let mut sym = Symbol {
@@ -931,31 +874,6 @@ impl<'a> Walker<'a> {
             body_hash: body_hash(txt(node, src)),
             ..Symbol::default()
         };
-        sym.calls = st
-            .scan
-            .calls
-            .iter()
-            .zip(&st.written)
-            .map(|(c, written)| CallSite {
-                callee: written.clone(),
-                line: c.line,
-                loop_depth: u8::try_from(c.loops.len()).unwrap_or(u8::MAX),
-                awaited: c.awaited,
-                resolved: None,
-            })
-            .collect();
-        sym.loops = st
-            .scan
-            .loops
-            .iter()
-            .map(|l| LoopInfo {
-                line: l.line,
-                end_line: l.end_line,
-                depth: l.depth,
-                over: l.over.clone(),
-                polls: l.kind == LoopKind::While || l.exits_early,
-            })
-            .collect();
         let no_containers = HashMap::new();
         let ctx = SymCtx {
             js: false,
@@ -969,6 +887,27 @@ impl<'a> Walker<'a> {
             stateless: false,
         };
         sym.smells = evaluate(&st.scan, &ctx);
+        sym.calls = std::mem::take(&mut st.written)
+            .into_iter()
+            .zip(std::mem::take(&mut st.scan.calls))
+            .map(|(written, c)| CallSite {
+                callee: written,
+                line: c.line,
+                loop_depth: u8::try_from(c.loops.len()).unwrap_or(u8::MAX),
+                awaited: c.awaited,
+                resolved: None,
+            })
+            .collect();
+        sym.loops = std::mem::take(&mut st.scan.loops)
+            .into_iter()
+            .map(|l| LoopInfo {
+                line: l.line,
+                end_line: l.end_line,
+                depth: l.depth,
+                over: l.over,
+                polls: l.kind == LoopKind::While || l.exits_early,
+            })
+            .collect();
         sym.params = params;
         sym.decorators = decorators;
         sym.effects = st.effects;
@@ -981,15 +920,13 @@ impl<'a> Walker<'a> {
         });
 
         // Functions written inside this one.
-        let nested = st.nested;
-        let mut inner: Vec<Node<'_>> = Vec::new();
-        find_ranges(self.d, found.body, &nested, &mut inner);
-        for function in inner {
+        for function in st.nested {
             self.function(function, &path, false, &[]);
         }
     }
 
-    fn push_loop(&self, st: &mut State, node: Node<'_>, kind: LoopKind, it: Iterated, bound: HashSet<String>) -> usize {
+    fn push_loop(&self, st: &mut State<'_>, node: Node<'_>, kind: LoopKind, it: Iterated, bound: &[String]) -> usize {
+        let bound_set: HashSet<String> = bound.iter().cloned().collect();
         let parent = st.stack.last().copied();
         let depth = u8::try_from(st.stack.len() + 1).unwrap_or(u8::MAX);
         let header = one_line(txt(node, self.src).lines().next().unwrap_or(""), 120);
@@ -1003,7 +940,7 @@ impl<'a> Walker<'a> {
             over_roots: it.roots,
             small_range: it.small,
             is_range: it.is_range,
-            bound,
+            bound: bound_set,
             exits_early: false,
             header,
         });
@@ -1042,9 +979,10 @@ impl<'a> Walker<'a> {
                 | "array_access"
                 | "selector_expression"
                 | "element_access_expression" => {
-                    n = ["value", "argument", "expression", "operand"]
-                        .iter()
-                        .find_map(|f| n.child_by_field_name(f))
+                    let f = &self.f;
+                    n = [f.value, f.argument, f.expression, f.operand]
+                        .into_iter()
+                        .find_map(|id| field_child(n, id))
                         .or_else(|| n.named_child(0))?;
                 }
                 _ => return None,
@@ -1052,7 +990,7 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn written(&self, st: &mut State, place: Node<'_>) {
+    fn written(&self, st: &mut State<'_>, place: Node<'_>) {
         let Some((root, whole)) = self.place_root(place) else { return };
         if (root == "self" || root == "this") && st.has_self {
             push_unique(&mut st.effects.writes_self, whole);
@@ -1067,10 +1005,11 @@ impl<'a> Walker<'a> {
     }
 
     /// Names a declaration binds, with what each holds when the type or the value says so.
-    fn declared(&self, node: Node<'_>, st: &mut State) {
+    fn declared(&self, node: Node<'_>, st: &mut State<'_>) {
         let src = self.src;
+        let f = &self.f;
         let mut names = Vec::new();
-        let type_text = node.child_by_field_name("type").map(|t| txt(t, src));
+        let type_text = field_child(node, f.kind_type).map(|t| txt(t, src));
         match node.kind() {
             // Go: `seen := make(map[int]bool)` and `var found []Order`.
             "short_var_declaration" | "var_spec" => {
@@ -1080,7 +1019,7 @@ impl<'a> Walker<'a> {
                         identifiers(target, src, &mut names);
                     }
                 }
-                let value = node.child_by_field_name("right").or_else(|| node.child_by_field_name("value"));
+                let value = field_child(node, f.right).or_else(|| field_child(node, f.value));
                 let value = value.map(|v| txt(v, src).trim());
                 if let [name] = names.as_slice() {
                     let text = value.map(|v| v.strip_prefix("make(").unwrap_or(v));
@@ -1092,10 +1031,10 @@ impl<'a> Walker<'a> {
                 }
             }
             "let_declaration" => {
-                if let Some(pattern) = node.child_by_field_name("pattern") {
+                if let Some(pattern) = field_child(node, f.pattern) {
                     identifiers(pattern, src, &mut names);
                 }
-                let value = node.child_by_field_name("value").map(|v| txt(v, src));
+                let value = field_child(node, f.value).map(|v| txt(v, src));
                 if let [name] = names.as_slice() {
                     self.holds(
                         st,
@@ -1107,19 +1046,14 @@ impl<'a> Walker<'a> {
             }
             // C, C++ and C#: one type, then one or more declarators.
             _ => {
-                let mut c = node.walk();
-                for declarator in node.named_children(&mut c) {
+                for i in 0..node.named_child_count() {
+                    let Some(declarator) = node.named_child(u32_of(i)) else { continue };
                     let (target, value) = match declarator.kind() {
-                        "init_declarator" => {
-                            (declarator.child_by_field_name("declarator"), declarator.child_by_field_name("value"))
-                        }
+                        "init_declarator" => (field_child(declarator, f.declarator), field_child(declarator, f.value)),
                         "variable_declarator" => {
-                            let name = declarator.child_by_field_name("name").or_else(|| declarator.named_child(0));
+                            let name = field_child(declarator, f.name).or_else(|| declarator.named_child(0));
                             let count = declarator.named_child_count();
-                            (
-                                name,
-                                (count > 1).then(|| declarator.named_child(crate::text::u32_of(count - 1))).flatten(),
-                            )
+                            (name, (count > 1).then(|| declarator.named_child(u32_of(count - 1))).flatten())
                         }
                         "identifier" | "pointer_declarator" | "array_declarator" | "reference_declarator" => {
                             (Some(declarator), None)
@@ -1148,51 +1082,57 @@ impl<'a> Walker<'a> {
         Self::bind(st, &names);
     }
 
-    fn holds(&self, st: &mut State, name: &str, kind: Option<Container>, at: Node<'_>) {
+    fn holds(&self, st: &mut State<'_>, name: &str, kind: Option<Container>, at: Node<'_>) {
         st.scan.note_container(name, kind);
         if kind == Some(Container::Str) {
             st.scan.string_vars.insert(name.to_string(), line_of(at));
         }
     }
 
-    fn scan(&self, node: Node<'_>, st: &mut State) {
+    fn scan<'t>(&self, node: Node<'t>, walk: &mut TreeCursor<'t>, st: &mut State<'t>) {
         let src = self.src;
+        let f = &self.f;
         let kind = node.kind();
+        if matches!(kind, "line_comment" | "block_comment" | "comment") {
+            return;
+        }
         if is_function(self.d, kind) {
-            st.nested.push((node.start_byte(), node.end_byte()));
+            st.nested.push(node);
             return;
         }
         if let Some(lk) = loop_kind(self.d, kind) {
             let mut bound = Vec::new();
             // Go writes every loop `for`: the clause tells a walk over a collection, a count
             // and a loop on a condition apart.
-            let clause = (self.d == Go)
-                .then(|| {
-                    let mut c = node.walk();
-                    node.named_children(&mut c).find(|n| matches!(n.kind(), "range_clause" | "for_clause"))
+            let clause = if self.d == Go {
+                (0..node.named_child_count()).find_map(|i| {
+                    node.named_child(u32_of(i)).filter(|n| matches!(n.kind(), "range_clause" | "for_clause"))
                 })
-                .flatten();
+            } else {
+                None
+            };
             let lk = if self.d == Go && clause.is_none() { LoopKind::While } else { lk };
             let outer = node;
             let node = clause.unwrap_or(node);
             let counting = if self.d == Go { node.kind() == "for_clause" } else { kind == "for_statement" };
-            let source = node.child_by_field_name("value").or_else(|| node.child_by_field_name("right"));
+            let source = field_child(node, f.value).or_else(|| field_child(node, f.right));
             let it = match source {
                 Some(value) => {
-                    self.scan(value, st);
-                    iterated(value, src)
+                    let mut vw = value.walk();
+                    self.scan(value, &mut vw, st);
+                    iterated(value, src, f)
                 }
                 None if counting => {
                     // `j < i` under `for i`: the outer counter is a size here, not an item, so the
                     // pair of loops still visits every pair.
-                    let mut it = counted(node, src);
+                    let mut it = counted(node, src, f);
                     it.roots.retain(|root| !st.stack.iter().any(|l| st.counters.get(l) == Some(root)));
                     it
                 }
                 None => Iterated::default(),
             };
             let counter = (source.is_none() && counting)
-                .then(|| node.child_by_field_name("condition").and_then(|c| c.child_by_field_name("left")))
+                .then(|| field_child(node, f.condition).and_then(|c| field_child(c, f.left)))
                 .flatten()
                 .filter(|left| left.kind() == "identifier")
                 .map(|left| txt(left, src).to_string());
@@ -1201,26 +1141,29 @@ impl<'a> Walker<'a> {
                     identifiers(pattern, src, &mut bound);
                 }
             }
-            let i = self.push_loop(st, outer, lk, it, bound.iter().cloned().collect());
+            let i = self.push_loop(st, outer, lk, it, &bound);
             if let Some(counter) = counter {
                 st.counters.insert(i, counter);
             }
             st.stack.push(i);
             Self::bind(st, &bound);
-            let mut c = outer.walk();
-            for part in outer.named_children(&mut c) {
-                if part.id() == node.id() && outer.id() != node.id() {
+            let mut clause_walk = (outer.id() != node.id()).then(|| node.walk());
+            for_each_child(walk, true, |part, walk| {
+                if part.id() == node.id()
+                    && outer.id() != node.id()
+                    && let Some(inner) = clause_walk.as_mut()
+                {
                     // The clause of a Go loop: everything in it but what is walked.
-                    let mut inner = node.walk();
-                    for piece in node.named_children(&mut inner) {
+                    for_each_child(inner, true, |piece, _w| {
                         if source.is_none_or(|s| s.id() != piece.id()) {
-                            self.scan(piece, st);
+                            let mut pw = piece.walk();
+                            self.scan(piece, &mut pw, st);
                         }
-                    }
+                    });
                 } else if source.is_none_or(|s| s.id() != part.id()) {
-                    self.scan(part, st);
+                    self.scan(part, walk, st);
                 }
-            }
+            });
             st.stack.pop();
             return;
         }
@@ -1249,19 +1192,20 @@ impl<'a> Walker<'a> {
                 }
             }
             "assignment_expression" | "compound_assignment_expr" | "assignment_statement" => {
-                if let Some(left) = node.child_by_field_name("left") {
+                if let Some(left) = field_child(node, f.left) {
                     // Go assigns a list: `a, b = b, a`.
                     if left.kind() == "expression_list" {
-                        let mut c = left.walk();
-                        for place in left.named_children(&mut c) {
-                            self.written(st, place);
+                        for i in 0..left.named_child_count() {
+                            if let Some(place) = left.named_child(u32_of(i)) {
+                                self.written(st, place);
+                            }
                         }
                     } else {
                         self.written(st, left);
                     }
                     // Text built piece by piece: every `+=` copies what is already there.
                     let name = txt(left, src);
-                    let adds = node.child_by_field_name("operator").is_some_and(|o| txt(o, src) == "+=");
+                    let adds = field_child(node, f.operator).is_some_and(|o| txt(o, src) == "+=");
                     if matches!(self.d, CSharp | Go | Java)
                         && adds
                         && st.scan.string_vars.contains_key(name)
@@ -1277,7 +1221,7 @@ impl<'a> Walker<'a> {
                 }
             }
             "update_expression" | "postfix_unary_expression" | "prefix_unary_expression" => {
-                let place = node.child_by_field_name("argument").or_else(|| node.named_child(0));
+                let place = field_child(node, f.argument).or_else(|| node.named_child(0));
                 let text = txt(node, src);
                 if let Some(place) = place.filter(|_| text.contains("++") || text.contains("--")) {
                     self.written(st, place);
@@ -1285,7 +1229,7 @@ impl<'a> Walker<'a> {
             }
             "field_expression" | "member_access_expression" | "field_access" => {
                 let on_self =
-                    member(node).is_some_and(|(v, _)| matches!(v.kind(), "self" | "this" | "this_expression"));
+                    member(node, f).is_some_and(|(v, _)| matches!(v.kind(), "self" | "this" | "this_expression"));
                 if on_self && st.has_self {
                     push_unique(&mut st.effects.reads_self, one_line(txt(node, src), 80));
                 }
@@ -1298,52 +1242,79 @@ impl<'a> Walker<'a> {
             _ => {}
         }
         if is_call(self.d, kind) {
-            self.call(node, st);
+            self.call(node, walk, st);
             return;
         }
-        let mut c = node.walk();
-        for child in node.named_children(&mut c) {
-            self.scan(child, st);
+        if node.named_child_count() > 0 {
+            for_each_child(walk, true, |child, walk| {
+                self.scan(child, walk, st);
+            });
         }
     }
 
-    fn call(&self, node: Node<'_>, st: &mut State) {
+    fn call<'t>(&self, node: Node<'t>, walk: &mut TreeCursor<'t>, st: &mut State<'t>) {
         let src = self.src;
-        let Some((written, root, method)) = callee(self.d, node, src) else {
-            let mut c = node.walk();
-            for child in node.named_children(&mut c) {
-                self.scan(child, st);
-            }
+        let f = &self.f;
+        let Some((written, root, method)) = callee(self.d, node, src, f) else {
+            for_each_child(walk, true, |child, walk| {
+                self.scan(child, walk, st);
+            });
             return;
         };
+        let per_item = method.as_deref().is_some_and(is_callback_method);
         let mut args: Vec<Arg> = Vec::new();
         let mut closures: Vec<usize> = Vec::new();
-        let list = node.child_by_field_name("arguments");
+        let list = field_child(node, f.arguments);
         if let Some(list) = list {
-            let mut c = list.walk();
-            for outer in list.named_children(&mut c) {
-                // C# wraps each argument in a node of its own.
-                let a = if outer.kind() == "argument" { outer.named_child(0).unwrap_or(outer) } else { outer };
-                let text = one_line(txt(a, src), 80);
-                let mut roots = Vec::new();
-                identifiers(a, src, &mut roots);
-                let func = is_closure(a.kind());
-                if func {
-                    closures.push(a.id());
+            let count = list.named_child_count();
+            if count <= 16 {
+                for i in 0..count {
+                    let Some(outer) = list.named_child(u32_of(i)) else { continue };
+                    // C# wraps each argument in a node of its own.
+                    let a = if outer.kind() == "argument" { outer.named_child(0).unwrap_or(outer) } else { outer };
+                    let text = one_line(txt(a, src), 80);
+                    let mut roots = Vec::new();
+                    identifiers(a, src, &mut roots);
+                    let func = is_closure(a.kind());
+                    if per_item && func {
+                        closures.push(a.id());
+                    }
+                    args.push(Arg {
+                        literal: a.kind().ends_with("_literal"),
+                        is_str: matches!(a.kind(), "string_literal" | "raw_string_literal" | "verbatim_string_literal"),
+                        int: matches!(a.kind(), "integer_literal" | "number_literal" | "decimal_integer_literal")
+                            .then(|| int_literal(&text))
+                            .flatten(),
+                        text,
+                        roots,
+                        func,
+                    });
                 }
-                args.push(Arg {
-                    literal: a.kind().ends_with("_literal"),
-                    is_str: matches!(a.kind(), "string_literal" | "raw_string_literal" | "verbatim_string_literal"),
-                    int: matches!(a.kind(), "integer_literal" | "number_literal" | "decimal_integer_literal")
-                        .then(|| int_literal(&text))
-                        .flatten(),
-                    text,
-                    roots,
-                    func,
-                });
+            } else {
+                let mut c = list.walk();
+                for outer in list.named_children(&mut c) {
+                    let a = if outer.kind() == "argument" { outer.named_child(0).unwrap_or(outer) } else { outer };
+                    let text = one_line(txt(a, src), 80);
+                    let mut roots = Vec::new();
+                    identifiers(a, src, &mut roots);
+                    let func = is_closure(a.kind());
+                    if per_item && func {
+                        closures.push(a.id());
+                    }
+                    args.push(Arg {
+                        literal: a.kind().ends_with("_literal"),
+                        is_str: matches!(a.kind(), "string_literal" | "raw_string_literal" | "verbatim_string_literal"),
+                        int: matches!(a.kind(), "integer_literal" | "number_literal" | "decimal_integer_literal")
+                            .then(|| int_literal(&text))
+                            .flatten(),
+                        text,
+                        roots,
+                        func,
+                    });
+                }
             }
         }
-        let dotted = written.replace("::", ".");
+        let dotted = if written.contains("::") { written.replace("::", ".") } else { written.clone() };
         let io = io_of(self.d, &dotted);
         if io.is_some() {
             push_unique(&mut st.effects.io, written.clone());
@@ -1351,10 +1322,13 @@ impl<'a> Walker<'a> {
         if nondeterministic(self.d, &dotted) {
             push_unique(&mut st.effects.nondeterministic, written.clone());
         }
-        let function = node.child_by_field_name("function");
-        let receiver = function.and_then(member).map(|(value, _)| value).or_else(|| node.child_by_field_name("object"));
+        let function = field_child(node, f.function);
+        let receiver = function
+            .and_then(|fn_node| member(fn_node, f))
+            .map(|(value, _)| value)
+            .or_else(|| field_child(node, f.object));
         if let (Some(m), Some(receiver)) = (method.as_deref(), receiver)
-            && MUTATING.contains(&m)
+            && is_mutating_method(m)
         {
             self.written(st, receiver);
         }
@@ -1386,7 +1360,7 @@ impl<'a> Walker<'a> {
             }
         }
         // The rules spell a sort `x.sort`.
-        let sorts = method.as_deref().is_some_and(|m| SORTS.contains(&m)) || SORTS.contains(&dotted.as_str());
+        let sorts = method.as_deref().is_some_and(is_sort_method) || is_sort_method(&dotted);
         let for_rules = if sorts { format!("{}.sort", root.as_deref().unwrap_or("it")) } else { written.clone() };
         st.scan.calls.push(CallFact {
             canon: if sorts { for_rules.clone() } else { dotted },
@@ -1406,62 +1380,221 @@ impl<'a> Walker<'a> {
 
         // The receiver and the plain arguments run where the call is; a function handed to a
         // per-item method runs once per item.
-        let per_item = method.as_deref().is_some_and(|m| CALLBACKS.contains(&m));
-        let mut c = node.walk();
-        for child in node.named_children(&mut c) {
+        for_each_child(walk, true, |child, walk| {
             if child.kind() == "token_tree" {
-                continue;
+                return;
             }
             if list.is_none_or(|l| l.id() != child.id()) {
-                self.scan(child, st);
-                continue;
+                self.scan(child, walk, st);
+                return;
             }
-            let mut a = child.walk();
-            for outer in child.named_children(&mut a) {
-                let arg = if outer.kind() == "argument" { outer.named_child(0).unwrap_or(outer) } else { outer };
-                if !(per_item && closures.contains(&arg.id())) {
-                    self.scan(arg, st);
-                    continue;
+            for_each_child(walk, true, |outer, walk| {
+                if outer.kind() == "argument" {
+                    for_each_child(walk, true, |arg, walk| {
+                        self.scan_call_arg(node, arg, receiver, per_item, &closures, walk, st);
+                    });
+                } else {
+                    self.scan_call_arg(node, outer, receiver, per_item, &closures, walk, st);
                 }
-                let it = receiver.map(|r| iterated(r, src)).unwrap_or_default();
-                let mut bound = Vec::new();
-                if let Some(parameters) = arg.child_by_field_name("parameters") {
-                    identifiers(parameters, src, &mut bound);
-                }
-                let i = self.push_loop(st, node, LoopKind::Callback, it, bound.iter().cloned().collect());
-                st.stack.push(i);
-                Self::bind(st, &bound);
-                if let Some(body) = arg.child_by_field_name("body") {
-                    self.scan(body, st);
-                }
-                st.stack.pop();
-            }
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_call_arg<'t>(
+        &self,
+        node: Node<'t>,
+        arg: Node<'t>,
+        receiver: Option<Node<'t>>,
+        per_item: bool,
+        closures: &[usize],
+        walk: &mut TreeCursor<'t>,
+        st: &mut State<'t>,
+    ) {
+        let src = self.src;
+        let f = &self.f;
+        if !(per_item && closures.contains(&arg.id())) {
+            self.scan(arg, walk, st);
+            return;
         }
+        let it = receiver.map(|r| iterated(r, src, f)).unwrap_or_default();
+        let mut bound = Vec::new();
+        if let Some(parameters) = field_child(arg, f.parameters) {
+            identifiers(parameters, src, &mut bound);
+        }
+        let i = self.push_loop(st, node, LoopKind::Callback, it, &bound);
+        st.stack.push(i);
+        Self::bind(st, &bound);
+        if let Some(body) = field_child(arg, f.body) {
+            let mut bw = body.walk();
+            self.scan(body, &mut bw, st);
+        }
+        st.stack.pop();
     }
 }
 
-/// The function nodes at these byte ranges, outermost only.
-fn find_ranges<'t>(d: Dialect, node: Node<'t>, ranges: &[(usize, usize)], out: &mut Vec<Node<'t>>) {
-    if ranges.is_empty() {
-        return;
-    }
-    let mut c = node.walk();
-    for child in node.named_children(&mut c) {
-        if ranges.contains(&(child.start_byte(), child.end_byte())) && is_function(d, child.kind()) {
-            out.push(child);
-        } else if ranges.iter().any(|(s, e)| *s >= child.start_byte() && *e <= child.end_byte()) {
-            find_ranges(d, child, ranges, out);
-        }
-    }
+#[inline]
+fn is_mutating_method(m: &str) -> bool {
+    matches!(
+        m,
+        "push"
+            | "push_str"
+            | "push_front"
+            | "pop"
+            | "pop_front"
+            | "insert"
+            | "remove"
+            | "swap_remove"
+            | "extend"
+            | "extend_from_slice"
+            | "append"
+            | "clear"
+            | "truncate"
+            | "resize"
+            | "retain"
+            | "dedup"
+            | "drain"
+            | "sort"
+            | "sort_by"
+            | "sort_by_key"
+            | "sort_unstable"
+            | "sort_unstable_by"
+            | "sort_unstable_by_key"
+            | "reverse"
+            | "fill"
+            | "swap"
+            | "copy_from_slice"
+            | "clone_from"
+            | "entry"
+            | "get_mut"
+            | "iter_mut"
+            | "as_mut"
+            | "take"
+            | "replace"
+            | "set"
+            | "push_back"
+            | "emplace_back"
+            | "emplace"
+            | "pop_back"
+            | "erase"
+            | "assign"
+            | "add"
+            | "addAll"
+            | "put"
+            | "putAll"
+            | "removeIf"
+            | "offer"
+            | "poll"
+            | "Add"
+            | "AddRange"
+            | "Remove"
+            | "RemoveAt"
+            | "RemoveAll"
+            | "Clear"
+            | "Insert"
+            | "Sort"
+            | "Reverse"
+            | "Enqueue"
+            | "Dequeue"
+            | "Push"
+            | "Pop"
+            | "Append"
+    )
 }
 
-fn imports(d: Dialect, root: Node<'_>, src: &str) -> Vec<Import> {
+#[inline]
+fn is_callback_method(m: &str) -> bool {
+    matches!(
+        m,
+        "for_each"
+            | "map"
+            | "filter"
+            | "filter_map"
+            | "flat_map"
+            | "fold"
+            | "any"
+            | "all"
+            | "find"
+            | "find_map"
+            | "position"
+            | "take_while"
+            | "skip_while"
+            | "inspect"
+            | "retain"
+            | "sort_by"
+            | "sort_by_key"
+            | "max_by_key"
+            | "min_by_key"
+            | "try_for_each"
+            | "forEach"
+            | "anyMatch"
+            | "allMatch"
+            | "noneMatch"
+            | "removeIf"
+            | "Select"
+            | "SelectMany"
+            | "Where"
+            | "Any"
+            | "All"
+            | "First"
+            | "FirstOrDefault"
+            | "Single"
+            | "SingleOrDefault"
+            | "Count"
+            | "Sum"
+            | "Max"
+            | "Min"
+            | "OrderBy"
+            | "OrderByDescending"
+            | "GroupBy"
+            | "ForEach"
+            | "Aggregate"
+            | "RemoveAll"
+            | "FindAll"
+            | "Find"
+            | "Exists"
+    )
+}
+
+#[inline]
+fn is_sort_method(m: &str) -> bool {
+    matches!(
+        m,
+        "sort_by"
+            | "sort_by_key"
+            | "sort_unstable"
+            | "sort_unstable_by"
+            | "sort_unstable_by_key"
+            | "Sort"
+            | "OrderBy"
+            | "OrderByDescending"
+            | "std.sort"
+            | "std.stable_sort"
+            | "qsort"
+            | "Array.Sort"
+            | "Collections.sort"
+            | "Arrays.sort"
+            | "sorted"
+            | "sort.Slice"
+            | "sort.SliceStable"
+            | "sort.Ints"
+            | "sort.Strings"
+            | "sort.Float64s"
+            | "sort.Sort"
+            | "sort.Stable"
+            | "slices.Sort"
+            | "slices.SortFunc"
+            | "slices.SortStableFunc"
+    )
+}
+
+fn imports(d: Dialect, root: Node<'_>, src: &str, f: &GenericFields) -> Vec<Import> {
     let mut out = Vec::new();
-    let mut c = root.walk();
-    for n in root.named_children(&mut c) {
+    for i in 0..root.named_child_count() {
+        let Some(n) = root.named_child(u32_of(i)) else { continue };
         let (module, names) = match (d, n.kind()) {
             (Rust, "use_declaration") => {
-                let Some(arg) = n.child_by_field_name("argument") else { continue };
+                let Some(arg) = field_child(n, f.argument) else { continue };
                 let text = squeeze(txt(arg, src));
                 match text.split_once("::{") {
                     Some((m, rest)) => (
@@ -1470,17 +1603,17 @@ fn imports(d: Dialect, root: Node<'_>, src: &str) -> Vec<Import> {
                     ),
                     None => match text.rsplit_once("::") {
                         Some((m, name)) => (m.to_string(), vec![name.to_string()]),
-                        None => (text, Vec::new()),
+                        None => (text.into_owned(), Vec::new()),
                     },
                 }
             }
             (C | Cpp, "preproc_include") => {
-                let Some(path) = n.child_by_field_name("path") else { continue };
+                let Some(path) = field_child(n, f.path) else { continue };
                 (txt(path, src).trim_matches(['"', '<', '>']).to_string(), Vec::new())
             }
             (Go, "import_declaration") => {
                 let mut specs = Vec::new();
-                paths(n, src, &mut specs);
+                paths(n, src, f, &mut specs);
                 for module in specs {
                     out.push(Import {
                         module,
@@ -1495,11 +1628,11 @@ fn imports(d: Dialect, root: Node<'_>, src: &str) -> Vec<Import> {
             (Java, "import_declaration") => {
                 let text =
                     txt(n, src).trim_start_matches("import").trim().trim_start_matches("static ").trim_end_matches(';');
-                (squeeze(text), Vec::new())
+                (squeeze(text).into_owned(), Vec::new())
             }
             (CSharp, "using_directive") => {
                 let text = txt(n, src).trim_start_matches("global ").trim_start_matches("using ").trim_end_matches(';');
-                (squeeze(text.trim_start_matches("static ")), Vec::new())
+                (squeeze(text.trim_start_matches("static ")).into_owned(), Vec::new())
             }
             _ => continue,
         };
@@ -1509,28 +1642,39 @@ fn imports(d: Dialect, root: Node<'_>, src: &str) -> Vec<Import> {
 }
 
 /// The packages a Go import names: `"fmt"` or each line of an import block.
-fn paths(n: Node<'_>, src: &str, out: &mut Vec<String>) {
+fn paths(n: Node<'_>, src: &str, f: &GenericFields, out: &mut Vec<String>) {
     if n.kind() == "import_spec" {
-        if let Some(path) = n.child_by_field_name("path") {
+        if let Some(path) = field_child(n, f.path) {
             out.push(txt(path, src).trim_matches(['"', '`']).to_string());
         }
         return;
     }
-    let mut c = n.walk();
-    for child in n.named_children(&mut c) {
-        paths(child, src, out);
+    for i in 0..n.named_child_count() {
+        if let Some(child) = n.named_child(u32_of(i)) {
+            paths(child, src, f, out);
+        }
     }
 }
 
 /// The symbols and imports of one parsed file, and where each function sits in the text.
 pub(crate) fn extract(root: Node<'_>, src: &str, d: Dialect) -> (Vec<Symbol>, Vec<Import>, Vec<FnSpan>) {
-    let mut w = Walker { src, d, symbols: Vec::new(), spans: Vec::new() };
-    w.collect(root, &[], false);
-    let mut imports = imports(d, root, src);
+    let f = GenericFields::new(root.language());
+    let mut w = Walker { src, d, f, symbols: Vec::new(), spans: Vec::new() };
+    let mut walk = root.walk();
+    w.collect(root, &[], false, &mut walk);
+    let mut imports = imports(d, root, src, &w.f);
     imports.push(Facts::default().into_import());
     // A name can be defined twice (overloads, cfg variants): ids must stay unique, so the first one wins.
-    let mut seen = HashSet::new();
-    let keep: Vec<bool> = w.symbols.iter().map(|s| seen.insert(s.name.clone())).collect();
+    let mut seen = FastSet::with_capacity_and_hasher(w.symbols.len(), std::hash::BuildHasherDefault::default());
+    let mut keep: Vec<bool> = Vec::with_capacity(w.symbols.len());
+    for s in &w.symbols {
+        if seen.contains(s.name.as_str()) {
+            keep.push(false);
+        } else {
+            seen.insert(s.name.clone());
+            keep.push(true);
+        }
+    }
     let mut k = keep.iter();
     w.symbols.retain(|_| k.next().copied().unwrap_or(true));
     let mut k = keep.iter();
@@ -2041,5 +2185,12 @@ namespace Shop.Core
             index.imports.iter().map(|i| i.module.as_str()).take(3).collect::<Vec<_>>(),
             ["System", "System.Collections.Generic", "System.Linq"]
         );
+    }
+
+    #[test]
+    fn squeeze_strips_unicode_whitespace_and_borrows_clean_ascii() {
+        use std::borrow::Cow;
+        assert!(matches!(super::squeeze("plain_path"), Cow::Borrowed("plain_path")));
+        assert_eq!(super::squeeze("int\u{3000}foo\u{a0}bar"), "intfoobar");
     }
 }
