@@ -327,19 +327,29 @@ fn rows(timing: &Timing, raw: &Value, time: f64, others: &[(String, f64)]) -> Re
         let reading = timing.reading(metric);
         match (reading.as_ref().and_then(|reading| row(metric, reading, limit)), limit) {
             (Some(row), _) => rows.push(row),
-            (None, Some(_)) => rows.push(missing(metric, limit, reading.is_some())),
+            (None, Some(_)) => {
+                rows.push(missing(metric, limit, reading.as_ref().map(|reading| reading.unit), reading.is_some()));
+            }
             (None, None) => {}
         }
     }
     Ok(rows)
 }
 
+fn metric_unit(metric: &str) -> Unit {
+    match metric {
+        "elapsed" | "cpu" => Unit::Seconds,
+        "gpu" => Unit::Milliseconds,
+        _ => Unit::Bytes,
+    }
+}
+
 /// `brief` when it was read and some run was too short for it.
-fn missing(metric: &str, limit: Option<f64>, brief: bool) -> Row {
+fn missing(metric: &str, limit: Option<f64>, unit: Option<Unit>, brief: bool) -> Row {
     let direct = if matches!(metric, "gpu" | "vram") { " Start the GPU program directly, for longer." } else { "" };
     Row {
         metric: metric.into(),
-        unit: Unit::Bytes,
+        unit: unit.unwrap_or_else(|| metric_unit(metric)),
         limit,
         state: State::Unclear,
         before: 0.0,
@@ -427,5 +437,105 @@ mod tests {
         );
         let brief = row("cpu", &reading(Unit::Seconds, 0.01, 0.03), Some(0.05)).unwrap();
         assert_eq!(brief.state, State::Unclear);
+    }
+
+    #[test]
+    fn missing_rows_preserve_metric_units() {
+        let samples = json!({ "base": [1.0, 1.0, 1.0], "trial": [1.0, 1.0, 1.0], "control": [1.0, 1.0, 1.0] });
+        let timing = Timing::of(&json!({
+            "timing": {
+                "before": 1.0,
+                "after": 1.0,
+                "speedup": 1.0,
+                "low": 0.99,
+                "high": 1.01,
+                "noise": 0.01,
+                "samples": samples,
+                "resources": {
+                    "cpu": {
+                        "unit": "seconds",
+                        "before": 0.01,
+                        "after": 0.01,
+                        "ratio": null,
+                        "low": null,
+                        "high": null,
+                        "noise": null,
+                        "samples": { "base": [], "trial": [], "control": [] },
+                    },
+                    "gpu": {
+                        "unit": "milliseconds",
+                        "before": 1.0,
+                        "after": 1.0,
+                        "ratio": null,
+                        "low": null,
+                        "high": null,
+                        "noise": null,
+                        "samples": { "base": [], "trial": [], "control": [] },
+                    },
+                    "vram": {
+                        "unit": "bytes",
+                        "before": 1024.0,
+                        "after": 1024.0,
+                        "ratio": null,
+                        "low": null,
+                        "high": null,
+                        "noise": null,
+                        "samples": { "base": [], "trial": [], "control": [] },
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let others = vec![
+            ("memory".to_string(), 0.05),
+            ("cpu".to_string(), 0.05),
+            ("gpu".to_string(), 0.05),
+            ("vram".to_string(), 0.05),
+        ];
+        let out = rows(&timing, &json!({}), 0.05, &others).unwrap();
+        assert_eq!(out.len(), 5);
+
+        let find = |metric: &str| out.iter().find(|r| r.metric == metric).unwrap();
+        assert_eq!(find("memory").unit, Unit::Bytes);
+        assert_eq!(find("memory").reason, "Peak memory could not be read.");
+
+        assert_eq!(find("cpu").unit, Unit::Seconds);
+        assert_eq!(find("cpu").reason, "CPU time is too short to measure here. Repeat more work in each run.");
+
+        assert_eq!(find("gpu").unit, Unit::Milliseconds);
+        assert_eq!(find("gpu").reason, "GPU engine time is too short to measure here. Repeat more work in each run.");
+
+        assert_eq!(find("vram").unit, Unit::Bytes);
+        assert_eq!(find("vram").reason, "Video memory is too short to measure here. Repeat more work in each run.");
+
+        // Also check unread cpu and gpu rows (no resource entry at all).
+        let empty_timing = Timing::of(&json!({
+            "timing": {
+                "before": 1.0,
+                "after": 1.0,
+                "speedup": 1.0,
+                "low": 0.99,
+                "high": 1.01,
+                "noise": 0.01,
+                "samples": samples,
+                "resources": {}
+            }
+        }))
+        .unwrap();
+        let unread = rows(&empty_timing, &json!({}), 0.05, &others).unwrap();
+        let find_unread = |metric: &str| unread.iter().find(|r| r.metric == metric).unwrap();
+        assert_eq!(find_unread("memory").unit, Unit::Bytes);
+        assert_eq!(find_unread("cpu").unit, Unit::Seconds);
+        assert_eq!(find_unread("cpu").reason, "CPU time could not be read.");
+        assert_eq!(find_unread("gpu").unit, Unit::Milliseconds);
+        assert_eq!(
+            find_unread("gpu").reason,
+            "GPU engine time could not be read. Start the GPU program directly, for longer."
+        );
+        assert_eq!(find_unread("vram").unit, Unit::Bytes);
+        assert_eq!(
+            find_unread("vram").reason,
+            "Video memory could not be read. Start the GPU program directly, for longer."
+        );
     }
 }
