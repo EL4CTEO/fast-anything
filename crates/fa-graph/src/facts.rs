@@ -97,6 +97,7 @@ impl Facts {
     }
 
     /// Reads the facts back from a file's imports (empty when the file has none).
+    #[cfg(test)]
     pub(crate) fn from_imports(imports: &[Import]) -> Facts {
         let mut facts = Facts::default();
         for imp in imports.iter().filter(|i| is_fact_import(i)) {
@@ -131,6 +132,7 @@ impl Facts {
         })
     }
 
+    #[cfg(test)]
     fn scope(&mut self, name: &str) -> &mut ScopeFacts {
         if let Some(i) = self.scopes.iter().position(|s| s.name == name) {
             return &mut self.scopes[i];
