@@ -21,7 +21,7 @@ use fa_core::graph::Import;
 
 /// Version of the extractors. Raise it whenever an extractor changes what it reports, so stored
 /// indexes of unchanged files are made again.
-pub(crate) const EXTRACTOR_VERSION: u32 = 26;
+pub(crate) const EXTRACTOR_VERSION: u32 = 27;
 
 /// The `module` of the pseudo import that carries the facts.
 pub(crate) const FACT_MODULE: &str = "\u{1}fa-graph:facts";

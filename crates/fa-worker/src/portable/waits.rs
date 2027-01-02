@@ -82,6 +82,13 @@ fn words(file: &str) -> Option<Words> {
         ),
         "swift" => w(&["Thread.sleep(", "Task.sleep(", "sleep("], &[".lock()"], &["(contentsOf"], &["Process()"], "//"),
         "r" => w(&["Sys.sleep("], &[], &["readLines(", "read.csv(", "readRDS("], &["system(", "system2("], "#"),
+        "gd" => w(
+            &["OS.delay_msec(", "OS.delay_usec("],
+            &[".lock(", ".wait(", ".wait_to_finish("],
+            &["FileAccess.get_file_as_string(", "FileAccess.get_file_as_bytes("],
+            &["OS.execute("],
+            "#",
+        ),
         "lua" => w(&["sleep("], &[], &["io.open("], &["os.execute(", "io.popen("], "--"),
         "dart" => w(&["sleep(", "Future.delayed("], &[], &["readAsString"], &["Process.run"], "//"),
         _ => None,
@@ -465,6 +472,43 @@ fn row<'a>(rows: &'a [Value], body: &Body) -> Option<&'a Value> {
     })
 }
 
+/// Godot reports function times. Infer a line only for a single blocking operation,
+/// optionally repeated in a loop. A mixed body needs actual line timings.
+fn gdscript_wait(body: &Body, words: &Words) -> Option<(WaitKind, u32)> {
+    let mut wait = None;
+    for (line, source) in &body.lines {
+        let s = source.trim();
+        if s.is_empty() || (*line == body.line && s.ends_with(':')) {
+            continue;
+        }
+        if s.starts_with("for ")
+            && s.ends_with(':')
+            && (!s.contains('(') || (s.contains(" in range(") && s.matches('(').count() == 1))
+        {
+            continue;
+        }
+        if s.ends_with(".unlock()") && s.matches('(').count() == 1 {
+            continue;
+        }
+        if wait.is_some() || s.matches('(').count() != 1 || !s.ends_with(')') || s.contains(';') {
+            return None;
+        }
+        let kind = if calls(s, words.sleeps) {
+            WaitKind::Sleep
+        } else if calls(s, words.locks) {
+            WaitKind::Lock
+        } else if calls(s, words.programs) {
+            WaitKind::Process
+        } else if calls(s, words.reads) || (calls(s, &["FileAccess.open("]) && s.ends_with("FileAccess.READ)")) {
+            WaitKind::Read
+        } else {
+            return None;
+        };
+        wait = Some((kind, *line));
+    }
+    wait
+}
+
 /// What the source says a function waits for, when the profiler only timed it.
 fn read_from_source<'a>(
     graph: &Graph,
@@ -500,7 +544,14 @@ fn read_from_source<'a>(
     });
     let sleeps = lines(words.sleeps).first().copied();
     let only = || sleeps.filter(|_| share >= MIN_SHARE && only_waits(body, words));
-    let (kind, line, share, measured) = told.or_else(|| Some((WaitKind::Sleep, only()?, share, false)))?;
+    let (kind, line, share, measured) = told.or_else(|| {
+        if body.file.ends_with(".gd") && share >= MIN_SHARE {
+            let (kind, line) = gdscript_wait(body, words)?;
+            Some((kind, line, share, false))
+        } else {
+            Some((WaitKind::Sleep, only()?, share, false))
+        }
+    })?;
     let kind = problem(kind, repeats(graph, body, line), body.fixed(line), polls(body, line))?;
     Some(Told { kind, body, line, share, seconds: share * profiled, measured, evidence: Vec::new() })
 }
@@ -578,6 +629,25 @@ mod tests {
 
     fn found(kind: &str, name: &str, certainty: &str) -> Vec<(String, String, String)> {
         vec![(kind.into(), name.into(), certainty.into())]
+    }
+
+    #[test]
+    fn godot_waits_are_inferred_only_for_dedicated_functions() {
+        let rows = json!([{"file":"a.gd","name":"work","line":2,"share":0.8}]);
+        for (body, kind) in [
+            ("OS.delay_msec(10)", "idle-wait"),
+            ("mutex.lock()\n    mutex.unlock()", "lock-wait"),
+            ("OS.execute(\"tool\", [])", "process"),
+            ("for i in range(100):\n        FileAccess.get_file_as_string(\"res://data\")", "repeated-io"),
+            ("for i in paths:\n        FileAccess.get_file_as_bytes(i)", "io-in-loop"),
+        ] {
+            let source = format!("func work():\n    {body}\n");
+            assert_eq!(scan("a.gd", Language::GDScript, &source, rows.clone(), 1.0), found(kind, "work", "inferred"));
+        }
+        for body in ["OS.execute(\"tool\", [])\n    compute()", "FileAccess.open(path, FileAccess.WRITE)"] {
+            let source = format!("func work():\n    {body}\n");
+            assert!(scan("a.gd", Language::GDScript, &source, rows.clone(), 1.0).is_empty());
+        }
     }
 
     #[test]

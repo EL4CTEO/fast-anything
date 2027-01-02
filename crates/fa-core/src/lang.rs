@@ -26,6 +26,7 @@ pub enum Language {
     Dart,
     Scala,
     Lua,
+    GDScript,
     Shell,
     Blood,
 }
@@ -53,6 +54,7 @@ impl Language {
             "dart" => Language::Dart,
             "scala" | "sc" => Language::Scala,
             "lua" => Language::Lua,
+            "gd" => Language::GDScript,
             "sh" | "bash" => Language::Shell,
             "blood" => Language::Blood,
             "vue" => Language::Vue,
@@ -80,10 +82,18 @@ impl Language {
             Language::Dart => "dart",
             Language::Scala => "scala",
             Language::Lua => "lua",
+            Language::GDScript => "gdscript",
             Language::Shell => "shell",
             Language::Blood => "blood",
         }
     }
+}
+
+/// Direct Godot invocations, including a path to the editor binary.
+pub fn is_godot(program: &str) -> bool {
+    std::path::Path::new(program).file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+        matches!(name.to_ascii_lowercase().as_str(), "godot" | "godot4" | "godot.exe" | "godot4.exe")
+    })
 }
 
 #[cfg(test)]

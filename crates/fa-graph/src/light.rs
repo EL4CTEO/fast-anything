@@ -1,4 +1,4 @@
-//! Symbols, loops and the slow patterns that show in one function's own body, for Dart, Scala, Lua,
+//! Symbols, loops and the slow patterns that show in one function's own body, for Dart, Scala, Lua, GDScript,
 //! shell scripts and Blood. Their grammars differ only in the node names asked about here; effects are not
 //! judged, so no function of these is ever reported pure on the strength of this map.
 
@@ -65,7 +65,7 @@ fn function<'t>(n: Node<'t>, src: &str, language: Language) -> Option<(String, N
             let value = values.named_child(0).filter(|v| v.kind() == "function_definition")?;
             (txt(target.named_child(0)?, src).to_string(), value.child_by_field_name("body")?)
         }
-        (Language::Shell, "function_definition") => {
+        (Language::Shell | Language::GDScript, "function_definition") => {
             (txt(n.child_by_field_name("name")?, src).to_string(), n.child_by_field_name("body")?)
         }
         // `pub fn Line.total(l: Line) -> u64 { ... }`. One without a body only declares a service's.
@@ -130,6 +130,7 @@ fn is_loop(kind: &str) -> bool {
 fn iterated(n: Node<'_>, src: &str, language: Language) -> Option<String> {
     let value = match language {
         Language::Dart => n.child_by_field_name("value"),
+        Language::GDScript => n.child_by_field_name("right"),
         // `x <- items`: the last plain value of the first enumerator.
         Language::Scala => {
             let enumerators = children(n).into_iter().find(|c| c.kind() == "enumerators")?;
@@ -227,6 +228,11 @@ fn callee<'a>(n: Node<'_>, src: &'a str, language: Language) -> Option<&'a str> 
     let node = match (language, n.kind()) {
         (Language::Dart | Language::Scala, "call_expression") => n.child_by_field_name("function"),
         (Language::Lua, "function_call") => n.child_by_field_name("name"),
+        (Language::GDScript, "call") => n.named_child(0),
+        (Language::GDScript, "attribute_call") => {
+            let parent = n.parent()?;
+            return src.get(parent.start_byte()..n.named_child(0)?.end_byte());
+        }
         (Language::Shell, "command") => n.child_by_field_name("name"),
         (Language::Blood, "call_expr" | "generic_call_expr") => n.child_by_field_name("function"),
         _ => None,
@@ -244,7 +250,9 @@ fn is_text(n: Node<'_>) -> bool {
 /// `s+="x"` in a shell.
 fn grown(n: Node<'_>, src: &str, language: Language, strings: &HashMap<String, u32>) -> Option<String> {
     let (target, value) = match (language, n.kind()) {
-        (Language::Dart, "assignment_expression") => (n.child_by_field_name("left"), n.child_by_field_name("right")),
+        (Language::Dart, "assignment_expression") | (Language::GDScript, "augmented_assignment") => {
+            (n.child_by_field_name("left"), n.child_by_field_name("right"))
+        }
         (Language::Scala, "infix_expression" | "assignment_expression") => {
             (n.child_by_field_name("left"), n.child_by_field_name("right"))
         }
@@ -274,7 +282,7 @@ fn grown(n: Node<'_>, src: &str, language: Language, strings: &HashMap<String, u
 /// The name a statement declares, and the value it starts with.
 fn declared<'t>(n: Node<'t>, src: &str, language: Language) -> Option<(String, Node<'t>)> {
     let (name, value) = match (language, n.kind()) {
-        (Language::Dart, "initialized_variable_declaration") => {
+        (Language::Dart, "initialized_variable_declaration") | (Language::GDScript, "variable_statement") => {
             (n.child_by_field_name("name")?, n.child_by_field_name("value")?)
         }
         (Language::Scala, "val_definition" | "var_definition") => {
@@ -574,6 +582,12 @@ mod tests {
     #[test]
     fn a_nested_loop_is_named_in_each_language() {
         let cases = [
+            (
+                Language::GDScript,
+                "a.gd",
+                "func f(a, b):\n    for x in a:\n        for y in b:\n            print(x == y)\n",
+                "f",
+            ),
             (
                 Language::Dart,
                 "a.dart",

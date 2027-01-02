@@ -30,12 +30,14 @@ pub struct Project {
     /// Where measured runs keep the byte code of the Python modules they import. Without it every
     /// run compiles every module again, which a person who starts the program twice never sees.
     pub bytecode: Option<std::path::PathBuf>,
+    /// Godot logs and saves must stay outside both the checkout and the real user profile.
+    pub godot_data: Option<Arc<tempfile::TempDir>>,
 }
 
 impl Project {
     /// `root` is the project root (where `fast.toml` is), absolute.
     pub fn new(root: impl Into<std::path::PathBuf>, config: Config, langs: Vec<LangSetup>) -> Project {
-        Project { layout: Layout::new(root), config, langs, bytecode: None }
+        Project { layout: Layout::new(root), config, langs, bytecode: None, godot_data: None }
     }
 
     /// The setup that runs `language`.
@@ -73,6 +75,13 @@ impl Project {
     /// every language.
     pub fn tree_env(&self, tree: &Path) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> = Vec::new();
+        if let Some(dir) = &self.godot_data {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut key = DefaultHasher::new();
+            tree.hash(&mut key);
+            let data = dir.path().join(key.finish().to_string());
+            env.push(("XDG_DATA_HOME".into(), data.to_string_lossy().into_owned()));
+        }
         for lang in &self.langs {
             for (key, value) in lang.adapter.tree_env(tree, &lang.detection) {
                 set(&mut env, key, value);

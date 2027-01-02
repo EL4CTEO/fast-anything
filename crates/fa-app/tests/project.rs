@@ -476,3 +476,26 @@ fn a_file_only_the_project_has_is_named() {
     );
     assert!(program.ends_with("Set [checks].build in fast.toml to create it in the private copy."), "{program}");
 }
+
+#[test]
+fn godot_import_respects_the_command_boundary() {
+    let dir = tree(&[("game/project.godot", "config_version=5")]);
+    let argv = words("godot4 --path game --headless -- --path other");
+    let request = Request { argv: &argv, ..Request::default() };
+    let run = chosen(dir.path(), request);
+    assert_eq!(joined(&run.build), "godot4 --headless --path game --import");
+    assert_eq!(run.argv, Some(argv.clone()));
+    assert!(chosen(dir.path(), Request { no_infer: true, ..request }).build.is_none());
+    assert_eq!(joined(&chosen(dir.path(), Request { build: &words("make assets"), ..request }).build), "make assets");
+    for command in [
+        "godot --path game --import",
+        "godot --path game --editor",
+        "godot --path game/../game",
+        "godot --path",
+        "godot --path missing",
+        "other --path game",
+    ] {
+        let argv = words(command);
+        assert!(chosen(dir.path(), Request { argv: &argv, ..Request::default() }).build.is_none(), "{command}");
+    }
+}

@@ -3,6 +3,7 @@
 
 mod asked;
 pub mod blood;
+mod godot;
 mod jvm;
 #[cfg(any(windows, test))]
 pub mod native;
@@ -325,7 +326,7 @@ fn spent<'a>(seen: &Seen, resolve: impl Fn(&str) -> Option<&'a str>) -> BTreeMap
 
 /// Whether this module profiles `tool`, the program name of a workload without path or extension.
 pub fn covers(tool: &str, root: &Path) -> bool {
-    matches!(tool, "dart" | "bash" | "sh" | "scala" | "scala-cli" | "sbt")
+    matches!(tool, "godot" | "godot4" | "dart" | "bash" | "sh" | "scala" | "scala-cli" | "sbt")
         || lua(tool)
         // A compiled Scala program runs on `java`.
         || (tool == "java" && !jvm::sources(root).is_empty())
@@ -342,6 +343,9 @@ pub fn profile(
     envs: Vec<(String, String)>,
     limit: Duration,
 ) -> Result<Value> {
+    if matches!(tool, "godot" | "godot4") {
+        return godot::profile(argv, root, envs, limit);
+    }
     if matches!(tool, "java" | "scala" | "scala-cli" | "sbt") {
         return jvm::profile(argv, root, envs, limit);
     }

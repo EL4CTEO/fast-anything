@@ -101,7 +101,7 @@ pub const LANGUAGES: &[Language] = &[
     lang("d", "D", Level::Command, "d di", "dmd ldc2 gdc", ""),
     lang("odin", "Odin", Level::Command, "odin", "odin", ""),
     lang("pascal", "Pascal", Level::Command, "pas pp", "fpc", ""),
-    lang("gdscript", "GDScript", Level::Command, "gd", "godot godot4", ""),
+    lang("gdscript", "GDScript", Level::Complete, "gd", "godot godot4", "Godot 4 samples frames. Waits are inferred from dedicated functions. Run for several seconds."),
     lang("solidity", "Solidity", Level::Command, "sol", "solc solcjs", ""),
     lang("sql", "SQL", Level::Command, "sql", "sqlite3 node", ""),
     lang("css", "CSS", Level::Command, "css scss", "node", ""),
@@ -156,6 +156,7 @@ pub fn named(name: &str) -> Result<&'static Language> {
     let wanted = name.trim().to_lowercase();
     let id = match wanted.as_str() {
         "c++" => "cpp",
+        "godot" | "godot4" => "gdscript",
         "c#" => "csharp",
         "f#" => "fsharp",
         "objective-c" => "objectivec",
