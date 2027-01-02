@@ -110,7 +110,7 @@ Use `--config toml` for TOML settings. See [agents](docs/agents.md) and the [ski
 
 | Level | What you get | Languages |
 |---|---|---|
-| Complete | Function, line, cause and waits | Python, JavaScript, TypeScript, Go, Rust, C#, PowerShell, Shell |
+| Complete | Function, line, cause and waits | Python, JavaScript, TypeScript, Go, Rust, C#, PowerShell, Shell, GDScript |
 | Functions | The time of each function | Ruby, PHP, Java, Kotlin, C, C++, CUDA, Swift, R, Lua, Scala, Dart, Blood |
 | Command | Time and resources of the whole command | Everything else, such as Zig, Julia or SQL |
 

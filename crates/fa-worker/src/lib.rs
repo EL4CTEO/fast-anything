@@ -125,7 +125,7 @@ fn project(r: &Request) -> Result<Project> {
             .and_then(toml::Value::as_array_mut)
         {
             langs.retain(
-                |v| !matches!(v.as_str(),Some(name) if !matches!(name,"python"|"javascript"|"typescript"|"rust"|"c"|"cpp"|"csharp"|"go"|"ruby"|"php"|"powershell"|"java"|"r"|"swift"|"kotlin"|"vue"|"svelte"|"dart"|"scala"|"lua"|"shell"|"blood")),
+                |v| !matches!(v.as_str(),Some(name) if !matches!(name,"python"|"javascript"|"typescript"|"rust"|"c"|"cpp"|"csharp"|"go"|"ruby"|"php"|"powershell"|"java"|"r"|"swift"|"kotlin"|"vue"|"svelte"|"dart"|"scala"|"lua"|"gdscript"|"shell"|"blood")),
             );
         }
         Config::parse(&toml::to_string(&table)?)?
@@ -183,7 +183,13 @@ fn project(r: &Request) -> Result<Project> {
         || active.profile.is_some()
         || !(portable::deep(active) || portable::launcher(active))
     {
-        return Ok(Project::new(&r.state, cfg, Vec::new()));
+        let godot =
+            cfg!(target_os = "linux") && portable::argv(active).first().is_some_and(|p| fa_core::lang::is_godot(p));
+        let mut project = Project::new(&r.state, cfg, Vec::new());
+        if godot {
+            project.godot_data = Some(Arc::new(tempfile::tempdir()?));
+        }
+        return Ok(project);
     }
     let mut langs = Vec::new();
     let adapters: [Arc<dyn LanguageAdapter>; 2] =

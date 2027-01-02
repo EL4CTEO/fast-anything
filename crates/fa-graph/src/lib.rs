@@ -99,6 +99,7 @@ struct Parsers {
     dart: Option<Parser>,
     scala: Option<Parser>,
     lua: Option<Parser>,
+    gdscript: Option<Parser>,
     shell: Option<Parser>,
     blood: Option<Parser>,
 }
@@ -129,6 +130,7 @@ enum Grammar {
     Dart,
     Scala,
     Lua,
+    GDScript,
     Shell,
     Blood,
     /// A Vue or Svelte file: TypeScript once all but its scripts is blanked.
@@ -154,6 +156,7 @@ fn grammar_for(path: &str, language: Language) -> Grammar {
         Language::Dart => Grammar::Dart,
         Language::Scala => Grammar::Scala,
         Language::Lua => Grammar::Lua,
+        Language::GDScript => Grammar::GDScript,
         Language::Shell => Grammar::Shell,
         Language::Blood => Grammar::Blood,
         // A component file is parsed as TypeScript once everything but its scripts is blanked.
@@ -190,6 +193,7 @@ fn make_parser(g: Grammar) -> Option<Parser> {
         Grammar::Dart => tree_sitter_dart::LANGUAGE.into(),
         Grammar::Scala => tree_sitter_scala::LANGUAGE.into(),
         Grammar::Lua => tree_sitter_lua::LANGUAGE.into(),
+        Grammar::GDScript => tree_sitter_gdscript::LANGUAGE.into(),
         Grammar::Shell => tree_sitter_bash::LANGUAGE.into(),
         Grammar::Blood => fa_tree_sitter_blood::LANGUAGE.into(),
         Grammar::Component => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
@@ -221,6 +225,7 @@ fn parse(text: &str, g: Grammar) -> Option<Tree> {
             Grammar::Dart => &mut parsers.dart,
             Grammar::Scala => &mut parsers.scala,
             Grammar::Lua => &mut parsers.lua,
+            Grammar::GDScript => &mut parsers.gdscript,
             Grammar::Shell => &mut parsers.shell,
             Grammar::Blood => &mut parsers.blood,
             Grammar::Component => &mut parsers.typescript,
@@ -298,7 +303,7 @@ fn extract(root: Node<'_>, text: &str, language: Language) -> Extracted {
         Language::Swift => swift::extract(root, text),
         Language::Kotlin => kotlin::extract(root, text),
         Language::Vue | Language::Svelte => js::extract(root, text),
-        Language::Dart | Language::Scala | Language::Lua | Language::Shell | Language::Blood => {
+        Language::Dart | Language::Scala | Language::Lua | Language::GDScript | Language::Shell | Language::Blood => {
             light::extract(root, text, language)
         }
     }

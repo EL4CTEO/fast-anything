@@ -170,6 +170,7 @@ pub fn plant_bugs(text: &str, language: Language, symbol: &str, max: u32, seed: 
         | Language::Dart
         | Language::Scala
         | Language::Lua
+        | Language::GDScript
         | Language::Shell
         | Language::Blood => {
             return Vec::new();

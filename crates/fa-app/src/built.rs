@@ -13,6 +13,35 @@ fn parts(program: &str) -> Vec<&str> {
     program.split(['/', '\\']).filter(|part| !matches!(*part, "" | ".")).collect()
 }
 
+/// A fresh copy has neither imported resources nor Godot's class index.
+pub(crate) fn godot_import(root: &Path, argv: &[String]) -> Option<Vec<String>> {
+    let (program, args) = argv.split_first()?;
+    if !fa_core::lang::is_godot(program) {
+        return None;
+    }
+    let mut dir = ".";
+    let mut flags = args.iter().take_while(|s| !matches!(s.as_str(), "--" | "++"));
+    while let Some(flag) = flags.next() {
+        match flag.as_str() {
+            "--path" => dir = flags.next()?,
+            "--editor" | "-e" | "--import" | "--version" | "--help" | "--check-only" => return None,
+            _ => {}
+        }
+    }
+    let root = root.canonicalize().ok()?;
+    if Path::new(dir)
+        .components()
+        .any(|part| !matches!(part, std::path::Component::CurDir | std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let file = root.join(dir).join("project.godot");
+    if !file.is_file() || !file.canonicalize().ok()?.starts_with(&root) {
+        return None;
+    }
+    Some(vec![program.clone(), "--headless".into(), "--path".into(), dir.into(), "--import".into()])
+}
+
 /// The command that writes `target/release/app`. `target/` never enters a private copy, so the copy
 /// has to build the program, and a trial needs the build in any case.
 pub fn cargo_build(root: &Path, argv: &[String]) -> Option<Vec<String>> {

@@ -252,7 +252,7 @@ pub fn execution(root: &Path, request: &Request, init: bool) -> Result<Execution
     if !(by_script || argv.is_empty() || node) {
         let inferred = !no_infer && saved.as_ref().is_none_or(|s| s.check("build").is_none());
         if inferred && result.build.is_none() {
-            result.build = crate::built::cargo_build(root, &argv);
+            result.build = crate::built::godot_import(root, &argv).or_else(|| crate::built::cargo_build(root, &argv));
         }
         return Ok(result);
     }

@@ -49,6 +49,7 @@ tree-sitter-php = "0.26.0"
 tree-sitter-powershell = "0.26.6"
 tree-sitter-dart = "0.3.0"
 tree-sitter-scala = "0.26"
+tree-sitter-gdscript = "6.1.0"
 tree-sitter-lua = "0.5.0"
 tree-sitter-bash = "0.25.1"
 fa-tree-sitter-blood = { path = "crates/tree-sitter-blood" }

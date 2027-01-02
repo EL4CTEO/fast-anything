@@ -34,10 +34,10 @@ const JS_WORDS: [&str; 2] = ["process.execArgv", "NODE_OPTIONS"];
 const PYTHON_EXTENSIONS: [&str; 6] = ["py", "pyi", "pyw", "pyx", "pxd", "pxi"];
 const JS_EXTENSIONS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts"];
 /// Source languages that are neither Python nor JavaScript.
-const OTHER_CODE_EXTENSIONS: [&str; 35] = [
+const OTHER_CODE_EXTENSIONS: [&str; 36] = [
     "rs", "go", "c", "h", "cc", "cpp", "cxx", "hpp", "cs", "java", "kt", "kts", "scala", "rb", "php", "swift", "m",
-    "lua", "pl", "r", "hs", "ex", "exs", "erl", "dart", "blood", "zig", "nim", "jl", "clj", "ml", "fs", "vb", "sql",
-    "toml",
+    "gd", "lua", "pl", "r", "hs", "ex", "exs", "erl", "dart", "blood", "zig", "nim", "jl", "clj", "ml", "fs", "vb",
+    "sql", "toml",
 ];
 /// Files that describe or discuss code instead of running it.
 const DOC_EXTENSIONS: [&str; 6] = ["md", "markdown", "rst", "txt", "adoc", "org"];
