@@ -58,6 +58,12 @@ const LOAD_MOST: f64 = 3.0;
 /// The chance that unchanged code wins at least `wins` of `rounds` rounds: the upper tail of a
 /// binomial with success chance 1/3. 1.0 when `wins` is 0, 0.0 when `wins` exceeds `rounds`.
 pub fn win_chance(rounds: usize, wins: usize) -> f64 {
+    if wins == 0 {
+        return 1.0;
+    }
+    if wins > rounds {
+        return 0.0;
+    }
     let mut total = 0.0_f64;
     for k in wins..=rounds {
         // C(rounds, k) / 3^k * (2/3)^(rounds - k), built up factor by factor so nothing overflows
@@ -218,26 +224,45 @@ pub fn slowdown_settled(times: [&[f64]; 3], load: Option<&[Vec<f64>; 3]>, limit:
 /// The sides are not told apart, on purpose. 0.0 when there is too little to go on, or when load does
 /// not make runs slower.
 pub fn load_slope(times: [&[f64]; 3], load: [&[f64]; 3]) -> f64 {
-    let mut slopes: Vec<(f64, f64)> = Vec::new();
-    for round in 0..times[0].len() {
-        for (a, b) in [(0, 1), (0, 2), (1, 2)] {
-            let step = load[a][round] - load[b][round];
-            if step.abs() > LOAD_STEP {
-                slopes.push(((times[a][round].ln() - times[b][round].ln()) / step, step.abs()));
+    let rounds = times[0].len();
+    let finish = |slopes: &mut [(f64, f64)]| {
+        if slopes.len() < LOAD_PAIRS {
+            return 0.0;
+        }
+        slopes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let half = slopes.iter().map(|s| s.1).sum::<f64>() / 2.0;
+        let mut seen = 0.0;
+        let middle = slopes.iter().find(|s| {
+            seen += s.1;
+            seen >= half
+        });
+        middle.map_or(0.0, |s| s.0.clamp(0.0, LOAD_MOST))
+    };
+    if rounds <= 32 {
+        let mut buf = [(0.0_f64, 0.0_f64); 96];
+        let mut count = 0usize;
+        for round in 0..rounds {
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                let step = load[a][round] - load[b][round];
+                if step.abs() > LOAD_STEP {
+                    buf[count] = ((times[a][round].ln() - times[b][round].ln()) / step, step.abs());
+                    count += 1;
+                }
             }
         }
+        finish(&mut buf[..count])
+    } else {
+        let mut slopes: Vec<(f64, f64)> = Vec::new();
+        for round in 0..rounds {
+            for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+                let step = load[a][round] - load[b][round];
+                if step.abs() > LOAD_STEP {
+                    slopes.push(((times[a][round].ln() - times[b][round].ln()) / step, step.abs()));
+                }
+            }
+        }
+        finish(&mut slopes)
     }
-    if slopes.len() < LOAD_PAIRS {
-        return 0.0;
-    }
-    slopes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let half = slopes.iter().map(|s| s.1).sum::<f64>() / 2.0;
-    let mut seen = 0.0;
-    let middle = slopes.iter().find(|s| {
-        seen += s.1;
-        seen >= half
-    });
-    middle.map_or(0.0, |s| s.0.clamp(0.0, LOAD_MOST))
 }
 
 /// Count the rounds the candidate won. Run `i` of every side must come from round `i`. `load` holds,

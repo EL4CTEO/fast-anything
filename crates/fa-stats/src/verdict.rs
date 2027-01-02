@@ -3,15 +3,16 @@
 use crate::bootstrap::{RESAMPLES, bootstrap_ratio, mix, noise};
 use crate::describe::median;
 use fa_core::proof::Standing;
+use std::borrow::Cow;
 
 /// Fewest runs on a side before a verdict is attempted. Below this the answer is always "same, run
 /// more": three numbers cannot show their own spread.
 pub const MIN_RUNS: usize = 3;
 
 /// Added to the seed before the noise bootstrap, so it does not replay the main bootstrap's draws.
-const NOISE_SALT: u64 = 1;
+pub(crate) const NOISE_SALT: u64 = 1;
 /// Added to the seed before the main bootstrap, for the same reason.
-const RATIO_SALT: u64 = 2;
+pub(crate) const RATIO_SALT: u64 = 2;
 
 /// A timing verdict and the figures it rests on.
 ///
@@ -67,8 +68,13 @@ pub(crate) fn gain_ratio(min_gain: f64) -> f64 {
 }
 
 /// The usable timings of `xs`: finite and above zero. Anything else is a broken reading.
-fn usable_runs(xs: &[f64]) -> Vec<f64> {
-    xs.iter().copied().filter(|x| x.is_finite() && *x > 0.0).collect()
+/// Borrows `xs` directly without allocating when every reading is usable.
+fn usable_runs(xs: &[f64]) -> Cow<'_, [f64]> {
+    if xs.iter().all(|x| x.is_finite() && *x > 0.0) {
+        Cow::Borrowed(xs)
+    } else {
+        Cow::Owned(xs.iter().copied().filter(|x| x.is_finite() && *x > 0.0).collect())
+    }
 }
 
 /// Decide whether `candidate` is faster, slower or the same as `base`, from wall times in seconds.
@@ -143,8 +149,19 @@ pub fn decide(base: &[f64], candidate: &[f64], control: &[f64], min_gain: f64, s
 /// Median candidate peak memory over median base peak memory, when both sides have real readings
 /// (a median of zero means the platform did not measure it).
 fn memory_ratio(base: &[u64], candidate: &[u64]) -> Option<f64> {
-    let as_floats = |xs: &[u64]| xs.iter().map(|x| *x as f64).collect::<Vec<f64>>();
-    let (b, c) = (median(&as_floats(base)), median(&as_floats(candidate)));
+    let median_u64 = |xs: &[u64]| {
+        if xs.len() <= 32 {
+            let mut buf = [0.0_f64; 32];
+            for (slot, &v) in buf[..xs.len()].iter_mut().zip(xs) {
+                *slot = v as f64;
+            }
+            median(&buf[..xs.len()])
+        } else {
+            let floats: Vec<f64> = xs.iter().map(|x| *x as f64).collect();
+            median(&floats)
+        }
+    };
+    let (b, c) = (median_u64(base), median_u64(candidate));
     (b.is_finite() && c.is_finite() && b > 0.0 && c > 0.0).then_some(c / b)
 }
 
@@ -167,9 +184,22 @@ pub fn memory_decide(base: &[u64], candidate: &[u64], max_growth: f64) -> (f64, 
 /// session could end the other way. It never makes a growth acceptable: it tells "too much memory" from "could not tell".
 /// `original` are the peaks of every run of the original code, control included.
 pub fn memory_unsettled(original: &[u64], candidate: &[u64], max_growth: f64, seed: u64) -> bool {
-    let as_floats = |xs: &[u64]| xs.iter().map(|x| *x as f64).collect::<Vec<f64>>();
+    let ends = if original.len() <= 32 && candidate.len() <= 32 {
+        let mut a = [0.0_f64; 32];
+        let mut b = [0.0_f64; 32];
+        for (slot, &v) in a[..original.len()].iter_mut().zip(original) {
+            *slot = v as f64;
+        }
+        for (slot, &v) in b[..candidate.len()].iter_mut().zip(candidate) {
+            *slot = v as f64;
+        }
+        bootstrap_ratio(&a[..original.len()], &b[..candidate.len()], RESAMPLES, seed)
+    } else {
+        let a: Vec<f64> = original.iter().map(|x| *x as f64).collect();
+        let b: Vec<f64> = candidate.iter().map(|x| *x as f64).collect();
+        bootstrap_ratio(&a, &b, RESAMPLES, seed)
+    };
     // the interval is of original over candidate, so its high end is the smallest growth
-    let ends = bootstrap_ratio(&as_floats(original), &as_floats(candidate), RESAMPLES, seed);
     ends.is_known() && ends.high * (1.0 + max_growth) >= 1.0
 }
 

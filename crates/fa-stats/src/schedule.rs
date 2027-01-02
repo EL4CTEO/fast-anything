@@ -42,13 +42,21 @@ const SHUFFLE_SALT: u64 = 4;
 /// speed depends on the place in the round can favour a side by luck for a few rounds, which is
 /// why an early stop also checks [`varied_slots`].
 pub fn interleave_shuffled(rounds: u32, seed: u64) -> Vec<Side> {
-    let mut rng = fastrand::Rng::with_seed(mix(seed, SHUFFLE_SALT));
     let mut out = Vec::with_capacity(rounds as usize * 3);
+    interleave_shuffled_into(rounds, seed, &mut out);
+    out
+}
+
+/// Appends the shuffled order for `rounds` rounds into `out` without allocating when `out` already
+/// has enough capacity.
+pub(crate) fn interleave_shuffled_into(rounds: u32, seed: u64, out: &mut Vec<Side>) {
+    out.clear();
+    out.reserve(rounds as usize * 3);
+    let mut rng = fastrand::Rng::with_seed(mix(seed, SHUFFLE_SALT));
     for _ in 0..rounds {
         // a `u32` draw, so the order is the same on every platform
         out.extend(NAMINGS[rng.u32(..6) as usize]);
     }
-    out
 }
 /// True when no regular rhythm of the machine explains why the candidate got the places it did.
 ///
@@ -68,9 +76,30 @@ pub fn varied_slots(order: &[Side]) -> bool {
     if rounds < crate::EARLY_ROUNDS || !order.len().is_multiple_of(3) {
         return false;
     }
-    let places: Vec<usize> =
-        order.iter().enumerate().filter(|(_, side)| **side == Side::Candidate).map(|(i, _)| i).collect();
-    places.len() == rounds && !steady_beat(&places) && !repeats(&places)
+    let mut stack_places = [0usize; 128];
+    let mut heap_places = Vec::new();
+    let mut count = 0usize;
+    if rounds <= stack_places.len() {
+        for (i, side) in order.iter().enumerate() {
+            if *side == Side::Candidate {
+                if count >= rounds {
+                    return false;
+                }
+                stack_places[count] = i;
+                count += 1;
+            }
+        }
+    } else {
+        heap_places.reserve(rounds);
+        for (i, side) in order.iter().enumerate() {
+            if *side == Side::Candidate {
+                heap_places.push(i);
+            }
+        }
+        count = heap_places.len();
+    }
+    let places = if rounds <= stack_places.len() { &stack_places[..count] } else { &heap_places[..] };
+    count == rounds && !steady_beat(places) && !repeats(places)
 }
 
 /// Could one event per round, always `step` runs apart, have hit exactly these places? Run `p` is

@@ -10,7 +10,10 @@
 //!
 //! Nothing here runs a program. The same series and seed always give the same answer.
 
-use crate::{DEFAULT_SEED, EXTENSION_SALT, Side, decisive, interleave_shuffled, look, varied_slots};
+use crate::bootstrap::NOISE_FLOOR;
+use crate::schedule::interleave_shuffled_into;
+use crate::verdict::gain_ratio;
+use crate::{DEFAULT_SEED, EXTENSION_SALT, Side, decisive, look, varied_slots};
 use fa_core::{config::ProofConfig, proof::Standing};
 use std::{fmt, ops::Range};
 
@@ -152,15 +155,24 @@ fn splitmix(x: u64) -> u64 {
 }
 
 /// A cheap test that is true whenever [`decisive`] could say yes. It can only settle a session when
-/// every candidate run is clear of every original run, on one side, so anything else saves the two
-/// bootstrap runs `decisive` starts with. Exact, not an approximation: a unit test checks that
-/// `decisive` never answers where this says no.
-fn may_be_settled(base: &[f64], candidate: &[f64], control: &[f64]) -> bool {
+/// every candidate run is clear of every original run, on one side, by at least `NOISE_FLOOR` and
+/// `min_gain`, so anything else saves the two bootstrap runs `decisive` starts with. Exact, not an
+/// approximation: a unit test checks that `decisive` never answers where this says no.
+fn may_be_settled(base: &[f64], candidate: &[f64], control: &[f64], min_gain: f64) -> bool {
     let ends = |xs: &[f64]| xs.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
     let (base_lo, base_hi) = ends(base);
     let (control_lo, control_hi) = ends(control);
     let (candidate_lo, candidate_hi) = ends(candidate);
-    candidate_hi < base_lo.min(control_lo) || candidate_lo > base_hi.max(control_hi)
+    let min_bar = (1.0 + NOISE_FLOOR).max(gain_ratio(min_gain));
+    candidate_hi * min_bar < base_lo.min(control_lo) || candidate_lo > base_hi.max(control_hi) * (1.0 + NOISE_FLOOR)
+}
+
+/// Reusable per-worker buffers for replaying many sessions without per-session heap allocations.
+#[derive(Default)]
+struct SessionScratch {
+    sides: [Vec<f64>; 3],
+    load: [Vec<f64>; 3],
+    order: Vec<Side>,
 }
 
 /// What one replayed session ended with.
@@ -206,48 +218,73 @@ struct Outcome {
 ///
 /// `saved` is the true share of time the candidate saves: its times are the original's times
 /// multiplied by `1 - saved`, which is the same as dividing them by the speedup `1 / (1 - saved)`.
-fn replay_session(next: &mut impl FnMut() -> (f64, Option<f64>), saved: f64, policy: &Policy, seed: u64) -> Outcome {
+fn replay_session_with(
+    next: &mut impl FnMut() -> (f64, Option<f64>),
+    saved: f64,
+    policy: &Policy,
+    seed: u64,
+    scratch: &mut SessionScratch,
+) -> Outcome {
     let limit = policy.max_runs.clamp(policy.runs, 100);
     let order_seed = splitmix(seed ^ ORDER_SALT);
     let mut target = policy.runs;
-    let mut sides: [Vec<f64>; 3] = Default::default();
-    let mut load: [Vec<f64>; 3] = Default::default();
+    for side in &mut scratch.sides {
+        side.clear();
+    }
+    for side in &mut scratch.load {
+        side.clear();
+    }
+    let mut has_load = false;
     loop {
-        let done = sides[0].len();
+        let done = scratch.sides[0].len();
         let pass_seed = if done == 0 { order_seed } else { order_seed ^ EXTENSION_SALT };
         let remaining = target.saturating_sub(u32::try_from(done).unwrap_or(u32::MAX));
-        let order = interleave_shuffled(remaining, pass_seed);
-        for (i, side) in order.iter().enumerate() {
+        interleave_shuffled_into(remaining, pass_seed, &mut scratch.order);
+        for (i, &side) in scratch.order.iter().enumerate() {
             let (time, busy) = next();
             let (at, time) = match side {
                 Side::Base => (0, time),
                 Side::Candidate => (1, time * (1.0 - saved)),
                 Side::Control => (2, time),
             };
-            sides[at].push(time);
-            load[at].extend(busy);
-            let rounds = sides[0].len();
+            scratch.sides[at].push(time);
+            if let Some(b) = busy {
+                has_load = true;
+                scratch.load[at].push(b);
+            } else if has_load {
+                scratch.load[at].push(f64::NAN);
+            }
+            let rounds = scratch.sides[0].len();
             if policy.early_stop
                 && done == 0
                 && i % 3 == 2
                 && rounds < target as usize
-                && varied_slots(&order[..=i])
-                && may_be_settled(&sides[0], &sides[1], &sides[2])
-                && let Some(settled) = decisive(&sides[0], &sides[1], &sides[2], policy.min_gain, DEFAULT_SEED)
+                && varied_slots(&scratch.order[..=i])
+                && may_be_settled(&scratch.sides[0], &scratch.sides[1], &scratch.sides[2], policy.min_gain)
+                && let Some(settled) =
+                    decisive(&scratch.sides[0], &scratch.sides[1], &scratch.sides[2], policy.min_gain, DEFAULT_SEED)
             {
                 return Outcome { kept: settled.decision.standing == Standing::Faster, by_rounds: false, rounds };
             }
         }
-        let seen = look(&sides[0], &sides[1], &sides[2], Some(&load), policy.min_gain, DEFAULT_SEED);
+        let load_arg = has_load.then_some(&scratch.load);
+        let seen =
+            look(&scratch.sides[0], &scratch.sides[1], &scratch.sides[2], load_arg, policy.min_gain, DEFAULT_SEED);
         if !(target < limit && seen.worth_extending(policy.min_gain)) {
             return Outcome {
                 kept: seen.standing == Standing::Faster,
                 by_rounds: seen.by_rounds,
-                rounds: sides[0].len(),
+                rounds: scratch.sides[0].len(),
             };
         }
         target = limit;
     }
+}
+
+#[cfg(test)]
+fn replay_session(next: &mut impl FnMut() -> (f64, Option<f64>), saved: f64, policy: &Policy, seed: u64) -> Outcome {
+    let mut scratch = SessionScratch::default();
+    replay_session_with(next, saved, policy, seed, &mut scratch)
 }
 
 /// The part of the answer that depends only on the series and the policy.
@@ -282,6 +319,7 @@ impl Tally {
 fn tally(plan: &Plan<'_>, range: Range<usize>) -> [Tally; GAINS.len()] {
     let mut counts = [Tally::default(); GAINS.len()];
     let len = plan.times.len();
+    let mut scratch = SessionScratch::default();
     for index in range {
         // Every session has a seed of its own, so its run order is its own. The same session (start
         // and seed) is played at every gain, so the curve compares like with like and does not
@@ -295,7 +333,7 @@ fn tally(plan: &Plan<'_>, range: Range<usize>) -> [Tally; GAINS.len()] {
                 at += 1;
                 (plan.times[place], plan.load.map(|l| l[place]))
             };
-            let outcome = replay_session(&mut next, saved, &plan.policy, seed);
+            let outcome = replay_session_with(&mut next, saved, &plan.policy, seed, &mut scratch);
             slot.kept += u64::from(outcome.kept);
             slot.by_rounds += u64::from(outcome.by_rounds);
             slot.rounds += outcome.rounds as u64;
@@ -367,7 +405,7 @@ pub fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EARLY_ROUNDS, decide};
+    use crate::{EARLY_ROUNDS, decide, interleave_shuffled};
 
     /// A standard normal draw (Box-Muller).
     fn gauss(rng: &mut fastrand::Rng) -> f64 {
@@ -711,7 +749,7 @@ mod tests {
             let control = take(&mut rng, 1.0);
             if decisive(&base, &candidate, &control, 0.03, round).is_some() {
                 settled += 1;
-                assert!(may_be_settled(&base, &candidate, &control), "{base:?} {candidate:?} {control:?}");
+                assert!(may_be_settled(&base, &candidate, &control, 0.03), "{base:?} {candidate:?} {control:?}");
             }
         }
         // the property was exercised, not vacuous

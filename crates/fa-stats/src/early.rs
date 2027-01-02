@@ -26,7 +26,8 @@
 //! after every round from the fourth on adds at most `1/495 + 1/3003 + ...`, under 0.25%, to the
 //! chance of calling an unchanged program faster when its runs can be swapped.
 
-use crate::verdict::{Decision, decide, gain_ratio};
+use crate::bootstrap::{NOISE_FLOOR, RESAMPLES, bootstrap_ratio, mix, noise};
+use crate::verdict::{Decision, NOISE_SALT, RATIO_SALT, gain_ratio};
 
 /// The first round after which a session may be settled early.
 pub const EARLY_ROUNDS: usize = 4;
@@ -65,21 +66,71 @@ pub fn decisive(base: &[f64], candidate: &[f64], control: &[f64], min_gain: f64,
     if rounds < EARLY_ROUNDS || candidate.len() != rounds || control.len() != rounds {
         return None;
     }
-    let decision = decide(base, candidate, control, min_gain, seed);
-    if !decision.judged || decision.ignored_runs != 0 {
+    let ends = |xs: &[f64]| -> Option<(f64, f64)> {
+        let (mut lo, mut hi) = (f64::INFINITY, 0.0_f64);
+        for &x in xs {
+            if !x.is_finite() || x <= 0.0 {
+                return None;
+            }
+            if x < lo {
+                lo = x;
+            }
+            if x > hi {
+                hi = x;
+            }
+        }
+        Some((lo, hi))
+    };
+    let (base_lo, base_hi) = ends(base)?;
+    let (control_lo, control_hi) = ends(control)?;
+    let (candidate_lo, candidate_hi) = ends(candidate)?;
+    let (original_lo, original_hi) = (base_lo.min(control_lo), base_hi.max(control_hi));
+
+    // Exact necessary bound before running any bootstrap: `noise` is always at least `NOISE_FLOOR`,
+    // and `decisive` requires every candidate run to clear every original run by the full bar.
+    let min_gain_ratio = gain_ratio(min_gain);
+    let min_bar = (1.0 + NOISE_FLOOR).max(min_gain_ratio);
+    let could_be_faster = candidate_hi * min_bar < original_lo;
+    let could_be_slower = candidate_lo > original_hi * (1.0 + NOISE_FLOOR);
+    if !could_be_faster && !could_be_slower {
         return None;
     }
-    let ends = |xs: &[f64]| xs.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
-    let (base_lo, base_hi) = ends(base);
-    let (control_lo, control_hi) = ends(control);
-    let (candidate_lo, candidate_hi) = ends(candidate);
-    let (original_lo, original_hi) = (base_lo.min(control_lo), base_hi.max(control_hi));
-    let settled = match decision.standing {
-        Standing::Faster => candidate_hi * (1.0 + decision.noise).max(gain_ratio(min_gain)) < original_lo,
-        Standing::Slower => candidate_lo > original_hi * (1.0 + decision.noise),
-        Standing::Same => false,
+
+    // Compute the main ratio bootstrap first: when `ci` already rules out both Faster and Slower
+    // under `NOISE_FLOOR`, we skip the second (`noise`) bootstrap entirely.
+    let ci = bootstrap_ratio(base, candidate, RESAMPLES, mix(seed, RATIO_SALT));
+    if !ci.is_known() {
+        return None;
+    }
+    let max_slower = 1.0 / (1.0 + NOISE_FLOOR);
+    if (!could_be_faster || ci.low <= min_bar) && (!could_be_slower || ci.high >= max_slower) {
+        return None;
+    }
+
+    let measured_noise = noise(base, control, mix(seed, NOISE_SALT));
+    if measured_noise.is_nan() {
+        return None;
+    }
+    let faster_above = (1.0 + measured_noise).max(min_gain_ratio);
+    let slower_below = 1.0 / (1.0 + measured_noise);
+    let standing = if ci.low > faster_above && candidate_hi * faster_above < original_lo {
+        Standing::Faster
+    } else if ci.high < slower_below && candidate_lo > original_hi * (1.0 + measured_noise) {
+        Standing::Slower
+    } else {
+        return None;
     };
-    settled.then(|| Early { decision, chance: separation_chance(2 * rounds, rounds) })
+    let decision = Decision {
+        speedup: ci.mid,
+        ci_low: ci.low,
+        ci_high: ci.high,
+        noise: measured_noise,
+        standing,
+        more_runs_may_decide: false,
+        judged: true,
+        ignored_runs: 0,
+    };
+    Some(Early { decision, chance: separation_chance(2 * rounds, rounds) })
 }
 
 #[cfg(test)]
