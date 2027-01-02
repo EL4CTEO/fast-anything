@@ -13,8 +13,45 @@ use fa_core::protocol::{ProbeMode, ProbeSpec};
 use fa_core::{Progress, Project, Workload};
 use spool::{Record, Sample};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = <[u8; 8]>::try_from(&bytes[..8]).unwrap();
+            self.hash = (self.hash.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(Self::K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = <[u8; 4]>::try_from(&bytes[..4]).unwrap();
+            self.hash = (self.hash.rotate_left(5) ^ (u32::from_ne_bytes(chunk) as u64)).wrapping_mul(Self::K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.hash = (self.hash.rotate_left(5) ^ (b as u64)).wrapping_mul(Self::K);
+        }
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 /// How long the project's tests may run when `checks.timeout` does not say.
 const TEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -64,8 +101,10 @@ pub fn capture(project: &Project, opts: &CaptureOptions<'_>, progress: &dyn Prog
     progress.step(&format!("recording real calls of {} function(s)", opts.targets.len()));
 
     let mut targets: Vec<SymbolRef> = Vec::new();
+    let mut target_ids: FxHashSet<String> = FxHashSet::default();
     for target in opts.targets {
-        if !targets.iter().any(|t| t.id() == target.id()) {
+        let id = target.id();
+        if target_ids.insert(id) {
             targets.push(target.clone());
         }
     }
@@ -91,10 +130,10 @@ pub fn capture(project: &Project, opts: &CaptureOptions<'_>, progress: &dyn Prog
         std::fs::write(dir.join("stdout.hash"), digest)?;
     }
     let mut build_flags = fa_core::protocol::BuildFlags::new();
-    let mut calls_seen: HashMap<String, u64> = HashMap::new();
+    let mut calls_seen: FxHashMap<String, u64> = FxHashMap::default();
     for report in &ran.reports {
         for (id, flags) in &report.build_flags {
-            if !targets.iter().any(|target| target.id() == *id) {
+            if !target_ids.contains(id.as_str()) {
                 continue;
             }
             anyhow::ensure!(flags.len() <= 8 && flags.keys().all(|key| key.len() <= 32), "invalid build flags");
@@ -165,15 +204,21 @@ pub fn capture(project: &Project, opts: &CaptureOptions<'_>, progress: &dyn Prog
     let kept_in = dir.strip_prefix(project.layout.fast_dir()).unwrap_or(&dir);
     let mut info = CaptureInfo { dir: kept_in.to_string_lossy().replace('\\', "/"), tests_ok, targets: Vec::new() };
     let (mut visible, mut held_out): (Vec<Record>, Vec<Record>) = (Vec::new(), Vec::new());
+    let mut workload_by_target: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (i, c) in from_workload.iter().enumerate() {
+        workload_by_target.entry(c.target.as_str()).or_default().push(i);
+    }
+    let mut tests_by_target: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+    for (i, c) in from_tests.iter().enumerate() {
+        tests_by_target.entry(c.target.as_str()).or_default().push(i);
+    }
+    let limit = usize::try_from(config.capture.limit).unwrap_or(usize::MAX);
     for (n, target) in targets.iter().enumerate() {
         progress.tick(n as u64, targets.len() as u64);
         let id = target.id();
-        let mine = |cases: &[Record]| cases.iter().filter(|c| c.target == id).cloned().collect::<Vec<Record>>();
-        let kept = select(
-            &mine(&from_workload),
-            &mine(&from_tests),
-            usize::try_from(config.capture.limit).unwrap_or(usize::MAX),
-        );
+        let w_idx = workload_by_target.get(id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let t_idx = tests_by_target.get(id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+        let kept = select_indexed(&from_workload, w_idx, &from_tests, t_idx, limit);
         let unusable = u32::try_from(kept.unusable).unwrap_or(u32::MAX);
         let (seen, held) = split(kept.cases, config.proof.holdout.0, opts.seed, &id);
         let all = || seen.iter().chain(held.iter());
@@ -233,21 +278,36 @@ struct Kept<T> {
 }
 
 /// Picks the cases of one target to keep: see [`capture`], step 3. Only usable cases are kept.
+#[cfg(test)]
 fn select<T: Sample>(workload: &[T], tests: &[T], limit: usize) -> Kept<T> {
-    let unusable = workload.iter().chain(tests).filter(|c| !c.usable()).count();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut fresh = |cases: &[T], edge: bool| -> Vec<T> {
-        cases
-            .iter()
-            .filter(|c| c.usable() && (c.origin() == CaseOrigin::Edge) == edge)
-            .filter(|c| seen.insert(c.input_key()))
-            .cloned()
-            .collect()
+    let w_idx: Vec<usize> = (0..workload.len()).collect();
+    let t_idx: Vec<usize> = (0..tests.len()).collect();
+    select_indexed(workload, &w_idx, tests, &t_idx, limit)
+}
+
+/// Indexed variant of [`select`] used by [`capture`] to avoid scanning all records per target.
+fn select_indexed<T: Sample>(workload: &[T], w_idx: &[usize], tests: &[T], t_idx: &[usize], limit: usize) -> Kept<T> {
+    let unusable =
+        w_idx.iter().map(|&i| &workload[i]).chain(t_idx.iter().map(|&i| &tests[i])).filter(|c| !c.usable()).count();
+    let mut seen: FxHashSet<T::Key> = FxHashSet::default();
+    let mut fresh = |source: &[T], idx: &[usize], edge: bool| -> Vec<T> {
+        let mut out = Vec::new();
+        for &i in idx {
+            let c = &source[i];
+            if c.usable()
+                && (c.origin() == CaseOrigin::Edge) == edge
+                && let Some(key) = c.input_key()
+                && seen.insert(key)
+            {
+                out.push(c.clone());
+            }
+        }
+        out
     };
-    let recorded = fresh(workload, false);
-    let tested = fresh(tests, false);
-    let mut edges = fresh(workload, true);
-    edges.extend(fresh(tests, true));
+    let recorded = fresh(workload, w_idx, false);
+    let tested = fresh(tests, t_idx, false);
+    let mut edges = fresh(workload, w_idx, true);
+    edges.extend(fresh(tests, t_idx, true));
 
     let (take_recorded, take_tested) = quota(recorded.len(), tested.len(), limit);
     let mut cases = Vec::new();
@@ -282,10 +342,23 @@ fn spread<T>(items: Vec<T>, take: usize) -> Vec<T> {
     if len <= take {
         return items;
     }
+    if take == 0 {
+        return Vec::new();
+    }
     let mut chosen: Vec<usize> = (0..take).map(|i| i * len / take).collect();
     chosen.dedup();
-    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    chosen.into_iter().filter_map(|i| slots[i].take()).collect()
+    let mut out = Vec::with_capacity(chosen.len());
+    let mut next_chosen = 0;
+    for (i, item) in items.into_iter().enumerate() {
+        if chosen[next_chosen] == i {
+            out.push(item);
+            next_chosen += 1;
+            if next_chosen == chosen.len() {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// How many of `n` usable cases are held out.

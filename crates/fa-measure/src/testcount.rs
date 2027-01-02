@@ -9,6 +9,7 @@
 //! of passing tests leave this module.
 
 use regex::{Captures, Regex};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Most bytes of one stream that are read. Summaries are printed last, so the end is what counts.
@@ -68,16 +69,24 @@ pub(crate) fn read(streams: [(&str, bool); 2]) -> Option<TestCount> {
     let mut found = None;
     for (text, truncated) in streams {
         let (text, whole) = window(text, truncated);
-        let node = node(&text);
+        if text.is_empty() {
+            continue;
+        }
+        let markers = scan_markers(&text);
+        let node = if markers.node_tests && markers.node_dur { node(&text) } else { Seen::Nothing };
         // node's TAP reporter also prints a plan; its own block counts nested tests, so it wins.
-        let tap = if node == Seen::Nothing { tap(&text, whole) } else { Seen::Nothing };
+        let tap = if node == Seen::Nothing && markers.tap { tap(&text, whole) } else { Seen::Nothing };
+        let cargo = if markers.cargo_res { cargo(&text, whole, markers.cargo_run) } else { Seen::Nothing };
+        let pytest = if markers.pytest { pytest(&text) } else { Seen::Nothing };
+        let unittest = if markers.unittest { unittest(&text) } else { Seen::Nothing };
+        let jest = if markers.jest_suites && markers.jest_snap { jest(&text) } else { Seen::Nothing };
         for (runner, seen) in [
             ("node:test", node),
             ("TAP", tap),
-            ("cargo test", cargo(&text, whole)),
-            ("pytest", pytest(&text)),
-            ("unittest", unittest(&text)),
-            ("Jest", jest(&text)),
+            ("cargo test", cargo),
+            ("pytest", pytest),
+            ("unittest", unittest),
+            ("Jest", jest),
         ] {
             match seen {
                 Seen::Nothing => {}
@@ -113,6 +122,19 @@ pub fn shortfall(baseline: Option<TestCount>, trial: Option<TestCount>) -> Optio
     }
 }
 
+/// Fast path for trimming trailing whitespace and taking the segment after any last `\r`.
+#[inline]
+fn clean_line(line: &str) -> &str {
+    let trimmed = match line.as_bytes().last() {
+        Some(&b) if (0x21..0x80).contains(&b) => line,
+        _ => line.trim_end(),
+    };
+    match trimmed.as_bytes().iter().rposition(|&b| b == b'\r') {
+        Some(i) => &trimmed[i + 1..],
+        None => trimmed,
+    }
+}
+
 /// The last [`SCAN_BYTES`] of `text` as clean lines (no escape sequences, no trailing blanks, only
 /// what follows the last carriage return), and whether that is the whole stream. A first line
 /// that may be cut is dropped.
@@ -123,13 +145,98 @@ fn window(text: &str, truncated: bool) -> (String, bool) {
     }
     let whole = start == 0 && !truncated;
     let tail = if whole { text } else { text[start..].split_once('\n').map_or("", |(_, rest)| rest) };
-    let clean = ANSI.replace_all(tail, "");
+    let clean = if tail.as_bytes().contains(&0x1b) { ANSI.replace_all(tail, "") } else { Cow::Borrowed(tail) };
     let mut lines = String::with_capacity(clean.len() + 1);
     for line in clean.lines() {
-        lines.push_str(line.trim_end().rsplit('\r').next().unwrap_or_default());
+        lines.push_str(clean_line(line));
         lines.push('\n');
     }
     (lines, whole)
+}
+
+#[derive(Default)]
+struct Markers {
+    node_tests: bool,
+    node_dur: bool,
+    tap: bool,
+    cargo_run: bool,
+    cargo_res: bool,
+    pytest: bool,
+    unittest: bool,
+    jest_suites: bool,
+    jest_snap: bool,
+}
+
+/// Single line-start scan checking exact necessary prefixes for all 6 runner formats.
+/// Non-summary lines (usually >99% of output) are rejected on byte 0.
+fn scan_markers(text: &str) -> Markers {
+    let mut m = Markers::default();
+    for line in text.lines() {
+        let Some(&first) = line.as_bytes().first() else { continue };
+        match first {
+            b'#' => {
+                if !m.node_tests && line.starts_with("# tests ") {
+                    m.node_tests = true;
+                } else if !m.node_dur && line.starts_with("# duration_ms ") {
+                    m.node_dur = true;
+                }
+            }
+            0xe2 if !m.node_tests || !m.node_dur => {
+                if line.starts_with("ℹ tests ") {
+                    m.node_tests = true;
+                } else if line.starts_with("ℹ duration_ms ") {
+                    m.node_dur = true;
+                }
+            }
+            b'1' if !m.tap && line.starts_with("1..") => m.tap = true,
+            b'r' if !m.cargo_run && line.starts_with("running ") => m.cargo_run = true,
+            b't' if !m.cargo_res && line.starts_with("test result: ") => m.cargo_res = true,
+            b'R' if !m.unittest && line.starts_with("Ran ") => m.unittest = true,
+            b'T' if !m.jest_suites && line.starts_with("Test Suites: ") => m.jest_suites = true,
+            b'S' if !m.jest_snap && line.starts_with("Snapshots: ") => m.jest_snap = true,
+            b'=' | b'0'..=b'9' | b'n' if !m.pytest => {
+                if line.starts_with("no tests ran in ") || (line.contains(" in ") && has_pytest_item_line(line)) {
+                    m.pytest = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+fn has_pytest_item_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    for (pos, _) in line.match_indices(" in ") {
+        let mut end = pos;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+            start -= 1;
+        }
+        if matches!(
+            &bytes[start..end],
+            b"passed"
+                | b"failed"
+                | b"skipped"
+                | b"deselected"
+                | b"xfailed"
+                | b"xpassed"
+                | b"warning"
+                | b"warnings"
+                | b"error"
+                | b"errors"
+                | b"rerun"
+                | b"reruns"
+                | b"retried"
+                | b"ran"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 fn num(c: &Captures<'_>, group: usize) -> Option<u64> {
@@ -174,10 +281,19 @@ fn tap(text: &str, whole: bool) -> Seen {
     }
 }
 
-fn cargo(text: &str, whole: bool) -> Seen {
+fn cargo(text: &str, whole: bool, has_running: bool) -> Seen {
     // A sum over every suite is only right when no suite was cut off.
     let (mut running, mut suites, mut total, mut sound) = (None, 0_u32, 0_u64, whole);
-    for c in CARGO.captures_iter(text) {
+    for line in text.lines() {
+        let candidate = if has_running {
+            line.starts_with("running ") || line.starts_with("test result: ")
+        } else {
+            line.starts_with("test result: ")
+        };
+        if !candidate {
+            continue;
+        }
+        let Some(c) = CARGO.captures(line) else { continue };
         if c.get(1).is_some() {
             sound &= running.is_none();
             running = num(&c, 1);
@@ -555,5 +671,18 @@ Time:        1.2 s
         assert!(dropped.contains("12") && dropped.contains('9'), "{dropped}");
         assert!(shortfall(Some(12), None).is_some_and(|s| s.contains("missing or unclear")));
         assert!(shortfall(Some(0), None).is_some());
+    }
+
+    #[test]
+    fn window_skips_ansi_on_plain_text_and_strips_csi_osc_and_cr() {
+        let raw = "\x1b[32mhello\x1b[0m \x1b]8;;https://example.com\x07link\x1b]0;é\x1b\\  \r\n\
+                   progress 10%\rprogress 50%\rprogress 100%   \n\
+                   trailing\u{00a0}\n";
+        let (clean, whole) = window(raw, false);
+        assert!(whole);
+        assert_eq!(clean, "hello link\nprogress 100%\ntrailing\n");
+        let (plain_clean, plain_whole) = window("line one\r\nline two   \n", false);
+        assert!(plain_whole);
+        assert_eq!(plain_clean, "line one\nline two\n");
     }
 }

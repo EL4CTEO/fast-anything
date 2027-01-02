@@ -2,15 +2,164 @@
 //! and turn what the probes wrote into one [`Profile`].
 
 use crate::run::{self, Hygiene, RunSpec};
-use fa_core::graph::{Graph, SymbolRef};
+use fa_core::graph::{FileIndex, Graph, Symbol, SymbolRef};
 use fa_core::profile::{
     AllocStat, CleanUsage, Edge, FunctionStat, ImportStat, IoGroup, IoKind, Origin, Profile, RunSample, Stack, TestStat,
 };
 use fa_core::protocol::{ProbeMode, ProbeReport, ProbeSpec};
 use fa_core::{Language, Progress, Project, Workload};
 use fa_sys::proc::Io;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
+
+/// Fast non-cryptographic hasher for internal profile-assembly maps.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = <[u8; 8]>::try_from(&bytes[..8]).unwrap();
+            self.add(u64::from_ne_bytes(chunk));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = <[u8; 4]>::try_from(&bytes[..4]).unwrap();
+            self.add(u32::from_ne_bytes(chunk) as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk = <[u8; 2]>::try_from(&bytes[..2]).unwrap();
+            self.add(u16::from_ne_bytes(chunk) as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
+
+#[inline]
+fn fx_u64(key: u64) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u64(key);
+    h.finish()
+}
+
+#[inline]
+fn norm_path_cow(path: &str) -> Cow<'_, str> {
+    if path.contains('\\') {
+        Cow::Owned(fa_core::norm_path(path))
+    } else {
+        Cow::Borrowed(path.strip_prefix("./").unwrap_or(path))
+    }
+}
+
+/// Compact single-or-multi index bucket used to avoid cloning keys (`Vec<u32>`, `String`) on hits.
+#[derive(Clone, Copy)]
+enum IndexSlot {
+    One(usize),
+    Many(usize),
+}
+
+/// Pre-indexed view of [`Graph`] for O(1) file/symbol lookup and span-sorted enclosing lookup.
+struct FileLookup<'g> {
+    file: &'g FileIndex,
+    by_name: FxHashMap<&'g str, &'g Symbol>,
+    name_count: FxHashMap<&'g str, u32>,
+    /// Callable symbols sorted stably by `s.lines()` ascending so the first match equals
+    /// `Graph::enclosing`.
+    spans: Vec<&'g Symbol>,
+}
+
+struct GraphLookup<'g> {
+    files: FxHashMap<&'g str, FileLookup<'g>>,
+}
+
+impl<'g> GraphLookup<'g> {
+    fn new(graph: &'g Graph) -> Self {
+        let mut files = FxHashMap::with_capacity_and_hasher(graph.files.len(), Default::default());
+        for file in &graph.files {
+            files.entry(file.path.as_str()).or_insert_with(|| {
+                let mut by_name: FxHashMap<&'g str, &'g Symbol> =
+                    FxHashMap::with_capacity_and_hasher(file.symbols.len(), Default::default());
+                let mut name_count: FxHashMap<&'g str, u32> =
+                    FxHashMap::with_capacity_and_hasher(file.symbols.len(), Default::default());
+                let mut spans: Vec<&'g Symbol> = Vec::new();
+                for sym in &file.symbols {
+                    by_name.entry(sym.name.as_str()).or_insert(sym);
+                    *name_count.entry(sym.name.as_str()).or_insert(0) += 1;
+                    if sym.is_callable() {
+                        spans.push(sym);
+                    }
+                }
+                spans.sort_by_key(|s| s.lines());
+                FileLookup { file, by_name, name_count, spans }
+            });
+        }
+        Self { files }
+    }
+
+    #[inline]
+    fn file(&self, path: &str) -> Option<&FileLookup<'g>> {
+        self.files.get(path)
+    }
+
+    #[inline]
+    fn find_parts(&self, file: &str, name: &str) -> Option<(&'g FileIndex, &'g Symbol)> {
+        let entry = self.files.get(file)?;
+        let &sym = entry.by_name.get(name)?;
+        Some((entry.file, sym))
+    }
+
+    #[inline]
+    fn enclosing(&self, file: &str, line: u32) -> Option<&'g Symbol> {
+        let entry = self.files.get(file)?;
+        entry.spans.iter().copied().find(|s| s.line <= line && line <= s.end_line)
+    }
+}
 
 /// The pseudo function the probes use to account for their own work.
 const PROBE_FILE: &str = "<fast-anything>";
@@ -306,10 +455,15 @@ fn git_state(tree: &Path) -> (Option<String>, bool) {
 /// The project functions with the most total time that are callable symbols of the graph (all of
 /// them when there is no graph), at most `top`.
 fn census_targets(profile: &Profile, graph: Option<&Graph>, top: usize) -> Vec<SymbolRef> {
+    let lookup = graph.map(GraphLookup::new);
     profile
         .project_functions()
         .into_iter()
-        .filter(|f| graph.is_none_or(|g| g.find(&f.symbol.id()).is_some_and(|(_, symbol)| symbol.is_callable())))
+        .filter(|f| {
+            lookup
+                .as_ref()
+                .is_none_or(|g| g.find_parts(&f.symbol.file, &f.symbol.name).is_some_and(|(_, sym)| sym.is_callable()))
+        })
         .take(top)
         .map(|f| f.symbol.clone())
         .collect()
@@ -320,29 +474,28 @@ fn census_targets(profile: &Profile, graph: Option<&Graph>, top: usize) -> Vec<S
 /// A source match is only a request to count calls, never runtime evidence.
 fn memory_targets(profile: &Profile, reports: &[ProbeReport], graph: Option<&Graph>, spare: usize) -> Vec<SymbolRef> {
     let Some(graph) = graph else { return Vec::new() };
-    let observed: HashSet<_> = reports
+    let lookup = GraphLookup::new(graph);
+    let observed: FxHashSet<Cow<'_, str>> = reports
         .iter()
         .flat_map(|report| {
             let files = report.functions.iter().filter(|f| f.project).map(|f| f.file.as_str());
             let imports = report.imports.iter().filter(|i| i.project).filter_map(|i| i.file.as_deref());
-            files.chain(imports).map(fa_core::norm_path)
+            files.chain(imports).map(norm_path_cow)
         })
         .collect();
-    let sampled: HashSet<_> = profile
+    let sampled: FxHashSet<(&str, &str)> = profile
         .functions
         .iter()
         .filter(|f| f.origin == Origin::Project)
         .map(|f| (f.symbol.file.as_str(), f.symbol.name.as_str()))
         .collect();
     let mut ranked = BTreeSet::new();
-    for file in graph.files.iter().filter(|f| f.parse_errors == 0 && observed.contains(&f.path)) {
-        let mut names = HashMap::new();
-        for symbol in &file.symbols {
-            *names.entry(symbol.name.as_str()).or_insert(0_u32) += 1;
-        }
+    for file in graph.files.iter().filter(|f| f.parse_errors == 0 && observed.contains(f.path.as_str())) {
+        let name_counts = lookup.file(&file.path).map(|fl| &fl.name_count);
         for symbol in &file.symbols {
             let key = (file.path.as_str(), symbol.name.as_str());
-            if !symbol.is_callable() || symbol.line == 0 || names[key.1] != 1 || sampled.contains(&key) {
+            let unique = name_counts.and_then(|m| m.get(symbol.name.as_str()).copied()).is_some_and(|c| c == 1);
+            if !symbol.is_callable() || symbol.line == 0 || !unique || sampled.contains(&key) {
                 continue;
             }
             let priority = symbol
@@ -368,23 +521,32 @@ fn memory_targets(profile: &Profile, reports: &[ProbeReport], graph: Option<&Gra
 /// Count only exact, positive hits from the requested targets. Leave both
 /// timing and input diversity unknown. No sample or edge is synthesized.
 fn include_confirmed_calls(profile: &mut Profile, reports: &[ProbeReport], targets: Vec<SymbolRef>) {
+    if targets.is_empty() {
+        return;
+    }
+    let mut counts: FxHashMap<(Cow<'_, str>, &str, u32), u64> = FxHashMap::default();
+    for report in reports {
+        for f in &report.functions {
+            if f.project
+                && let Some(calls) = f.calls
+            {
+                let entry = counts.entry((norm_path_cow(&f.file), f.name.as_str(), f.line)).or_default();
+                *entry = entry.saturating_add(calls);
+            }
+        }
+    }
+    let mut existing: FxHashSet<String> =
+        profile.functions.iter().filter(|f| f.origin == Origin::Project).map(|f| f.symbol.id()).collect();
     for symbol in targets {
-        let count = reports
-            .iter()
-            .flat_map(|r| &r.functions)
-            .filter(|f| {
-                f.project
-                    && f.name == symbol.name
-                    && f.line == symbol.line
-                    && fa_core::norm_path(&f.file) == symbol.file
-            })
-            .filter_map(|f| f.calls)
-            .fold(0_u64, u64::saturating_add);
-        if count > 0 && profile.function(&symbol.id()).is_none() {
+        let count = {
+            let key = (Cow::Borrowed(symbol.file.as_str()), symbol.name.as_str(), symbol.line);
+            counts.get(&key).copied()
+        };
+        if count.is_some_and(|c| c > 0) && existing.insert(symbol.id()) {
             profile.functions.push(FunctionStat {
                 symbol,
                 origin: Origin::Project,
-                calls: Some(count),
+                calls: count,
                 ..FunctionStat::default()
             });
         }
@@ -407,7 +569,15 @@ fn include_confirmed_calls(profile: &mut Profile, reports: &[ProbeReport], targe
 ///   edges, and out of the run's wall time (never below the clean wall time).
 /// - Stacks are merged when identical, heaviest first, at most 2,000.
 pub fn assemble(reports: &[ProbeReport], census: &[ProbeReport], graph: Option<&Graph>, meta: ProfileMeta) -> Profile {
-    let mut merge = Merge { graph, ..Merge::default() };
+    let mut merge = Merge::new(graph);
+    if let Some(first) = reports.first() {
+        merge.functions.reserve(first.functions.len());
+        merge.fn_index.reserve(first.functions.len());
+        merge.edges.reserve(first.edges.len());
+        merge.edge_index.reserve(first.edges.len());
+        merge.stacks.reserve(first.stacks.len().min(4096));
+        merge.stack_index.reserve(first.stacks.len().min(4096));
+    }
     for report in reports {
         merge.report(report);
     }
@@ -417,62 +587,166 @@ pub fn assemble(reports: &[ProbeReport], census: &[ProbeReport], graph: Option<&
     merge.finish(reports, census, meta)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum FnKey {
-    /// Project code: file and name.
-    Project(String, String),
-    /// Anything else: file, line and name.
-    Other(String, u32, String),
+#[inline]
+fn hash_pair_str(a: &str, b: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(a.as_bytes());
+    h.write_u8(0xff);
+    h.write(b.as_bytes());
+    h.finish()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct IoKey {
-    kind: IoKind,
-    key: String,
-    file: Option<String>,
-    name: Option<String>,
-    line: Option<u32>,
+#[inline]
+fn hash_fn_other(file: &str, line: u32, name: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u8(1);
+    h.write(file.as_bytes());
+    h.write_u8(0xff);
+    h.write_u32(line);
+    h.write(name.as_bytes());
+    h.finish()
+}
+
+#[inline]
+fn hash_io_key(kind: IoKind, key: &str, file: Option<&str>, name: Option<&str>, line: Option<u32>) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_u8(kind as u8);
+    h.write(key.as_bytes());
+    match file {
+        Some(f) => {
+            h.write_u8(1);
+            h.write(f.as_bytes());
+        }
+        None => h.write_u8(0),
+    }
+    match name {
+        Some(n) => {
+            h.write_u8(1);
+            h.write(n.as_bytes());
+        }
+        None => h.write_u8(0),
+    }
+    h.write_u32(line.unwrap_or(u32::MAX));
+    h.finish()
+}
+
+#[inline]
+fn hash_str(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    h.write(s.as_bytes());
+    h.finish()
+}
+
+#[inline]
+fn hash_frames(frames: &[u32]) -> u64 {
+    let mut h = FxHasher::default();
+    h.write_usize(frames.len());
+    let mut chunks = frames.chunks_exact(2);
+    for pair in &mut chunks {
+        h.write_u64(((pair[0] as u64) << 32) | (pair[1] as u64));
+    }
+    if let Some(&last) = chunks.remainder().first() {
+        h.write_u32(last);
+    }
+    h.finish()
+}
+
+#[inline]
+fn edge_key(caller: u32, callee: u32) -> u64 {
+    ((caller as u64) << 32) | (callee as u64)
+}
+
+#[inline]
+fn find_project_fn(functions: &[FunctionStat], bucket: IndexSlot, file: &str, name: &str) -> Option<usize> {
+    let check = |at: usize| {
+        let f = &functions[at];
+        f.origin == Origin::Project && f.symbol.file == file && f.symbol.name == name
+    };
+    match bucket {
+        IndexSlot::One(at) => check(at).then_some(at),
+        IndexSlot::Many(start) => (start..functions.len()).find(|&at| check(at)),
+    }
+}
+
+#[inline]
+fn find_other_fn(functions: &[FunctionStat], bucket: IndexSlot, file: &str, line: u32, name: &str) -> Option<usize> {
+    let check = |at: usize| {
+        let f = &functions[at];
+        f.origin != Origin::Project && f.symbol.file == file && f.symbol.line == line && f.symbol.name == name
+    };
+    match bucket {
+        IndexSlot::One(at) => check(at).then_some(at),
+        IndexSlot::Many(start) => (start..functions.len()).find(|&at| check(at)),
+    }
+}
+
+#[inline]
+fn insert_slot(map: &mut FxHashMap<u64, IndexSlot>, hash: u64, at: usize) {
+    match map.entry(fx_u64(hash)) {
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(IndexSlot::One(at));
+        }
+        std::collections::hash_map::Entry::Occupied(mut o) => {
+            if let IndexSlot::One(first) = *o.get() {
+                *o.get_mut() = IndexSlot::Many(first.min(at));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct Merge<'g> {
-    graph: Option<&'g Graph>,
+    graph: Option<GraphLookup<'g>>,
     functions: Vec<FunctionStat>,
-    index: HashMap<FnKey, usize>,
+    fn_index: FxHashMap<u64, IndexSlot>,
     edges: Vec<Edge>,
-    edge_index: HashMap<(u32, u32), usize>,
+    edge_index: FxHashMap<u64, usize>,
     stacks: Vec<Stack>,
-    stack_index: HashMap<Vec<u32>, usize>,
+    stack_index: FxHashMap<u64, IndexSlot>,
     io: Vec<IoGroup>,
-    io_index: HashMap<IoKey, usize>,
+    io_index: FxHashMap<u64, IndexSlot>,
     imports: Vec<ImportStat>,
-    import_index: HashMap<String, usize>,
+    import_index: FxHashMap<u64, IndexSlot>,
     allocs: Vec<AllocStat>,
-    alloc_index: HashMap<(String, String), usize>,
+    alloc_index: FxHashMap<u64, IndexSlot>,
     tests: Vec<TestStat>,
-    test_index: HashMap<String, usize>,
+    test_index: FxHashMap<u64, IndexSlot>,
     /// What the counting run saw: per function, calls and distinct argument sets.
-    counted: HashMap<usize, (Option<u64>, Option<u64>)>,
-    counted_edges: HashMap<usize, Option<u64>>,
+    counted: FxHashMap<usize, (Option<u64>, Option<u64>)>,
+    counted_edges: FxHashMap<usize, Option<u64>>,
+    /// Reusable per-report scratch buffers for `own_total` / `borrowed_total` (zero alloc per report).
+    own_total: Vec<f64>,
+    borrowed_total: Vec<f64>,
+    total_stamp: Vec<u32>,
+    total_gen: u32,
+    total_touched: Vec<usize>,
+    scratch_frames: Vec<u32>,
     probe_self_s: f64,
 }
 
-impl Merge<'_> {
+impl<'g> Merge<'g> {
+    fn new(graph: Option<&'g Graph>) -> Self {
+        Self { graph: graph.map(GraphLookup::new), ..Self::default() }
+    }
+
     /// The name and definition line the code map gives to a place in a file: its own name when the
     /// map knows it, else the symbol that encloses the line, else what the probe said. Module-level
     /// code is never given another name: the probe puts it at line 1, where a function may start.
     /// The last value tells that the name is another function's.
-    fn resolve(&self, file: &str, name: &str, line: u32) -> (String, u32, bool) {
-        let Some(graph) = self.graph else { return (name.to_string(), line, false) };
-        if let Some(known) = graph.file(file).and_then(|f| f.symbols.iter().find(|s| s.name == name)) {
-            return (name.to_string(), known.line, false);
+    fn resolve<'a>(&self, file: &str, name: &'a str, line: u32) -> (Cow<'a, str>, u32, bool)
+    where
+        'g: 'a,
+    {
+        let Some(graph) = self.graph.as_ref() else { return (Cow::Borrowed(name), line, false) };
+        if let Some((_, known)) = graph.find_parts(file, name) {
+            return (Cow::Borrowed(name), known.line, false);
         }
         if name.starts_with("<module") || name == "(module)" {
-            return (name.to_string(), line, false);
+            return (Cow::Borrowed(name), line, false);
         }
         match graph.enclosing(file, line) {
-            Some(symbol) => (symbol.name.clone(), symbol.line, true),
-            None => (name.to_string(), line, false),
+            Some(symbol) => (Cow::Borrowed(symbol.name.as_str()), symbol.line, true),
+            None => (Cow::Borrowed(name), line, false),
         }
     }
 
@@ -482,66 +756,107 @@ impl Merge<'_> {
         if f.file == PROBE_FILE && f.name == PROBE_NAME {
             return None;
         }
-        let mut borrowed = false;
-        let (key, symbol, origin) = if f.project {
-            let file = fa_core::norm_path(&f.file);
-            let (name, line, renamed) = self.resolve(&file, &f.name, f.line);
-            borrowed = renamed;
-            (FnKey::Project(file.clone(), name.clone()), SymbolRef { file, name, line }, Origin::Project)
+        if f.project {
+            let file = norm_path_cow(&f.file);
+            let (name, line, borrowed) = self.resolve(&file, &f.name, f.line);
+            let h = hash_pair_str(&file, &name);
+            if let Some(&slot) = self.fn_index.get(&fx_u64(h))
+                && let Some(at) = find_project_fn(&self.functions, slot, &file, &name)
+            {
+                return Some((at, borrowed));
+            }
+            if !add {
+                return None;
+            }
+            let at = self.functions.len();
+            self.functions.push(FunctionStat {
+                symbol: SymbolRef { file: file.into_owned(), name: name.into_owned(), line },
+                origin: Origin::Project,
+                ..FunctionStat::default()
+            });
+            insert_slot(&mut self.fn_index, h, at);
+            Some((at, borrowed))
         } else {
+            let h = hash_fn_other(&f.file, f.line, &f.name);
+            if let Some(&slot) = self.fn_index.get(&fx_u64(h))
+                && let Some(at) = find_other_fn(&self.functions, slot, &f.file, f.line, &f.name)
+            {
+                return Some((at, false));
+            }
+            if !add {
+                return None;
+            }
             let origin = match &f.package {
                 Some(package) => Origin::Library(package.clone()),
                 None => Origin::Runtime,
             };
-            (
-                FnKey::Other(f.file.clone(), f.line, f.name.clone()),
-                SymbolRef { file: f.file.clone(), name: f.name.clone(), line: f.line },
+            let at = self.functions.len();
+            self.functions.push(FunctionStat {
+                symbol: SymbolRef { file: f.file.clone(), line: f.line, name: f.name.clone() },
                 origin,
-            )
-        };
-        if let Some(&at) = self.index.get(&key) {
-            return Some((at, borrowed));
+                ..FunctionStat::default()
+            });
+            insert_slot(&mut self.fn_index, h, at);
+            Some((at, false))
         }
-        if !add {
-            return None;
-        }
-        let at = self.functions.len();
-        self.functions.push(FunctionStat { symbol, origin, ..FunctionStat::default() });
-        self.index.insert(key, at);
-        Some((at, borrowed))
     }
 
     fn report(&mut self, report: &ProbeReport) {
         let mut map: Vec<Option<usize>> = Vec::with_capacity(report.functions.len());
         // Per merged function, in this process: its own total time, and the longest total time of
         // the functions that took its name (those were already inside its own).
-        let mut own_total: HashMap<usize, f64> = HashMap::new();
-        let mut borrowed_total: HashMap<usize, f64> = HashMap::new();
+        self.total_gen = self.total_gen.wrapping_add(1);
+        if self.total_gen == 0 {
+            self.total_stamp.fill(0);
+            self.total_gen = 1;
+        }
+        let stamp = self.total_gen;
+        self.total_touched.clear();
+        if self.total_stamp.len() < self.functions.len() + report.functions.len() {
+            let target = self.functions.len() + report.functions.len();
+            self.total_stamp.resize(target, 0);
+            self.own_total.resize(target, 0.0);
+            self.borrowed_total.resize(target, 0.0);
+        }
+        let mut has_probe = false;
         for f in &report.functions {
             if f.file == PROBE_FILE && f.name == PROBE_NAME {
                 self.probe_self_s += f.self_s;
+                has_probe = true;
             }
             let found = self.function(f, true);
             if let Some((at, borrowed)) = found {
+                if at >= self.total_stamp.len() {
+                    let new_len = at + 1;
+                    self.total_stamp.resize(new_len, 0);
+                    self.own_total.resize(new_len, 0.0);
+                    self.borrowed_total.resize(new_len, 0.0);
+                }
+                if self.total_stamp[at] != stamp {
+                    self.total_stamp[at] = stamp;
+                    self.own_total[at] = 0.0;
+                    self.borrowed_total[at] = 0.0;
+                    self.total_touched.push(at);
+                }
                 let stat = &mut self.functions[at];
                 stat.self_s += f.self_s;
                 for (line, spent) in &f.lines {
                     *stat.lines.entry(*line).or_default() += spent;
                 }
                 if borrowed {
-                    let longest = borrowed_total.entry(at).or_default();
+                    let longest = &mut self.borrowed_total[at];
                     *longest = longest.max(f.total_s);
                 } else {
-                    *own_total.entry(at).or_default() += f.total_s;
+                    self.own_total[at] += f.total_s;
                     stat.distinct_args = distinct_sum(stat.calls, stat.distinct_args, f.calls, f.distinct_args);
                     stat.calls = sum(stat.calls, f.calls);
                 }
             }
             map.push(found.map(|(at, _)| at));
         }
-        for at in own_total.keys().chain(borrowed_total.keys()).copied().collect::<BTreeSet<usize>>() {
-            let own = own_total.get(&at).copied().unwrap_or(0.0);
-            let nested = borrowed_total.get(&at).copied().unwrap_or(0.0);
+        for &at in &self.total_touched {
+            let own = self.own_total[at];
+            let nested = self.borrowed_total[at];
             self.functions[at].total_s += own.max(nested);
         }
         let lookup = |i: u32| map.get(i as usize).copied().flatten();
@@ -552,9 +867,11 @@ impl Merge<'_> {
             if caller == callee && edge.caller != edge.callee {
                 continue;
             }
-            let key = (to_u32(caller), to_u32(callee));
+            let c = to_u32(caller);
+            let k = to_u32(callee);
+            let key = edge_key(c, k);
             let at = *self.edge_index.entry(key).or_insert_with(|| {
-                self.edges.push(Edge { caller: key.0, callee: key.1, total_s: 0.0, calls: None });
+                self.edges.push(Edge { caller: c, callee: k, total_s: 0.0, calls: None });
                 self.edges.len() - 1
             });
             self.edges[at].total_s += edge.total_s;
@@ -563,58 +880,92 @@ impl Merge<'_> {
 
         for stack in &report.stacks {
             // Time in the probe's own work is not the program's: the stack goes.
-            let leaf_is_probe = stack.frames.last().is_some_and(|&f| map.get(f as usize).is_some_and(Option::is_none));
-            if leaf_is_probe {
+            if has_probe && stack.frames.last().is_some_and(|&f| map.get(f as usize).is_some_and(Option::is_none)) {
                 continue;
             }
-            let mut frames: Vec<u32> = Vec::with_capacity(stack.frames.len());
+            self.scratch_frames.clear();
             let mut before: Option<u32> = None;
             for &frame in &stack.frames {
                 let Some(at) = lookup(frame) else { continue };
+                let mapped = to_u32(at);
                 // The same frame twice in a row is a recursion only when the probe said so.
-                if frames.last() == Some(&to_u32(at)) && before != Some(frame) {
+                if self.scratch_frames.last() == Some(&mapped) && before != Some(frame) {
                     before = Some(frame);
                     continue;
                 }
-                frames.push(to_u32(at));
+                self.scratch_frames.push(mapped);
                 before = Some(frame);
             }
-            if frames.is_empty() {
+            if self.scratch_frames.is_empty() {
                 continue;
             }
-            let at = *self.stack_index.entry(frames.clone()).or_insert_with(|| {
-                self.stacks.push(Stack { frames, self_s: 0.0 });
-                self.stacks.len() - 1
+            let h = hash_frames(&self.scratch_frames);
+            let fh = fx_u64(h);
+            let existing = self.stack_index.get(&fh).and_then(|&slot| {
+                let check = |at: usize| self.stacks[at].frames == self.scratch_frames[..];
+                match slot {
+                    IndexSlot::One(at) => check(at).then_some(at),
+                    IndexSlot::Many(start) => (start..self.stacks.len()).find(|&at| check(at)),
+                }
             });
+            let at = match existing {
+                Some(at) => at,
+                None => {
+                    let at = self.stacks.len();
+                    self.stacks.push(Stack { frames: self.scratch_frames.clone(), self_s: 0.0 });
+                    insert_slot(&mut self.stack_index, h, at);
+                    at
+                }
+            };
             self.stacks[at].self_s += stack.self_s;
         }
 
         for io in &report.io {
             let site = match (&io.site_file, &io.site_name) {
                 (Some(file), Some(name)) => {
-                    let file = fa_core::norm_path(file);
+                    let file = norm_path_cow(file);
                     let (name, line, _) = self.resolve(&file, name, io.site_def_line.unwrap_or(0));
-                    Some(SymbolRef { file, name, line })
+                    Some(SymbolRef { file: file.into_owned(), name: name.into_owned(), line })
                 }
                 _ => None,
             };
-            let key = IoKey {
-                kind: io.kind,
-                key: io.key.clone(),
-                file: site.as_ref().map(|s| s.file.clone()),
-                name: site.as_ref().map(|s| s.name.clone()),
-                line: io.site_line,
-            };
-            let at = *self.io_index.entry(key).or_insert_with(|| {
-                self.io.push(IoGroup {
-                    kind: io.kind,
-                    key: io.key.clone(),
-                    site,
-                    site_line: io.site_line,
-                    ..IoGroup::default()
-                });
-                self.io.len() - 1
+            let h = hash_io_key(
+                io.kind,
+                &io.key,
+                site.as_ref().map(|s| s.file.as_str()),
+                site.as_ref().map(|s| s.name.as_str()),
+                io.site_line,
+            );
+            let fh = fx_u64(h);
+            let existing = self.io_index.get(&fh).and_then(|&slot| {
+                let check = |at: usize| {
+                    let g = &self.io[at];
+                    g.kind == io.kind
+                        && g.key == io.key
+                        && g.site.as_ref().map(|s| s.file.as_str()) == site.as_ref().map(|s| s.file.as_str())
+                        && g.site.as_ref().map(|s| s.name.as_str()) == site.as_ref().map(|s| s.name.as_str())
+                        && g.site_line == io.site_line
+                };
+                match slot {
+                    IndexSlot::One(at) => check(at).then_some(at),
+                    IndexSlot::Many(start) => (start..self.io.len()).find(|&at| check(at)),
+                }
             });
+            let at = match existing {
+                Some(at) => at,
+                None => {
+                    let at = self.io.len();
+                    self.io.push(IoGroup {
+                        kind: io.kind,
+                        key: io.key.clone(),
+                        site,
+                        site_line: io.site_line,
+                        ..IoGroup::default()
+                    });
+                    insert_slot(&mut self.io_index, h, at);
+                    at
+                }
+            };
             let group = &mut self.io[at];
             let distinct = distinct_sum(Some(group.count), group.distinct, Some(io.count), io.distinct);
             group.count = group.count.saturating_add(io.count);
@@ -637,17 +988,31 @@ impl Merge<'_> {
         }
 
         for import in &report.imports {
-            let at = *self.import_index.entry(import.module.clone()).or_insert_with(|| {
-                let origin = if import.project {
-                    Origin::Project
-                } else if let Some(package) = &import.package {
-                    Origin::Library(package.clone())
-                } else {
-                    Origin::Runtime
-                };
-                self.imports.push(ImportStat { module: import.module.clone(), origin, ..ImportStat::default() });
-                self.imports.len() - 1
+            let h = hash_str(&import.module);
+            let fh = fx_u64(h);
+            let existing = self.import_index.get(&fh).and_then(|&slot| {
+                let check = |at: usize| self.imports[at].module == import.module;
+                match slot {
+                    IndexSlot::One(at) => check(at).then_some(at),
+                    IndexSlot::Many(start) => (start..self.imports.len()).find(|&at| check(at)),
+                }
             });
+            let at = match existing {
+                Some(at) => at,
+                None => {
+                    let at = self.imports.len();
+                    let origin = if import.project {
+                        Origin::Project
+                    } else if let Some(package) = &import.package {
+                        Origin::Library(package.clone())
+                    } else {
+                        Origin::Runtime
+                    };
+                    self.imports.push(ImportStat { module: import.module.clone(), origin, ..ImportStat::default() });
+                    insert_slot(&mut self.import_index, h, at);
+                    at
+                }
+            };
             let stat = &mut self.imports[at];
             stat.self_s += import.self_s;
             stat.total_s += import.total_s;
@@ -664,32 +1029,62 @@ impl Merge<'_> {
         }
 
         for alloc in &report.allocs {
-            let file = fa_core::norm_path(&alloc.file);
-            let (name, line) = if self.graph.is_some_and(|g| g.file(&file).is_some()) {
+            let file = norm_path_cow(&alloc.file);
+            let (name, line) = if self.graph.as_ref().is_some_and(|g| g.file(&file).is_some()) {
                 let (name, line, _) = self.resolve(&file, &alloc.name, alloc.line);
                 (name, line)
             } else {
-                (alloc.name.clone(), alloc.line)
+                (Cow::Borrowed(alloc.name.as_str()), alloc.line)
             };
-            let at = *self.alloc_index.entry((file.clone(), name.clone())).or_insert_with(|| {
-                self.allocs.push(AllocStat { symbol: SymbolRef { file, name, line }, ..AllocStat::default() });
-                self.allocs.len() - 1
+            let h = hash_pair_str(&file, &name);
+            let fh = fx_u64(h);
+            let existing = self.alloc_index.get(&fh).and_then(|&slot| {
+                let check = |at: usize| {
+                    let a = &self.allocs[at];
+                    a.symbol.file == file && a.symbol.name == name
+                };
+                match slot {
+                    IndexSlot::One(at) => check(at).then_some(at),
+                    IndexSlot::Many(start) => (start..self.allocs.len()).find(|&at| check(at)),
+                }
             });
+            let at = match existing {
+                Some(at) => at,
+                None => {
+                    let at = self.allocs.len();
+                    self.allocs.push(AllocStat {
+                        symbol: SymbolRef { file: file.into_owned(), name: name.into_owned(), line },
+                        ..AllocStat::default()
+                    });
+                    insert_slot(&mut self.alloc_index, h, at);
+                    at
+                }
+            };
             self.allocs[at].bytes += alloc.bytes;
             self.allocs[at].count += alloc.count;
         }
 
         for test in &report.tests {
-            match self.test_index.get(&test.id) {
+            let h = hash_str(&test.id);
+            let fh = fx_u64(h);
+            let existing = self.test_index.get(&fh).and_then(|&slot| {
+                let check = |at: usize| self.tests[at].id == test.id;
+                match slot {
+                    IndexSlot::One(at) => check(at).then_some(at),
+                    IndexSlot::Many(start) => (start..self.tests.len()).find(|&at| check(at)),
+                }
+            });
+            match existing {
                 // The same test twice: the slower one is the honest one.
-                Some(&at) => {
+                Some(at) => {
                     if test.duration_s > self.tests[at].duration_s {
                         self.tests[at] = test.clone();
                     }
                 }
                 None => {
-                    self.test_index.insert(test.id.clone(), self.tests.len());
+                    let at = self.tests.len();
                     self.tests.push(test.clone());
+                    insert_slot(&mut self.test_index, h, at);
                 }
             }
         }
@@ -714,8 +1109,9 @@ impl Merge<'_> {
                             && prefix.valid_for(f.calls, f.distinct_args)
                             && self
                                 .graph
+                                .as_ref()
                                 .and_then(|g| g.file(&stat.symbol.file))
-                                .is_none_or(|file| file.symbols.iter().filter(|s| s.name == f.name).count() == 1)
+                                .is_none_or(|file| file.name_count.get(f.name.as_str()).copied().unwrap_or(0) == 1)
                     });
                 }
                 slot.1 = distinct_sum(slot.0, slot.1, f.calls, f.distinct_args);
@@ -732,7 +1128,7 @@ impl Merge<'_> {
             if caller == callee && edge.caller != edge.callee {
                 continue;
             }
-            if let Some(&at) = self.edge_index.get(&(to_u32(*caller), to_u32(*callee))) {
+            if let Some(&at) = self.edge_index.get(&edge_key(to_u32(*caller), to_u32(*callee))) {
                 let slot = self.counted_edges.entry(at).or_default();
                 *slot = sum(*slot, edge.calls);
             }
@@ -754,8 +1150,12 @@ impl Merge<'_> {
             }
         }
 
-        self.stacks.sort_by(|a, b| b.self_s.total_cmp(&a.self_s).then_with(|| a.frames.cmp(&b.frames)));
-        self.stacks.truncate(MAX_STACKS);
+        let stack_cmp = |a: &Stack, b: &Stack| b.self_s.total_cmp(&a.self_s).then_with(|| a.frames.cmp(&b.frames));
+        if self.stacks.len() > MAX_STACKS {
+            self.stacks.select_nth_unstable_by(MAX_STACKS, stack_cmp);
+            self.stacks.truncate(MAX_STACKS);
+        }
+        self.stacks.sort_by(stack_cmp);
         self.io.sort_by(|a, b| b.total_s.total_cmp(&a.total_s));
         self.imports.sort_by(|a, b| b.total_s.total_cmp(&a.total_s));
         self.allocs.sort_by_key(|a| std::cmp::Reverse(a.bytes));
@@ -767,12 +1167,26 @@ impl Merge<'_> {
             }
         };
         // One program of many loads a function: that the others did not is no news.
-        let watched: std::collections::HashSet<String> = census
+        let has_unwatched_note = reports
             .iter()
-            .flat_map(|r| &r.functions)
-            .filter(|f| f.calls.is_some_and(|calls| calls > 0))
-            .map(|f| format!("{}::{}", f.file, f.name))
-            .collect();
+            .chain(census)
+            .any(|r| r.notes.iter().any(|n| n.starts_with("not watched in this process (")));
+        let watched: FxHashSet<String> = if has_unwatched_note {
+            census
+                .iter()
+                .flat_map(|r| &r.functions)
+                .filter(|f| f.calls.is_some_and(|calls| calls > 0))
+                .map(|f| {
+                    let mut s = String::with_capacity(f.file.len() + 2 + f.name.len());
+                    s.push_str(&f.file);
+                    s.push_str("::");
+                    s.push_str(&f.name);
+                    s
+                })
+                .collect()
+        } else {
+            FxHashSet::default()
+        };
         for text in reports.iter().chain(census).flat_map(|r| r.notes.iter()) {
             if let Some(text) = without_watched(text, &watched) {
                 note(&text);
@@ -859,7 +1273,7 @@ fn to_u32(n: usize) -> u32 {
 
 /// A note about functions one process did not watch, without the ones another process did. `None` when
 /// none is left. A list cut short with "and 4 more" stays as it is: the rest of its names are unknown.
-fn without_watched(text: &str, watched: &std::collections::HashSet<String>) -> Option<String> {
+fn without_watched<S: std::hash::BuildHasher>(text: &str, watched: &HashSet<String, S>) -> Option<String> {
     let cut_short = |list: &str| list.ends_with(" more");
     let Some((start, list)) = text
         .strip_prefix("not watched in this process (")
@@ -870,6 +1284,35 @@ fn without_watched(text: &str, watched: &std::collections::HashSet<String>) -> O
     };
     let left: Vec<&str> = list.split(", ").filter(|id| !watched.contains(*id)).collect();
     (!left.is_empty()).then(|| format!("{start}): {}", left.join(", ")))
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn norm_path_cow_matches_fa_core_norm_path() {
+        for input in ["", "pkg/mod.py", "./pkg/mod.py", ".\\pkg\\mod.py", "./.\\a.py", "a\\b\\c.py", "a/./b.py"] {
+            assert_eq!(norm_path_cow(input).as_ref(), fa_core::norm_path(input));
+        }
+        assert!(matches!(norm_path_cow("pkg/mod.py"), Cow::Borrowed("pkg/mod.py")));
+        assert!(matches!(norm_path_cow("./pkg/mod.py"), Cow::Borrowed("pkg/mod.py")));
+    }
+
+    #[test]
+    fn select_nth_unstable_preserves_top_k_stack_ordering_with_ties() {
+        let mut stacks: Vec<Stack> =
+            (0..4500_u32).map(|i| Stack { frames: vec![i % 17, i], self_s: ((4500 - i) / 3) as f64 * 0.001 }).collect();
+        let cmp = |a: &Stack, b: &Stack| b.self_s.total_cmp(&a.self_s).then_with(|| a.frames.cmp(&b.frames));
+        let mut full = stacks.clone();
+        full.sort_by(cmp);
+        full.truncate(MAX_STACKS);
+
+        stacks.select_nth_unstable_by(MAX_STACKS, cmp);
+        stacks.truncate(MAX_STACKS);
+        stacks.sort_by(cmp);
+        assert_eq!(stacks, full);
+    }
 }
 
 #[cfg(test)]
