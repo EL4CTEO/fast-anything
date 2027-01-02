@@ -1,7 +1,9 @@
 //! What a scan finds: functions, how much of the run they cost, and what they do besides computing.
 
+use crate::util::{FastMap, SmallSeen};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,9 +44,13 @@ pub struct Hotspot {
 /// The lines worth telling of a function that took `total`, with their share of `all`: the heaviest
 /// first, without those that took little of it.
 pub(crate) fn hottest(lines: impl IntoIterator<Item = (u32, f64)>, total: f64, all: f64) -> Vec<(u32, f64)> {
+    let cmp = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     let mut rows: Vec<(u32, f64)> = lines.into_iter().filter(|row| row.1 > 0.0 && row.1 >= total * 0.05).collect();
-    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    rows.truncate(5);
+    if rows.len() > 5 {
+        rows.select_nth_unstable_by(5, cmp);
+        rows.truncate(5);
+    }
+    rows.sort_by(cmp);
     rows.into_iter().map(|(line, spent)| (line, (spent / all).min(1.0))).collect()
 }
 
@@ -70,69 +76,190 @@ const PASSED_ON: [&str; 9] = [
     "keeps static variables",
 ];
 
-/// Whether `called`, as written at a call site in `file`, is the name `name`.
-/// PHP function and method names are case-insensitive and may be written `\name`.
-fn same_name(file: &str, called: &str, name: &str) -> bool {
-    if file.ends_with(".php") { called.trim_start_matches('\\').eq_ignore_ascii_case(name) } else { called == name }
-}
-
 /// Python and Node only record calls to module-level functions, so there a call never means a method.
 const MODULE_LEVEL_CALLS: [&str; 9] = [".py", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"];
 
-/// Indices of the functions a call to `called` from `caller` may mean: same file, same name, never the
-/// caller itself (an overload shares its name, not its line). When some of them are also the closer
-/// match, only those: in Python and Node a module-level function, elsewhere one with the caller's kind
-/// and owner, so a method of the caller's own class over one of another class. Overloads all stay in.
-fn helper_indices(list: &[Hotspot], caller: &Hotspot, called: &str) -> Vec<usize> {
-    let all: Vec<usize> = (0..list.len())
-        .filter(|&j| {
-            let g = &list[j];
-            g.file == caller.file
-                && same_name(&caller.file, called, &g.name)
-                && !(g.line == caller.line && g.name == caller.name)
-        })
-        .collect();
-    let module_level = MODULE_LEVEL_CALLS.iter().any(|e| caller.file.ends_with(e));
-    let near: Vec<usize> = all
-        .iter()
-        .copied()
-        .filter(|&j| {
-            let g = &list[j];
-            if module_level {
-                g.kind == "function" && g.owner.is_none()
-            } else {
-                g.kind == caller.kind && g.owner == caller.owner
-            }
-        })
-        .collect();
-    if near.is_empty() { all } else { near }
+#[inline]
+fn is_module_level_file(file: &str) -> bool {
+    MODULE_LEVEL_CALLS.iter().any(|e| file.ends_with(e))
+}
+
+#[inline]
+fn is_near_helper(caller: &Hotspot, candidate: &Hotspot, module_level: bool) -> bool {
+    if module_level {
+        candidate.kind == "function" && candidate.owner.is_none()
+    } else {
+        candidate.kind == caller.kind && candidate.owner == caller.owner
+    }
+}
+
+#[inline]
+fn ascii_lower_stack<'a>(text: &str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+    let bytes = text.as_bytes();
+    if bytes.len() > buf.len() || !bytes.is_ascii() {
+        return None;
+    }
+    for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
 /// A function that calls a helper with a [`PASSED_ON`] blocker gets that blocker too, through any
 /// number of helpers, including ones blocked only by where they live. When a call may mean more than one function, one of them doing I/O is enough.
 fn pass_on_helper_blockers(list: &mut [Hotspot]) {
-    // what each function passes on to its callers, if anything
-    let mut passed: Vec<Option<String>> =
-        list.iter().map(|h| h.blockers.iter().find(|b| PASSED_ON.iter().any(|p| b.starts_with(p))).cloned()).collect();
-    loop {
-        let mut found = Vec::new();
-        for (i, h) in list.iter().enumerate().filter(|(i, _)| passed[*i].is_none()) {
-            let hit = h.calls.iter().find_map(|called| {
-                let b = helper_indices(list, h, called).into_iter().find_map(|j| passed[j].as_ref())?;
-                let verb = if b.starts_with("not ") { "is " } else { "" };
-                Some(format!("calls {called}, which {verb}{b}"))
-            });
-            if let Some(blocker) = hit {
-                found.push((i, blocker));
+    let n = list.len();
+    if n == 0 {
+        return;
+    }
+    // Track (owner_index, blocker_index) for each function's first PASSED_ON blocker without cloning strings.
+    let mut passed_ref: Vec<Option<(u32, u32)>> = vec![None; n];
+    let mut has_caller = false;
+    for (i, h) in list.iter().enumerate() {
+        if !h.calls.is_empty() {
+            has_caller = true;
+        }
+        if let Some(k) = h.blockers.iter().position(|b| PASSED_ON.iter().any(|p| b.starts_with(p))) {
+            passed_ref[i] = Some((i as u32, k as u32));
+        }
+    }
+    let mut frontier: Vec<u32> = (0..n as u32).filter(|&j| passed_ref[j as usize].is_some()).collect();
+    if !has_caller || frontier.is_empty() {
+        return;
+    }
+
+    // Index functions once by (file_id, name) so every call lookup is O(1) instead of scanning `list`.
+    let mut file_ids: FastMap<&str, usize> = FastMap::default();
+    let mut file_meta: Vec<(bool, bool)> = Vec::new(); // (is_php, is_module_level)
+    let mut exact_buckets: Vec<FastMap<&str, Vec<u32>>> = Vec::new();
+    let mut php_buckets: Vec<FastMap<String, Vec<u32>>> = Vec::new();
+    for (j, h) in list.iter().enumerate() {
+        let fid = *file_ids.entry(h.file.as_str()).or_insert_with(|| {
+            let id = file_meta.len();
+            let is_php = h.file.ends_with(".php");
+            file_meta.push((is_php, is_module_level_file(&h.file)));
+            exact_buckets.push(FastMap::default());
+            php_buckets.push(FastMap::default());
+            id
+        });
+        let j = j as u32;
+        if file_meta[fid].0 {
+            php_buckets[fid].entry(h.name.to_ascii_lowercase()).or_default().push(j);
+        } else {
+            exact_buckets[fid].entry(h.name.as_str()).or_default().push(j);
+        }
+    }
+
+    // Build a flat reverse call graph (caller, call_slot, next_edge) only for callers without a blocker yet.
+    let mut head: Vec<u32> = vec![u32::MAX; n];
+    let mut edges: Vec<(u32, u32, u32)> = Vec::new();
+    let mut scratch: Vec<u32> = Vec::new();
+    let mut php_buf = [0u8; 64];
+    for (i, h) in list.iter().enumerate() {
+        if passed_ref[i].is_some() || h.calls.is_empty() {
+            continue;
+        }
+        let fid = file_ids[h.file.as_str()];
+        let (is_php, module_level) = file_meta[fid];
+        let caller = i as u32;
+        for (slot, called) in h.calls.iter().enumerate() {
+            let cands: &[u32] = if is_php {
+                let trimmed = called.trim_start_matches('\\');
+                if let Some(lower) = ascii_lower_stack(trimmed, &mut php_buf) {
+                    php_buckets[fid].get(lower).map_or(&[], Vec::as_slice)
+                } else {
+                    php_buckets[fid].get(&trimmed.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
+                }
+            } else {
+                exact_buckets[fid].get(called.as_str()).map_or(&[], Vec::as_slice)
+            };
+            if cands.is_empty() {
+                continue;
+            }
+            scratch.clear();
+            let mut near_count = 0usize;
+            for &j in cands {
+                let g = &list[j as usize];
+                if g.line == h.line && g.name == h.name {
+                    continue;
+                }
+                scratch.push(j);
+                if is_near_helper(h, g, module_level) {
+                    near_count += 1;
+                }
+            }
+            if scratch.is_empty() {
+                continue;
+            }
+            let targets: &[u32] = if near_count == 0 || near_count == scratch.len() {
+                &scratch
+            } else {
+                let mut write = 0usize;
+                for read in 0..scratch.len() {
+                    let j = scratch[read];
+                    if is_near_helper(h, &list[j as usize], module_level) {
+                        scratch[write] = j;
+                        write += 1;
+                    }
+                }
+                &scratch[..write]
+            };
+            let slot = slot as u32;
+            for &target in targets {
+                let t = target as usize;
+                let edge_id = edges.len() as u32;
+                edges.push((caller, slot, head[t]));
+                head[t] = edge_id;
             }
         }
-        if found.is_empty() {
-            return;
+    }
+    if edges.is_empty() {
+        return;
+    }
+
+    // Multi-source layered BFS preserves exact wave order and lexicographically smallest (call_slot, target_idx).
+    let mut best: Vec<(u32, u32)> = vec![(u32::MAX, u32::MAX); n];
+    let mut next_frontier: Vec<u32> = Vec::new();
+    let mut pending: Vec<(usize, u32, String)> = Vec::new();
+    while !frontier.is_empty() {
+        next_frontier.clear();
+        for &src in &frontier {
+            let mut e = head[src as usize];
+            while e != u32::MAX {
+                let (caller, slot, next) = edges[e as usize];
+                e = next;
+                let c = caller as usize;
+                if passed_ref[c].is_some() {
+                    continue;
+                }
+                let cand = (slot, src);
+                let cur = best[c];
+                if cur.0 == u32::MAX {
+                    best[c] = cand;
+                    next_frontier.push(caller);
+                } else if cand < cur {
+                    best[c] = cand;
+                }
+            }
         }
-        for (i, blocker) in found {
-            list[i].blockers.push(blocker.clone());
-            passed[i] = Some(blocker);
+        if next_frontier.is_empty() {
+            break;
         }
+        pending.clear();
+        for &caller in &next_frontier {
+            let c = caller as usize;
+            let (slot, src) = best[c];
+            best[c] = (u32::MAX, u32::MAX);
+            let (owner, blk_idx) = passed_ref[src as usize].unwrap_or_default();
+            let base = list[owner as usize].blockers[blk_idx as usize].as_str();
+            let verb = if base.starts_with("not ") { "is " } else { "" };
+            pending.push((c, src, format!("calls {}, which {verb}{base}", list[c].calls[slot as usize])));
+        }
+        for (caller, _, msg) in pending.drain(..) {
+            list[caller].blockers.push(msg);
+            passed_ref[caller] = Some((caller as u32, (list[caller].blockers.len() - 1) as u32));
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 }
 
@@ -152,13 +279,13 @@ pub fn rank(mut list: Vec<Hotspot>, wall: f64) -> Vec<Hotspot> {
 /// A method's own time takes the samples that stopped in it or in library code it called: the nearest app
 /// method up the stack pays for `List.Contains` or `ArrayList.contains`. Its total takes every sample it is
 /// on, once however often it recurs.
-pub(crate) fn credit(
+pub(crate) fn credit<S: BuildHasher>(
     frames: impl IntoIterator<Item = Option<usize>>,
     count: u64,
-    own: &mut HashMap<usize, u64>,
-    total: &mut HashMap<usize, u64>,
+    own: &mut HashMap<usize, u64, S>,
+    total: &mut HashMap<usize, u64, S>,
 ) {
-    let mut seen = HashSet::new();
+    let mut seen = SmallSeen::<usize>::new();
     for i in frames.into_iter().flatten() {
         if seen.is_empty() {
             *own.entry(i).or_default() += count;
@@ -365,5 +492,56 @@ mod tests {
             );
             assert!(!named(&ranked, "outer").portable(), "{called}");
         }
+    }
+
+    #[test]
+    fn credit_deduplicates_past_inline_capacity() {
+        let (mut own, mut total) = (HashMap::new(), HashMap::new());
+        let frames: Vec<Option<usize>> = (0..32).map(Some).chain([Some(0), Some(10), Some(31), None]).collect();
+        credit(frames, 5, &mut own, &mut total);
+        assert_eq!(own.get(&0), Some(&5));
+        assert_eq!(own.len(), 1);
+        assert_eq!(total.len(), 32);
+        assert!(total.values().all(|&v| v == 5));
+    }
+
+    #[test]
+    fn helper_blockers_propagate_over_long_chain_and_match_wave_semantics() {
+        let n = 300;
+        let mut list = Vec::with_capacity(n);
+        for i in 0..n - 1 {
+            let name = format!("f{i}");
+            let next = format!("f{}", i + 1);
+            list.push(Hotspot { line: (i + 1) as u32, ..calling(hs(&name, 1.0, false), &[&next]) });
+        }
+        list.push(Hotspot { line: n as u32, ..blocked_by(hs(&format!("f{}", n - 1), 1.0, false), "does I/O: socket") });
+        let ranked = rank(list, 10.0);
+        assert!(ranked.iter().all(|h| !h.portable()));
+        assert!(ranked[0].blockers[0].starts_with("calls f1, which calls f2, which"));
+        assert!(ranked[0].blockers[0].ends_with("does I/O: socket"));
+
+        // Multi-wave tie-breaking: caller has calls [a, b]; `a` reaches blocker in 2 hops, `b` in 1 hop.
+        // Wave 1 must pick `b` (1 hop) before `a` (2 hops) is resolved.
+        let ranked = rank(
+            vec![
+                Hotspot { line: 1, ..calling(hs("entry", 1.0, false), &["slow_mid", "fast_io"]) },
+                Hotspot { line: 2, ..calling(hs("slow_mid", 1.0, false), &["slow_io"]) },
+                blocked_by(hs("fast_io", 1.0, false), "writes global state: g1"),
+                blocked_by(hs("slow_io", 1.0, false), "does I/O: disk"),
+            ],
+            10.0,
+        );
+        assert_eq!(named(&ranked, "entry").blockers, ["calls fast_io, which writes global state: g1"]);
+
+        // Overload tie-breaking within a single call name: lower index blocked target wins.
+        let ranked = rank(
+            vec![
+                Hotspot { line: 1, ..calling(hs("entry", 1.0, false), &["ov"]) },
+                Hotspot { line: 2, ..blocked_by(hs("ov", 1.0, false), "does I/O: first") },
+                Hotspot { line: 3, ..blocked_by(hs("ov", 1.0, false), "writes global state: second") },
+            ],
+            10.0,
+        );
+        assert_eq!(named(&ranked, "entry").blockers, ["calls ov, which does I/O: first"]);
     }
 }

@@ -11,7 +11,7 @@ use crate::hotspot::Param;
 use crate::hotspot::{Hotspot, hottest};
 use crate::measurement::Ctx;
 use crate::python::DISABLE_ENV;
-use crate::util::{self, combined, output, tail};
+use crate::util::{self, FastMap, combined, output, tail};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -590,12 +590,14 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
 
     let proj = run.csproj(&ctx.root)?;
     let methods = describe(ctx, dotnet, &with_references(&proj, &ctx.root))?;
-    let mut by_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    let mut by_name: FastMap<(&str, &str), Vec<usize>> = FastMap::default();
+    let mut by_class: FastMap<&str, Vec<usize>> = FastMap::default();
     for (i, m) in methods.iter().enumerate() {
         by_name.entry((m.class.as_str(), m.name.as_str())).or_default().push(i);
+        by_class.entry(m.class.as_str()).or_default().push(i);
     }
     // each distinct frame once: an overload is picked by comparing parameter lists
-    let mut frames = HashMap::<&str, Option<usize>>::new();
+    let mut frames = FastMap::<&str, Option<usize>>::default();
     for f in trace.stacks.iter().flat_map(|s| &s.frames) {
         frames.entry(f.as_str()).or_insert_with(|| {
             let plain = without_generics(f);
@@ -663,11 +665,12 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
         .iter()
         .flat_map(|&i| {
             let m = &methods[i];
-            methods
-                .iter()
-                .enumerate()
-                .filter(move |(_, h)| h.class == m.class && m.calls.contains(&h.name))
-                .map(|(j, _)| j)
+            by_class
+                .get(m.class.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|&&j| m.calls.contains(&methods[j].name))
+                .copied()
         })
         .collect();
     keep.extend(helpers);
@@ -697,8 +700,8 @@ pub fn profile(ctx: &Ctx, dotnet: &str, args: &[String], duration: Option<f64>) 
             }
         })
         .collect();
-    let mut called = Called::new(
-        ran.iter().map(|(&s, &seconds)| (seconds, trace.stacks[s].frames.iter().map(String::as_str).collect())),
+    let mut called = Called::from_iter(
+        ran.iter().map(|(&s, &seconds)| (seconds, trace.stacks[s].frames.iter().map(String::as_str))),
         &functions,
         |frame| keep.binary_search(&resolve(frame)?).ok(),
         // What everything is made of, texts and lists of the language itself, says nothing by its name.

@@ -10,11 +10,12 @@ use crate::hotspot::{Hotspot, hottest};
 use crate::measurement::Ctx;
 use crate::native::{self, Patches};
 use crate::python::DISABLE_ENV;
-use crate::util::{self, combined, output, tail};
+use crate::util::{self, FastMap, FastSet, SmallSeen, combined, output, tail};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -495,7 +496,7 @@ fn without_hooks(stacks: Vec<(f64, Vec<Frame>)>) -> Vec<(f64, Vec<Frame>)> {
 }
 
 /// What a sample says the system held the thread for, in a call that waits. Windows profiles those too.
-fn blocked(frames: &[Frame], known: &HashSet<&str>) -> Option<WaitKind> {
+fn blocked<S: BuildHasher>(frames: &[Frame], known: &HashSet<&str, S>) -> Option<WaitKind> {
     let system = |name: &str| name == "runtime.cgocall" || name.starts_with("internal/runtime/syscall");
     frames.first().filter(|f| system(&f.0))?;
     let below = frames.iter().take_while(|f| !known.contains(declared(&f.0).as_str()));
@@ -531,39 +532,39 @@ struct Spent {
 
 /// Seconds per function of the module. Go programs spend much of their time in the runtime and in the
 /// system, which nobody can edit: the innermost function of the module answers for the calls it makes.
-fn spent(stacks: &[(f64, Vec<Frame>)], known: &HashSet<&str>) -> HashMap<String, Spent> {
-    let mut out: HashMap<String, Spent> = HashMap::new();
+fn spent<'k, S: BuildHasher>(stacks: &[(f64, Vec<Frame>)], known: &'k HashSet<&str, S>) -> FastMap<String, Spent> {
+    let mut out: FastMap<String, Spent> = FastMap::default();
+    let mut seen = SmallSeen::<&'k str>::new();
     for (seconds, frames) in stacks {
-        let mut seen: Vec<String> = Vec::new();
+        seen.clear();
         let mut below: Option<&str> = None;
         for (frame, line) in frames {
             let name = declared(frame);
-            if !known.contains(name.as_str()) {
+            let Some(&known_name) = known.get(name.as_str()) else {
                 below = Some(frame);
                 continue;
-            }
-            if seen.contains(&name) {
+            };
+            let is_own = seen.is_empty();
+            if !seen.insert(known_name) {
                 continue;
             }
-            let row = out.entry(name.clone()).or_default();
+            let row = out.entry(name).or_default();
             row.total += seconds;
             if *line > 0 {
                 *row.lines.entry(*line).or_default() += seconds;
             }
-            if seen.is_empty() {
+            if is_own {
                 row.own += seconds;
                 if let Some(call) = below {
                     *row.outside.entry(call.to_owned()).or_default() += seconds;
                 }
             }
-            seen.push(name);
         }
     }
     out
 }
 
-/// The frames of a stack. Work for the garbage collector is told under one name, whichever function had to
-/// help it.
+#[cfg(test)]
 fn read_stack(frames: &[Frame]) -> Vec<&str> {
     let collects = |name: &str| matches!(name, "runtime.gcBgMarkWorker" | "runtime.gcAssistAlloc" | "runtime.bgsweep");
     if frames.iter().any(|(name, _)| collects(name)) {
@@ -572,9 +573,46 @@ fn read_stack(frames: &[Frame]) -> Vec<&str> {
     frames.iter().map(|(name, _)| name.as_str()).collect()
 }
 
+/// Zero-allocation stack frame view matching Go's GC collector collapsing.
+enum GoFrames<'a> {
+    Collector(std::iter::Once<&'a str>),
+    Frames(std::slice::Iter<'a, (String, u32)>),
+}
+
+impl<'a> Iterator for GoFrames<'a> {
+    type Item = &'a str;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            GoFrames::Collector(it) => it.next(),
+            GoFrames::Frames(it) => it.next().map(|(name, _)| name.as_str()),
+        }
+    }
+}
+
+impl DoubleEndedIterator for GoFrames<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            GoFrames::Collector(it) => it.next_back(),
+            GoFrames::Frames(it) => it.next_back().map(|(name, _)| name.as_str()),
+        }
+    }
+}
+
+fn read_stack_iter(frames: &[(String, u32)]) -> GoFrames<'_> {
+    let collects = |name: &str| matches!(name, "runtime.gcBgMarkWorker" | "runtime.gcAssistAlloc" | "runtime.bgsweep");
+    if frames.iter().any(|(name, _)| collects(name)) {
+        GoFrames::Collector(std::iter::once(COLLECTOR))
+    } else {
+        GoFrames::Frames(frames.iter())
+    }
+}
+
 /// The module or the package of the standard library a function comes from. None for the runtime, which
 /// nobody calls by choice, and for what the compiler added to a package of the project.
-fn library(frame: &str, packages: &HashSet<&str>) -> Option<String> {
+fn library<S: BuildHasher>(frame: &str, packages: &HashSet<&str, S>) -> Option<String> {
     let folder = frame.rfind('/').map_or(0, |at| at + 1);
     let package = &frame[..folder + frame[folder..].find('.')?];
     let own = package.is_empty() || packages.contains(package) || package.starts_with("main");
@@ -582,14 +620,23 @@ fn library(frame: &str, packages: &HashSet<&str>) -> Option<String> {
     if own || runtime.iter().any(|name| package.split('/').next() == Some(name)) {
         return None;
     }
-    let parts: Vec<&str> = package.split('/').collect();
     // A version in the path of a module, as in gopkg.in/yaml.v3, was cut at its dot.
-    let host = parts[0].contains('.');
-    Some(if host { parts[..parts.len().min(3)].join("/") } else { package.to_owned() })
+    let mut parts = package.split('/');
+    let first = parts.next()?;
+    if !first.contains('.') {
+        return Some(package.to_owned());
+    }
+    let p1 = parts.next();
+    let p2 = parts.next();
+    Some(match (p1, p2) {
+        (Some(a), Some(b)) => format!("{first}/{a}/{b}"),
+        (Some(a), None) => format!("{first}/{a}"),
+        (None, _) => first.to_owned(),
+    })
 }
 
 /// Functions that mostly wait for one call outside the module: the call is what to avoid or batch.
-fn outside_notes(times: &HashMap<String, Spent>, wall: f64) -> Vec<String> {
+fn outside_notes<S: BuildHasher>(times: &HashMap<String, Spent, S>, wall: f64) -> Vec<String> {
     let mut rows: Vec<(&String, &Spent)> = times.iter().filter(|(_, s)| s.own >= 0.05 * wall).collect();
     rows.sort_by(|a, b| b.1.own.total_cmp(&a.1.own).then(a.0.cmp(b.0)));
     rows.into_iter()
@@ -605,7 +652,10 @@ fn outside_notes(times: &HashMap<String, Spent>, wall: f64) -> Vec<String> {
 
 /// (folder, name) of every function a sampled function calls: those are listed too, as helpers that get
 /// ported with their caller. At most a thousand functions are sampled, so this is one pass over the module.
-fn called_by_sampled<'a>(funcs: &'a [Func], times: &HashMap<String, Spent>) -> HashSet<(Option<&'a Path>, &'a str)> {
+fn called_by_sampled<'a, S: BuildHasher>(
+    funcs: &'a [Func],
+    times: &HashMap<String, Spent, S>,
+) -> FastSet<(Option<&'a Path>, &'a str)> {
     funcs
         .iter()
         .filter(|g| times.contains_key(&g.symbol))
@@ -658,7 +708,7 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     let main_dir = run.main_dir(&ctx.root);
     let ran = |f: &&Func| f.package != "main" || f.path.parent().map(util::absolute).as_ref() == Some(&main_dir);
     let funcs: Vec<Func> = funcs.iter().filter(ran).cloned().collect();
-    let known: HashSet<&str> = funcs.iter().map(|f| f.symbol.as_str()).collect();
+    let known: FastSet<&str> = funcs.iter().map(|f| f.symbol.as_str()).collect();
     let traces = String::from_utf8_lossy(&traces.stdout);
     // The profile begins with the program. Before that the system starts it, and an antivirus reads it.
     let wall = profiled(&traces).map_or(wall, |seconds| seconds.min(wall));
@@ -670,7 +720,7 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
     let ran = spent(&ran, &known);
     let called = called_by_sampled(&funcs, &times);
     let mut functions: Vec<Hotspot> = Vec::new();
-    let mut rows: HashMap<&str, usize> = HashMap::new();
+    let mut rows: FastMap<&str, usize> = FastMap::default();
     for f in &funcs {
         // Two measures of the same run: all that was profiled, and the computing with the waiting that was
         // watched. A short call that waits is easy to miss by watching, and a sleep is not profiled.
@@ -701,9 +751,9 @@ pub fn profile(ctx: &Ctx, go: &str, args: &[String], duration: Option<f64>) -> R
         }
     }
     let waits = told(ctx, &funcs, &watched, profiled_waits(&stacks, &known), wall);
-    let packages: HashSet<&str> = funcs.iter().map(|f| f.package.as_str()).collect();
-    let mut called = Called::new(
-        stacks.iter().map(|(seconds, frames)| (*seconds, read_stack(frames))),
+    let packages: FastSet<&str> = funcs.iter().map(|f| f.package.as_str()).collect();
+    let mut called = Called::from_iter(
+        stacks.iter().map(|(seconds, frames)| (*seconds, read_stack_iter(frames))),
         &functions,
         |frame| rows.get(declared(frame).as_str()).copied(),
         |frame| library(frame, &packages),
@@ -721,7 +771,7 @@ type At = (WaitKind, String, u32);
 
 /// The waits in system calls that the profile of the processor holds, by the line of the project. Threads add
 /// up there, so together they are cut down to the run.
-fn profiled_waits(stacks: &[(f64, Vec<Frame>)], known: &HashSet<&str>) -> BTreeMap<At, f64> {
+fn profiled_waits<S: BuildHasher>(stacks: &[(f64, Vec<Frame>)], known: &HashSet<&str, S>) -> BTreeMap<At, f64> {
     let mut out: BTreeMap<At, f64> = BTreeMap::new();
     for (seconds, frames) in stacks {
         let Some(kind) = blocked(frames, known) else { continue };
@@ -1048,5 +1098,18 @@ mod tests {
         assert!(near(times["a.org/lint.max"].total, 0.01), "a recursive call counts once");
         assert!(near(times["main.main"].total, 0.04));
         assert_eq!(outside_notes(&times, 0.1), ["lint.findProject spends 100% of its time in os.Stat"]);
+    }
+
+    #[test]
+    fn spent_deduplicates_recursive_first_frame_after_deep_stack_spill() {
+        let deep_names: Vec<String> = (0..20).map(|i| format!("main.deep{i}")).collect();
+        let mut known_set: HashSet<&str> = deep_names.iter().map(String::as_str).collect();
+        known_set.insert("main.rec");
+        let deep_stack: Vec<Frame> = deep_names.iter().enumerate().map(|(i, n)| (n.clone(), (i + 1) as u32)).collect();
+        let recursive_stack: Vec<Frame> = vec![("main.rec".to_owned(), 10), ("main.rec".to_owned(), 20)];
+        let stacks = vec![(1.0, deep_stack), (1.0, recursive_stack)];
+        let times = spent(&stacks, &known_set);
+        assert!((times["main.rec"].total - 1.0).abs() < 1e-9, "got {:?}", times["main.rec"]);
+        assert!((times["main.rec"].own - 1.0).abs() < 1e-9, "got {:?}", times["main.rec"]);
     }
 }
